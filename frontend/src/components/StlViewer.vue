@@ -1,0 +1,135 @@
+<template>
+  <div ref="containerRef" class="stl-viewer" :style="{ height: height + 'px' }"></div>
+</template>
+
+<script setup>
+import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+
+const props = defineProps({
+  url: { type: String, default: '' },
+  data: { type: [ArrayBuffer, null], default: null },
+  height: { type: Number, default: 400 },
+  color: { type: String, default: '#1890ff' }
+})
+
+const containerRef = ref(null)
+let scene, camera, renderer, controls, mesh
+
+onMounted(() => {
+  initScene()
+  if (props.url) loadFromUrl(props.url)
+  else if (props.data) loadFromData(props.data)
+})
+
+onBeforeUnmount(() => {
+  if (renderer) {
+    renderer.dispose()
+    renderer.forceContextLoss()
+  }
+  if (controls) controls.dispose()
+})
+
+watch(() => props.url, (val) => { if (val) loadFromUrl(val) })
+watch(() => props.data, (val) => { if (val) loadFromData(val) })
+
+function initScene() {
+  const container = containerRef.value
+  const width = container.clientWidth
+  const height = container.clientHeight
+
+  scene = new THREE.Scene()
+  scene.background = new THREE.Color(0xf0f2f5)
+
+  camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 10000)
+  camera.position.set(100, 100, 100)
+
+  renderer = new THREE.WebGLRenderer({ antialias: true })
+  renderer.setSize(width, height)
+  renderer.setPixelRatio(window.devicePixelRatio)
+  container.appendChild(renderer.domElement)
+
+  controls = new OrbitControls(camera, renderer.domElement)
+  controls.enableDamping = true
+
+  // Lights
+  const ambient = new THREE.AmbientLight(0xffffff, 0.5)
+  scene.add(ambient)
+  const directional = new THREE.DirectionalLight(0xffffff, 0.8)
+  directional.position.set(100, 200, 150)
+  scene.add(directional)
+
+  // Grid
+  const grid = new THREE.GridHelper(200, 20, 0xcccccc, 0xe0e0e0)
+  scene.add(grid)
+
+  animate()
+}
+
+function animate() {
+  requestAnimationFrame(animate)
+  controls.update()
+  renderer.render(scene, camera)
+}
+
+function loadFromUrl(url) {
+  const loader = new STLLoader()
+  loader.load(url, (geometry) => {
+    addGeometry(geometry)
+  })
+}
+
+function loadFromData(data) {
+  const loader = new STLLoader()
+  const geometry = loader.parse(data)
+  addGeometry(geometry)
+}
+
+function addGeometry(geometry) {
+  if (mesh) scene.remove(mesh)
+
+  const material = new THREE.MeshPhongMaterial({
+    color: new THREE.Color(props.color),
+    specular: 0x111111,
+    shininess: 80,
+    side: THREE.DoubleSide
+  })
+  mesh = new THREE.Mesh(geometry, material)
+
+  // Center and fit
+  geometry.computeBoundingBox()
+  const box = geometry.boundingBox
+  const center = new THREE.Vector3()
+  box.getCenter(center)
+  mesh.position.sub(center)
+
+  const size = new THREE.Vector3()
+  box.getSize(size)
+  const maxDim = Math.max(size.x, size.y, size.z)
+  const fitHeight = maxDim * 1.8
+  camera.position.set(fitHeight * 0.7, fitHeight * 0.7, fitHeight)
+  camera.lookAt(0, 0, 0)
+  camera.near = 0.1
+  camera.far = maxDim * 10
+  camera.updateProjectionMatrix()
+
+  // Update controls target
+  controls.target.set(0, 0, 0)
+  controls.update()
+
+  scene.add(mesh)
+}
+
+defineExpose({ loadFromUrl, loadFromData })
+</script>
+
+<style scoped>
+.stl-viewer {
+  width: 100%;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  overflow: hidden;
+}
+</style>

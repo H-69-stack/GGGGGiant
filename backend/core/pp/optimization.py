@@ -1,0 +1,616 @@
+"""
+Process Planning - Genetic Algorithm Optimization.
+Ported from bin/pp_bin/opt/ — consolidates process_optimization.py and ga_opt.py.
+Supports multiple scenarios: basic (Normal+Taper), Normal+TP, replenish, etc.
+"""
+import numpy as np
+import random
+import time
+from typing import Dict, Any, List, Callable, Tuple
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Genetic Algorithm Engine (ported from ga_opt.py)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class GeneticAlgorithm:
+    """General-purpose GA optimizer."""
+
+    def __init__(self, fitness_func, initialize_func, create_variant_func=None,
+                 population_size=300, generations=500, mutation_rate=0.2,
+                 elite_size=10, tournament_size=5):
+        self.fitness_func = fitness_func
+        self.initialize_func = initialize_func
+        self.create_variant_func = create_variant_func
+        self.population_size = population_size
+        self.generations = generations
+        self.mutation_rate = mutation_rate
+        self.elite_size = elite_size
+        self.tournament_size = tournament_size
+        self.best_solution = None
+        self.best_fitness = -float('inf')
+
+    def optimize(self, progress_callback=None):
+        start_time = time.time()
+        if progress_callback:
+            try:
+                progress_callback(0, {"status": "初始化种群..."})
+            except Exception:
+                pass
+
+        population = self.initialize_func(self.population_size)
+        his_best_fitness = []
+        his_best_individual = []
+        his_avg_fitness = []
+
+        if progress_callback:
+            try:
+                progress_callback(5, {"status": "开始优化..."})
+            except Exception:
+                pass
+
+        try:
+            for generation in range(self.generations):
+                fitnesses = [self.fitness_func(ind) for ind in population]
+                best_fitness = max(fitnesses)
+                avg_fitness = sum(fitnesses) / len(fitnesses)
+                best_idx = int(np.argmax(fitnesses))
+                current_best = population[best_idx].copy()
+
+                his_best_fitness.append(best_fitness)
+                his_best_individual.append(current_best)
+                his_avg_fitness.append(avg_fitness)
+
+                if best_fitness > self.best_fitness:
+                    self.best_solution = current_best.copy()
+                    self.best_fitness = best_fitness
+
+                if progress_callback and generation % 20 == 0:
+                    progress = 5 + 90 * (generation + 1) / self.generations
+                    try:
+                        progress_callback(progress, {
+                            "generation": generation + 1,
+                            "best_fitness": best_fitness,
+                            "avg_fitness": avg_fitness,
+                            "status": f"第{generation+1}代: 最佳适应度={best_fitness:.4f}"
+                        })
+                    except Exception:
+                        pass
+
+                # Selection (tournament + elite)
+                selected = self._selection(population, fitnesses)
+                new_population = selected[:self.elite_size]
+
+                while len(new_population) < self.population_size:
+                    p1 = random.choice(selected)
+                    p2 = random.choice(selected)
+                    c1, c2 = self._crossover(p1, p2)
+                    c1 = self._mutation(c1)
+                    c2 = self._mutation(c2)
+                    new_population.append(c1)
+                    if len(new_population) < self.population_size:
+                        new_population.append(c2)
+
+                population = new_population
+        except Exception as e:
+            print(f"GA optimization error: {e}")
+
+        # Get top 3 diverse solutions from history
+        if his_best_fitness:
+            top_indices = np.argsort(his_best_fitness)[-3:][::-1]
+            best_individuals = [his_best_individual[idx].copy() for idx in top_indices]
+            best_fitness_values = [his_best_fitness[idx] for idx in top_indices]
+
+            # Ensure diversity
+            for i in range(1, len(best_individuals)):
+                if self._are_similar(best_individuals[0], best_individuals[i]):
+                    variant = self._create_variant(best_individuals[0], 0.1 * i)
+                    best_individuals[i] = variant
+                    best_fitness_values[i] = self.fitness_func(variant)
+        else:
+            best_individuals = [self.best_solution] if self.best_solution else self.initialize_func(1)
+            best_fitness_values = [self.best_fitness]
+
+        result = {
+            'best_solution': self.best_solution,
+            'best_fitness': self.best_fitness,
+            'all_solutions': [{'individual': ind, 'fitness': fit}
+                              for ind, fit in zip(best_individuals, best_fitness_values)],
+            'best_fitnesses': his_best_fitness,
+            'avg_fitnesses': his_avg_fitness,
+            'computation_time': round(time.time() - start_time, 2)
+        }
+
+        if progress_callback:
+            try:
+                progress_callback(100, {"status": "优化完成", "best_fitness": self.best_fitness})
+            except Exception:
+                pass
+
+        return result
+
+    def _selection(self, population, fitnesses):
+        selected = []
+        elite_indices = np.argsort(fitnesses)[-self.elite_size:]
+        for idx in elite_indices:
+            selected.append(population[idx].copy())
+        while len(selected) < self.population_size:
+            tournament = random.sample(range(len(population)), min(self.tournament_size, len(population)))
+            best_idx = max(tournament, key=lambda i: fitnesses[i])
+            selected.append(population[best_idx].copy())
+        return selected
+
+    def _crossover(self, p1, p2):
+        alpha = random.random()
+        c1, c2 = {}, {}
+        keys = [k for k in p1.keys() if k in p2]
+        if random.random() < 0.5:
+            for key in keys:
+                c1[key] = alpha * p1[key] + (1 - alpha) * p2[key]
+                c2[key] = (1 - alpha) * p1[key] + alpha * p2[key]
+        else:
+            c1 = p1.copy()
+            c2 = p2.copy()
+        return c1, c2
+
+    def _mutation(self, individual):
+        new_ind = individual.copy()
+        if random.random() < self.mutation_rate:
+            keys = list(new_ind.keys())
+            for key in keys:
+                if random.random() < self.mutation_rate:
+                    new_ind[key] *= random.uniform(0.9, 1.1)
+        return new_ind
+
+    def _are_similar(self, ind1, ind2, threshold=0.05):
+        for key in ind1:
+            if key in ind2:
+                denom = max(abs(ind1[key]), abs(ind2[key])) + 1e-6
+                if abs(ind1[key] - ind2[key]) / denom > threshold:
+                    return False
+        return True
+
+    def _create_variant(self, individual, factor=0.1):
+        if self.create_variant_func:
+            return self.create_variant_func(individual, factor)
+        variant = individual.copy()
+        for key in variant:
+            if random.random() < 0.8:
+                variant[key] += random.uniform(-factor, factor) * individual[key]
+        return variant
+
+
+def run_multiple_optimizations(fitness_func, initialize_func, create_variant_func=None,
+                               population_size=300, generations=500,
+                               repetitions=3, progress_callback=None):
+    """Run GA multiple times and return the best overall result."""
+    all_solutions = []
+    best_result = None
+    best_fitness = -float('inf')
+
+    for run in range(repetitions):
+        base_progress = (run / repetitions) * 100
+
+        def wrapped_cb(progress, info, _base=base_progress, _reps=repetitions, _run=run):
+            if progress_callback:
+                adj_progress = _base + (progress / 100) * (100 / _reps)
+                adj_info = info.copy() if isinstance(info, dict) else {}
+                adj_info["status"] = f"第{_run+1}次运行（共{_reps}次）: {info.get('status', '')}"
+                try:
+                    progress_callback(adj_progress, adj_info)
+                except Exception:
+                    pass
+
+        ga = GeneticAlgorithm(
+            fitness_func=fitness_func,
+            initialize_func=initialize_func,
+            create_variant_func=create_variant_func,
+            population_size=population_size,
+            generations=generations,
+        )
+        result = ga.optimize(wrapped_cb)
+
+        if result and 'all_solutions' in result:
+            all_solutions.extend(result['all_solutions'])
+            if result['best_fitness'] > best_fitness:
+                best_fitness = result['best_fitness']
+                best_result = result
+
+    if not all_solutions:
+        raise ValueError("多次优化运行都未能找到有效解决方案")
+
+    all_solutions.sort(key=lambda x: x['fitness'], reverse=True)
+    top_solutions = all_solutions[:3]
+    while len(top_solutions) < 3:
+        top_solutions.append(top_solutions[0].copy())
+
+    final = best_result.copy() if best_result else {}
+    final['all_solutions'] = top_solutions
+    final['is_feasible'] = best_fitness >= 0.74 - 1e-6
+    final['feasibility_threshold'] = 0.74
+    return final
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Process Optimizer (ported from process_optimization.py)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ProcessOptimizer:
+    """管件成型工艺参数优化器 — GA-based optimizer for tube forming parameters."""
+
+    def __init__(self, analysis_results: Dict[str, Any],
+                 d_precision=0, t_precision=1, l_precision=0, add1=10, add2=10):
+        self.analysis_results = analysis_results
+
+        # Handle both DataFrame and list-of-dicts for wall_thickness_data
+        wt_data = analysis_results.get('wall_thickness_data', [])
+        if isinstance(wt_data, list):
+            import pandas as pd
+            self.df = pd.DataFrame(wt_data)
+        else:
+            self.df = wt_data
+
+        self.segments = analysis_results.get('segments', {})
+
+        required_columns = ['中心线长度(mm)', '壁厚(mm)', '外径周长(mm)']
+        for col in required_columns:
+            if col not in self.df.columns:
+                raise ValueError(f"数据缺少必要的列: {col}")
+
+        self.df = self.df.sort_values(by='中心线长度(mm)').reset_index(drop=True)
+        self.dD = self.df['外径周长(mm)'] / np.pi
+
+        # Known parameters
+        self.D1 = 0
+        self.D3 = 0
+        self.L4 = 0
+        self.L = 0
+        self.wall = [self.segments.get('T1', 0), self.segments.get('T2', 0),
+                     self.segments.get('T3', 0), self.segments.get('T4', 0)]
+        self.T0 = 0
+        self.L0 = 0
+        self.L1 = 0
+        self.L2 = 0
+        self.L3 = 0
+
+        valid_wall = [x for x in self.wall if x > 0]
+        if not valid_wall:
+            raise ValueError("所有壁厚值都无效（≤0），无法进行工艺优化。")
+
+        self.T1 = max(self.wall)
+        self.T2 = min(valid_wall)
+        self.T3 = 0
+        for t in self.wall:
+            if self.T2 < t < self.T1:
+                self.T3 = t
+            elif self.T1 == self.T2:
+                self.T3 = self.T1
+        if not self.T3:
+            self.T3 = self.T2
+
+        self.d_precision = d_precision
+        self.t_precision = t_precision
+        self.l_precision = l_precision
+        self.add1 = add1
+        self.add2 = add2
+        self.tube_volume = analysis_results.get('volume', 0)
+        self.area_change_ratio = 0.0
+        self.outer_extension_ratio = 0.0
+
+        self._extract_diameters()
+        self._calculate_total_length()
+
+        self.population_size = 500
+        self.generations = 500
+        self.mutation_rate = 0.2
+        self.elite_size = 10
+        self.tournament_size = 5
+        self.precision_settings = {
+            'd_precision': d_precision,
+            't_precision': t_precision,
+            'l_precision': l_precision,
+        }
+
+    def _extract_diameters(self):
+        if 'D1' in self.segments and 'D3' in self.segments and self.segments['D1'] > 0 and self.segments['D3'] > 0:
+            self.D1 = self.segments['D1']
+            self.D3 = self.segments['D3']
+            return
+        if self.df is None or self.df.empty:
+            raise ValueError("无法提取直径：壁厚数据为空。")
+        perimeters = self.df['外径周长(mm)'].values
+        valid = perimeters[perimeters > 0]
+        if len(valid) == 0:
+            raise ValueError("无有效外径周长数据。")
+        self.D3 = round(float(np.min(valid)) / np.pi, 2)
+        self.D1 = round(float(np.max(valid)) / np.pi, 2)
+
+    def _calculate_total_length(self):
+        if 'actual_z_length' in self.analysis_results and self.analysis_results['actual_z_length']:
+            self.L = self.analysis_results['actual_z_length']
+        else:
+            raise ValueError("缺少actual_z_length数据。")
+        self.L4 = self.segments.get('TL4', 0)
+
+    def _initialize_population(self, population_size=None):
+        pop_size = population_size or self.population_size
+        population = []
+        for _ in range(pop_size):
+            D0 = random.uniform(max(self.D3 + 0.5, self.D1 / 1.8), self.D1 - 0.5)
+            D2 = random.uniform(self.D3 + 0.5, min(self.D3 / 0.7, D0 - 0.5))
+            population.append({'D0': D0, 'D2': D2})
+        return population
+
+    def _calculate_material_length(self, D0, T0, D3, T3, add1, add2):
+        area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)
+        if area <= 0:
+            raise ValueError(f"素材截面积≤0: D0={D0}, T0={T0}")
+        if self.tube_volume <= 0:
+            raise ValueError(f"管件体积数据缺失: {self.tube_volume}")
+        taper_margin = np.pi * ((D3 / 2) ** 2 - ((D3 / 2) - T3) ** 2) * add2
+        L0 = self.tube_volume / area * 1.3 + taper_margin / area + add1
+        return float(L0)
+
+    def _calculate_fitness(self, individual):
+        D0 = round(individual['D0'], self.d_precision)
+        D2 = individual['D2']
+        T0 = 0
+        L4 = self.L4
+
+        # Find L1 position where D0 >= diameter curve
+        for index, length in enumerate(self.df['中心线长度(mm)']):
+            if index < 5:
+                continue
+            if D0 >= self.dD.iloc[index]:
+                self.L1 = length
+                break
+        L1 = self.L1
+
+        # Find L2 position
+        for index, length in enumerate(self.df['中心线长度(mm)']):
+            if index < 5:
+                continue
+            if D2 >= self.dD.iloc[index]:
+                self.L2 = length - L1
+                break
+        L2 = self.L2
+        L3 = max(0, self.L - L1 - L2 - L4)
+        self.L3 = L3
+
+        T0 = round(self.T1 * self.D1 / D0, 1)
+        self.T0 = T0
+
+        try:
+            L0 = round(self._calculate_material_length(D0, T0, self.D3, self.T3, self.add1, self.add2), self.l_precision)
+        except ValueError:
+            return -10
+        self.L0 = L0
+
+        fitness = 0
+        max_penalty = 3
+
+        has_taper = abs(D0 - D2) > 0.5
+        self.area_change_ratio = 0
+        self.outer_extension_ratio = 0
+
+        # 1. Expansion coefficient (25%)
+        if L1 > 0 and D0 < self.D1:
+            flaring_ratio = (self.D1 - D0) / D0
+            if flaring_ratio > 0.8:
+                fitness -= max_penalty
+            else:
+                fitness += min(1.0, (0.8 / flaring_ratio) * 0.25)
+
+        # 2. TP/Normal draw coefficient (25%)
+        if L2 > 0 and D0 > D2:
+            area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)
+            position = L1 + L2
+            position_index = len(self.df) - 1
+            for i, length in enumerate(self.df['中心线长度(mm)']):
+                if length >= position:
+                    position_index = i
+                    break
+            TT2 = self.df['壁厚(mm)'].iloc[position_index]
+            area_2 = np.pi * ((D2 / 2) ** 2 - ((D2 / 2) - TT2) ** 2)
+            if area_0 > 0:
+                self.area_change_ratio = (area_0 - area_2) / area_0
+
+            min_b, max_b = 0.20, 0.25
+            if min_b <= self.area_change_ratio <= max_b:
+                fitness += min(1.0, (max_b / self.area_change_ratio) * 0.25)
+            elif self.area_change_ratio < min_b:
+                fitness -= 5 * (min_b - self.area_change_ratio) / min_b
+            else:
+                fitness -= 5 * (self.area_change_ratio - max_b) / max_b
+
+        # 3. Taper coefficient (25%)
+        if L3 > 0 and D2 > self.D3:
+            self.outer_extension_ratio = (D2 - self.D3) / D2
+            if self.outer_extension_ratio > 0.3:
+                fitness -= max_penalty
+            else:
+                fitness += min(1.0, 0.3 / self.outer_extension_ratio * 0.25)
+
+        # Penalties
+        penalty = 0
+        if L1 > 0:
+            if L1 > 150:
+                penalty += max_penalty
+            elif abs(L1 - 100) > 30:
+                penalty += (abs(L1 - 100) - 30) / 100 * 2
+        if L2 > 0:
+            if L2 > 150:
+                penalty += max_penalty
+            elif abs(L2 - 100) > 30:
+                penalty += (abs(L2 - 100) - 30) / 100 * 2
+        fitness -= penalty
+
+        if D0 >= self.D1 or D0 <= self.D3:
+            fitness -= max_penalty
+        if D2 > D0 or D2 <= self.D3:
+            fitness -= max_penalty
+        if T0 < round(self.T1, 1) or T0 > 2 * self.T2:
+            fitness -= max_penalty
+
+        TL1 = self.segments.get('TL1', 0)
+        if L1 > TL1 and TL1 > 0:
+            fitness -= max_penalty
+        if L3 > 700:
+            fitness -= max_penalty
+
+        return fitness
+
+    def _calculate_fitness_change(self, individual):
+        """Calculate fitness for manual parameter change (returns detailed info)."""
+        fitness = self._calculate_fitness(individual)
+        return fitness, self.T0, self.L1, self.L2, self.L3, self.L0, self.area_change_ratio, self.outer_extension_ratio
+
+    def _create_variant(self, individual, variation_factor=0.1):
+        variant = individual.copy()
+        for key in ['D0', 'D2']:
+            if random.random() < 0.8:
+                variant[key] += random.uniform(-variation_factor, variation_factor) * individual[key]
+        variant['D0'] = max(self.D3 + 0.5, min(self.D1 - 0.5, variant['D0']))
+        variant['D2'] = max(self.D3 + 0.5, min(variant['D0'] - 0.5, variant['D2']))
+        return variant
+
+    def _format_solution(self, individual, fitness, index):
+        d_p = self.precision_settings.get('d_precision', 1)
+        t_p = self.precision_settings.get('t_precision', 1)
+        l_p = self.precision_settings.get('l_precision', 0)
+        return {
+            'name': f"方案{index}" if index > 0 else "最佳方案",
+            'D0': round(individual['D0'], d_p),
+            'T0': round(self.T0, t_p),
+            'L0': round(self.L0, l_p),
+            'D1': round(self.D1, 2),
+            'D2': round(individual['D2'], 2),
+            'D3': round(self.D3, 2),
+            'L1': round(self.L1, 2),
+            'L2': round(self.L2, 2),
+            'L3': round(self.L3, 2),
+            'L4': round(self.L4, 2),
+            'T1': round(self.T1, 2),
+            'T2': round(self.T2, 2),
+            'T3': round(self.T3, 2),
+            'fitness': round(fitness, 4),
+            'area_change_rate': round(self.area_change_ratio * 100, 2),
+            'outer_extension_ratio': round(self.outer_extension_ratio * 100, 2),
+        }
+
+    def _convert_ga_result(self, ga_result):
+        """Convert GA result into final optimization result."""
+        if not ga_result or 'all_solutions' not in ga_result:
+            default = self._initialize_population(1)[0]
+            f = self._calculate_fitness(default)
+            return {
+                'status': 'warning',
+                'solutions': [self._format_solution(default, f, 1)],
+                'best_fitness': f,
+                'fitness_history': {'best': [f], 'average': [f]},
+                'computation_time': 0,
+                'is_feasible': False,
+            }
+
+        solutions = []
+        for i, sol_data in enumerate(ga_result['all_solutions']):
+            ind = sol_data.get('individual')
+            fit = sol_data.get('fitness')
+            if ind and fit is not None:
+                self._calculate_fitness(ind)
+                solutions.append(self._format_solution(ind, fit, i + 1))
+
+        if not solutions:
+            default = self._initialize_population(1)[0]
+            f = self._calculate_fitness(default)
+            solutions = [self._format_solution(default, f, 1)]
+
+        return {
+            'status': 'success',
+            'solutions': solutions,
+            'best_fitness': ga_result.get('best_fitness', 0),
+            'fitness_history': {
+                'best': ga_result.get('best_fitnesses', []),
+                'average': ga_result.get('avg_fitnesses', []),
+            },
+            'computation_time': ga_result.get('computation_time', 0),
+            'is_feasible': ga_result.get('is_feasible', False),
+        }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Public API
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def optimize_process_parameters(analysis_results: Dict[str, Any],
+                                progress_callback=None,
+                                population_size=300, generations=200,
+                                repetitions=1,
+                                d_precision=0, t_precision=1, l_precision=0,
+                                add1=10, add2=10) -> Dict[str, Any]:
+    """
+    Main entry point for process parameter optimization.
+
+    Args:
+        analysis_results: dict from PP TAB1/TAB2 with keys:
+            - wall_thickness_data: list of dicts or DataFrame with columns
+              '中心线长度(mm)', '壁厚(mm)', '外径周长(mm)'
+            - segments: dict with T1..T4, TL1..TL4, D1, D3
+            - actual_z_length: float
+            - volume: float
+        progress_callback: fn(pct: float, info: dict)
+        population_size, generations, repetitions: GA hyperparams
+        d_precision, t_precision, l_precision: rounding
+        add1, add2: material length margins
+
+    Returns:
+        dict with 'status', 'solutions' list, 'best_fitness',
+        'fitness_history', 'computation_time', 'is_feasible'
+    """
+    try:
+        optimizer = ProcessOptimizer(
+            analysis_results, d_precision, t_precision, l_precision, add1, add2
+        )
+        optimizer.precision_settings = {
+            'd_precision': min(max(0, d_precision), 3),
+            't_precision': min(max(0, t_precision), 3),
+            'l_precision': min(max(0, l_precision), 3),
+        }
+
+        def wrapper_cb(progress, info):
+            if progress_callback:
+                try:
+                    progress_callback(progress, info)
+                except Exception:
+                    pass
+
+        ga_result = run_multiple_optimizations(
+            fitness_func=optimizer._calculate_fitness,
+            initialize_func=optimizer._initialize_population,
+            create_variant_func=optimizer._create_variant,
+            population_size=population_size,
+            generations=generations,
+            repetitions=repetitions,
+            progress_callback=wrapper_cb,
+        )
+
+        result = optimizer._convert_ga_result(ga_result)
+
+        if 'is_feasible' in ga_result:
+            result['is_feasible'] = ga_result['is_feasible']
+            if not ga_result['is_feasible']:
+                result['status'] = 'warning'
+                result['warning'] = '基础方案不能求出满足所有约束条件的可行解，建议调整参数'
+
+        return result
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return {
+            'status': 'error',
+            'error': str(e),
+            'solutions': [],
+            'best_fitness': 0,
+            'is_feasible': False,
+        }

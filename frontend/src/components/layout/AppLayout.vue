@@ -1,0 +1,47 @@
+<template>
+  <div class="app-layout">
+    <AppSidebar />
+    <div class="main-area" :class="{ 'sidebar-collapsed': appStore.sidebarCollapsed }">
+      <AppHeader />
+      <main class="main-content">
+        <router-view />
+      </main>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import AppSidebar from './AppSidebar.vue'
+import AppHeader from './AppHeader.vue'
+import { useAppStore } from '@/stores/app'
+
+const appStore = useAppStore()
+</script>
+
+<style scoped>
+.app-layout {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.main-area {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin-left: 240px;
+  transition: margin-left 0.3s ease;
+}
+
+.main-area.sidebar-collapsed {
+  margin-left: 64px;
+}
+
+.main-content {
+  flex: 1;
+  overflow: hidden;
+  position: relative;
+  background-color: #f5f7fa;
+}
+</style>

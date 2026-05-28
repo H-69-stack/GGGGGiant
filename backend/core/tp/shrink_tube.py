@@ -1,0 +1,183 @@
+"""
+TP Shrink Tube Calculator - Main business logic for TP tube module.
+"""
+import os
+import json
+import zipfile
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.styles import Alignment
+
+from core.common.db import MoldDB
+from core.common.file_utils import ensure_dir
+from core.common.params import df_to_dict
+from core.tp.molds.tp_molds import (
+    DC0128_AD01, DC0128_AD01_, DC0128_ADIE, DC0128_ADIE_,
+    DC0128_ADBT, DC0128_ADBT_, DC0128_AD04,
+)
+
+from config import STATIC_DIR, EXPORTS_DIR
+
+# Mold configurations based on conditions
+TP_MOLDS = {
+    'apply_taper_true': ['裁剪夹模1', '裁剪夹模2', '抽管退料模', '抽管芯轴', '抽套模'],
+    'apply_taper_false_special_thinkness_true': [
+        '裁剪夹模1', '裁剪夹模2', '抽管退料模', '抽管芯轴', '抽套模', '成型抽套模', '成型抽管芯轴'
+    ],
+    'apply_taper_false_special_thinkness_false': ['裁剪夹模1', '裁剪夹模2', '抽管退料模', '抽管芯轴', '抽套模'],
+}
+
+DRAWING_NUMBERS = {
+    '裁剪夹模1': 'AD01', '裁剪夹模2': 'AD01_',
+    '抽套模': 'ADIE', '成型抽套模': 'ADIE_',
+    '抽管芯轴': 'ADBT', '成型抽管芯轴': 'ADBT_',
+    '抽管退料模': 'AD04',
+}
+
+PARAM_DESC_PATH = os.path.join(STATIC_DIR, 'param_configs', 'tp', 'Parameter_Description.json')
+PARAM_CALC_PATH = os.path.join(STATIC_DIR, 'param_configs', 'tp', 'Parameter_Calculate_Method.json')
+
+
+class TPShrinkTubeCalculator:
+    """TP shrink tube mold parameter calculator."""
+
+    def __init__(self):
+        self.tube_df_params = None
+        self.mold_objects = {}
+        self.db = MoldDB('tp')
+
+        self.param_description = {}
+        self.param_calc_method = {}
+        if os.path.exists(PARAM_DESC_PATH):
+            with open(PARAM_DESC_PATH, 'r', encoding='utf-8') as f:
+                self.param_description = json.load(f)
+        if os.path.exists(PARAM_CALC_PATH):
+            with open(PARAM_CALC_PATH, 'r', encoding='utf-8') as f:
+                self.param_calc_method = json.load(f)
+
+    def load_tube_from_params(self, df_params):
+        """Load tube parameters from DataFrame."""
+        self.tube_df_params = df_params
+
+    def get_tube_params(self):
+        """Get tube parameters as dictionary."""
+        if self.tube_df_params is None:
+            return {}
+        return df_to_dict(self.tube_df_params)
+
+    def _get_next_graph_number(self, mold_name):
+        """Generate the next graph number."""
+        base_number = DRAWING_NUMBERS.get(mold_name, 'XXXX')
+        current_max = self.db.query_max_graph_number('DC0128', base_number)
+        next_num = current_max + 1
+        return f"{base_number}{str(next_num).zfill(4)}"
+
+    def calculate(self, user_name, apply_taper, mold_list, special_thickness, interference_length=0):
+        """
+        Calculate TP mold parameters.
+
+        Args:
+            user_name: Designer name
+            apply_taper: Whether taper is applied
+            mold_list: List of mold names to calculate
+            special_thickness: Whether special thickness applies
+            interference_length: Interference length for mandrel
+        """
+        if self.tube_df_params is None:
+            return None
+
+        self.mold_objects = {}
+        tube_params = self.get_tube_params()
+
+        ext_params = {
+            '车种规格': tube_params.get('车种规格', '/'),
+            '设计者': user_name,
+            '图号': '',
+        }
+
+        mold_factory = {
+            '裁剪夹模1': DC0128_AD01,
+            '裁剪夹模2': DC0128_AD01_,
+            '抽套模': DC0128_ADIE,
+            '成型抽套模': DC0128_ADIE_,
+            '抽管芯轴': lambda: DC0128_ADBT(interference_length),
+            '成型抽管芯轴': DC0128_ADBT_,
+            '抽管退料模': DC0128_AD04,
+        }
+
+        for mold_name in mold_list:
+            if mold_name not in mold_factory:
+                continue
+
+            ext_params['图号'] = self._get_next_graph_number(mold_name)
+            factory = mold_factory[mold_name]
+            mold = factory() if callable(factory) and not isinstance(factory, type) else factory()
+            mold.set_params(self.tube_df_params, ext_params)
+            self.mold_objects[mold_name] = mold
+
+        return self.mold_objects
+
+    def modify_parameter(self, mold_name, key, value):
+        """Modify a parameter for a specific mold."""
+        if mold_name in self.mold_objects:
+            self.mold_objects[mold_name]._modify_parameters(key, value)
+
+    def get_all_params(self):
+        """Get all calculated parameters."""
+        result = {'管件参数': self.get_tube_params()}
+        for mold_name, mold in self.mold_objects.items():
+            params = df_to_dict(mold.get_params())
+            result[params.get('图号', mold_name)] = params
+        return result
+
+    def get_molds_params_summary(self):
+        """Get mold parameters summary for display."""
+        result = {}
+        for mold_name, mold in self.mold_objects.items():
+            result[mold_name] = mold.get_params().to_dict(orient='records')
+        return result
+
+    def save_all(self):
+        """Save all parameters to database."""
+        all_params = self.get_all_params()
+        for key, params in all_params.items():
+            if key != '管件参数' and isinstance(params, dict):
+                graph_number = params.get('图号', '')
+                if graph_number:
+                    base = graph_number[:-4] if len(graph_number) > 4 else graph_number
+                    self.db.insert_data('DC0128', base, params)
+
+    def export_zip(self):
+        """Export results as ZIP file."""
+        tube_params = self.get_tube_params()
+        vehicle = tube_params.get('车种规格', 'tp_output')
+        output_dir = os.path.join(EXPORTS_DIR, vehicle)
+        ensure_dir(output_dir)
+
+        # Excel summary
+        excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')
+        with pd.ExcelWriter(excel_path, engine='openpyxl', mode='w') as writer:
+            if self.tube_df_params is not None:
+                self.tube_df_params.to_excel(writer, sheet_name='管件参数', index=False)
+            for mold_name, mold in self.mold_objects.items():
+                mold.get_params().to_excel(writer, sheet_name=mold_name, index=False)
+
+        # Format
+        wb = load_workbook(excel_path)
+        for ws in wb.worksheets:
+            ws.column_dimensions['A'].width = 20
+            ws.column_dimensions['B'].width = 30
+            for row in ws.iter_rows():
+                for cell in row:
+                    cell.alignment = Alignment(horizontal='center', vertical='center')
+        wb.save(excel_path)
+        wb.close()
+
+        # ZIP
+        zip_path = os.path.join(EXPORTS_DIR, f'{vehicle}.zip')
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for root, dirs, files in os.walk(output_dir):
+                for file in files:
+                    fp = os.path.join(root, file)
+                    zf.write(fp, os.path.relpath(fp, output_dir))
+        return zip_path

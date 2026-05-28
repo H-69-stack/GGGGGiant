@@ -1,0 +1,12 @@
+flask>=3.0
+flask-cors
+flask-socketio
+pandas
+openpyxl
+numpy
+scipy
+trimesh
+ezdxf
+scikit-learn
+tqdm
+cryptography

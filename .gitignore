@@ -1,0 +1,59 @@
+# ─── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.egg-info/
+.eggs/
+build/
+develop-eggs/
+dist-python/
+
+# ─── Virtual environments ────────────────────────────────
+.venv/
+venv/
+env/
+.env
+.env.local
+.env.*.local
+
+# ─── Frontend / Node ─────────────────────────────────────
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ─── Backend runtime data (not source) ───────────────────
+backend/database/
+backend/data/
+backend/uploads/
+backend/cache/
+backend/exports/
+backend/logs/
+backend/**/uploads/
+backend/**/cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# ─── IDE / editor / OS ───────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

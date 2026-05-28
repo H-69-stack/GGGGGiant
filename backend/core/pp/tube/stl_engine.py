@@ -1,0 +1,481 @@
+"""STL tube analysis engine — implements algorithms A and B in one place.
+
+The only behavioural difference between A and B is whether we PCA-rotate
+the mesh so the long axis aligns with +Z before the first slicing pass.
+Everything downstream (centerline build, secondary cut, end-trimming) is
+identical.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+
+from .geometry import (
+    centerline_tangents,
+    cumulative_lengths,
+    hull_and_inner,
+    pca_long_axis,
+    rotation_between_vectors,
+    smooth_centerline_savgol,
+    sparse_indices_by_arc_length,
+    trim_and_extrapolate_centerline,
+    trim_and_extrapolate_series,
+)
+from .workers import stl_secondary_cut_chunk, stl_slice_z_chunk
+
+logger = logging.getLogger(__name__)
+
+try:
+    import trimesh
+except ImportError:  # pragma: no cover — handled at runtime
+    trimesh = None  # type: ignore[assignment]
+
+
+_SLICE_STEP_MM = 1.0
+
+
+def _progress(cb, pct: int, msg: str) -> None:
+    if cb is None:
+        return
+    try:
+        cb(int(pct), str(msg))
+    except Exception:
+        pass
+
+
+def _load_mesh(file_path: str) -> "trimesh.Trimesh":
+    mesh = trimesh.load(file_path)
+    if isinstance(mesh, trimesh.Scene):
+        geoms = list(getattr(mesh, "geometry", {}).values())
+        if not geoms:
+            raise ValueError("STL文件不含任何几何体")
+        mesh = trimesh.util.concatenate(geoms)
+    if mesh.is_empty:
+        raise ValueError("STL文件为空")
+    return mesh
+
+
+def _serialize_mesh(mesh: "trimesh.Trimesh") -> bytes:
+    """Export to binary STL bytes; the resulting payload pickles cheaply."""
+    return mesh.export(file_type="stl")
+
+
+def _parallel_slice_z(
+    mesh: "trimesh.Trimesh",
+    z_values: np.ndarray,
+    *,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    progress_lo: int = 10,
+    progress_hi: int = 55,
+) -> List[dict]:
+    """Slice the mesh at every Z in `z_values` using a process pool.
+
+    Falls back to the in-process worker if multiprocessing is unavailable
+    or there are very few slices.
+    """
+    n_total = len(z_values)
+    if n_total == 0:
+        return []
+
+    cpu = max(1, (os.cpu_count() or 2) - 1)
+    chunk_size = max(8, math.ceil(n_total / (cpu * 4)))
+
+    if n_total < 16 or cpu == 1:
+        mesh_bytes = _serialize_mesh(mesh)
+        results = stl_slice_z_chunk((mesh_bytes, z_values.tolist()))
+        results.sort(key=lambda r: r["z"])
+        _progress(progress_cb, progress_hi, "一次切割完成")
+        return results
+
+    mesh_bytes = _serialize_mesh(mesh)
+    chunks = [z_values[i: i + chunk_size].tolist() for i in range(0, n_total, chunk_size)]
+
+    results: List[dict] = []
+    completed = 0
+    try:
+        with ProcessPoolExecutor(max_workers=cpu) as executor:
+            futures = [executor.submit(stl_slice_z_chunk, (mesh_bytes, chunk)) for chunk in chunks]
+            for fut in as_completed(futures):
+                try:
+                    chunk_res = fut.result()
+                    results.extend(chunk_res)
+                except Exception as exc:  # pragma: no cover
+                    logger.warning("一次切割子进程失败: %s", exc)
+                completed += 1
+                pct = progress_lo + int((completed / len(futures)) * (progress_hi - progress_lo))
+                _progress(progress_cb, pct, f"一次切割 {completed}/{len(futures)} 批")
+    except Exception as exc:
+        logger.warning("一次切割并行失败，回退串行: %s", exc)
+        results = stl_slice_z_chunk((mesh_bytes, z_values.tolist()))
+
+    results.sort(key=lambda r: r["z"])
+    return results
+
+
+def _parallel_secondary_cut(
+    mesh: "trimesh.Trimesh",
+    centerline: np.ndarray,
+    tangents: np.ndarray,
+    *,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    progress_lo: int = 60,
+    progress_hi: int = 88,
+) -> List[Optional[dict]]:
+    n = len(centerline)
+    if n == 0:
+        return []
+
+    items: List[Tuple[List[float], List[float], int]] = [
+        (centerline[i].tolist(), tangents[i].tolist(), i) for i in range(n)
+    ]
+
+    cpu = max(1, (os.cpu_count() or 2) - 1)
+    chunk_size = max(8, math.ceil(n / (cpu * 4)))
+
+    placeholder: List[Optional[dict]] = [None] * n
+
+    if n < 16 or cpu == 1:
+        mesh_bytes = _serialize_mesh(mesh)
+        results = stl_secondary_cut_chunk((mesh_bytes, items))
+        for r in results:
+            placeholder[r["idx"]] = r
+        _progress(progress_cb, progress_hi, "二次切割完成")
+        return placeholder
+
+    mesh_bytes = _serialize_mesh(mesh)
+    chunks = [items[i: i + chunk_size] for i in range(0, n, chunk_size)]
+
+    completed = 0
+    try:
+        with ProcessPoolExecutor(max_workers=cpu) as executor:
+            futures = [executor.submit(stl_secondary_cut_chunk, (mesh_bytes, chunk)) for chunk in chunks]
+            for fut in as_completed(futures):
+                try:
+                    chunk_res = fut.result()
+                    for r in chunk_res:
+                        placeholder[r["idx"]] = r
+                except Exception as exc:  # pragma: no cover
+                    logger.warning("二次切割子进程失败: %s", exc)
+                completed += 1
+                pct = progress_lo + int((completed / len(futures)) * (progress_hi - progress_lo))
+                _progress(progress_cb, pct, f"二次切割 {completed}/{len(futures)} 批")
+    except Exception as exc:
+        logger.warning("二次切割并行失败，回退串行: %s", exc)
+        mesh_bytes = _serialize_mesh(mesh)
+        for chunk in chunks:
+            for r in stl_secondary_cut_chunk((mesh_bytes, chunk)):
+                placeholder[r["idx"]] = r
+
+    return placeholder
+
+
+def _filter_outlier_sections(raw: List[dict]) -> List[dict]:
+    if len(raw) < 4:
+        return raw
+    perims = np.array([r["perimeter"] for r in raw], dtype=float)
+    median_p = float(np.median(perims))
+    if median_p <= 0:
+        return raw
+    keep = []
+    for r, p in zip(raw, perims):
+        if p <= median_p * 1.4:
+            keep.append(r)
+    return keep if len(keep) >= 4 else raw
+
+
+def _build_centerline_from_centroids(
+    raw_sections: List[dict],
+) -> Tuple[np.ndarray, List[dict]]:
+    """Take the per-slice centroids (rotated coordinates) and return a clean
+    centerline together with the (already filtered) source sections.
+    """
+    raw_sections = _filter_outlier_sections(raw_sections)
+    if len(raw_sections) < 4:
+        raise ValueError(f"有效切片太少: {len(raw_sections)}")
+
+    centroids = np.array(
+        [[r["centroid_2d"][0], r["centroid_2d"][1], r["z"]] for r in raw_sections],
+        dtype=float,
+    )
+    centroids = trim_and_extrapolate_centerline(centroids, trim=10, n_fit=5)
+    centroids = smooth_centerline_savgol(centroids, window=11, poly=3)
+    return centroids, raw_sections
+
+
+def _format_output(
+    *,
+    centerline_world: np.ndarray,
+    secondary: List[Optional[dict]],
+    primary_fallback: List[dict],
+    bounding_box_world: List[float],
+    sparse_step_mm: float,
+    inverse_rotation: Optional[np.ndarray] = None,
+    inverse_translation: Optional[np.ndarray] = None,
+) -> dict:
+    """Build the output schema expected by api/pp.py and the front-end.
+
+    `primary_fallback` is the list of first-pass sections (in *work* coords,
+    i.e. rotated for A, original for B) and is used to backfill missing
+    secondary cuts at the very ends.
+    """
+    n = len(centerline_world)
+    if n == 0:
+        return {"error": "中心线为空"}
+
+    # Inverse transform back to world coordinates for the world-frame outline.
+    def _to_world(points_3d: np.ndarray) -> np.ndarray:
+        if inverse_rotation is None:
+            return points_3d
+        out = (inverse_rotation @ points_3d.T).T
+        if inverse_translation is not None:
+            out = out + inverse_translation
+        return out
+
+    # ----- assemble per-position section data (1mm step) -----
+    sections_full: List[dict] = []
+    perim_arr = np.zeros(n, dtype=float)
+    wt_arr: List[Optional[float]] = [None] * n
+    outer_2d_per_idx: List[Optional[List[List[float]]]] = [None] * n
+    inner_2d_per_idx: List[Optional[List[List[float]]]] = [None] * n
+    outline_3d_per_idx: List[Optional[List[List[float]]]] = [None] * n
+
+    # Map primary fallback by index (1-to-1 with centerline because both have len N)
+    for i in range(n):
+        sec = secondary[i]
+        if sec is not None:
+            perim_arr[i] = float(sec["perimeter"])
+            wt = sec.get("wall_thickness")
+            wt_arr[i] = float(wt) if wt is not None else None
+            outer_2d_per_idx[i] = sec.get("outer_2d")
+            inner_2d_per_idx[i] = sec.get("inner_2d")
+            outline_world = np.asarray(sec.get("outline_3d", []), dtype=float)
+            if outline_world.size:
+                if inverse_rotation is not None:
+                    outline_world = _to_world(outline_world)
+                outline_3d_per_idx[i] = outline_world.tolist()
+        elif i < len(primary_fallback):
+            pf = primary_fallback[i]
+            perim_arr[i] = float(pf["perimeter"])
+            wt = pf.get("wall_thickness")
+            wt_arr[i] = float(wt) if wt is not None else None
+            outer_2d_per_idx[i] = pf.get("outer_2d")
+            inner_2d_per_idx[i] = pf.get("inner_2d")
+
+    # ----- handle endpoint anomalies on secondary results (replace ends linearly) -----
+    perim_arr = trim_and_extrapolate_series(perim_arr, trim=10, n_fit=10)
+    wt_vals = np.array([w if w is not None else np.nan for w in wt_arr], dtype=float)
+    if np.any(np.isnan(wt_vals)):
+        # fill nans by neighbour interpolation before linear end-extrapolation
+        idx = np.arange(n)
+        valid = ~np.isnan(wt_vals)
+        if np.any(valid):
+            wt_vals = np.interp(idx, idx[valid], wt_vals[valid])
+    if np.any(np.isfinite(wt_vals)):
+        wt_vals = trim_and_extrapolate_series(wt_vals, trim=10, n_fit=10)
+
+    # ----- orient the pipe so the larger-perimeter end sits at 0 mm -----
+    # Compare the average perimeter over the first/last "core" window
+    # (skip the trimmed/extrapolated end zones to avoid bias).
+    core_window = max(5, min(20, n // 10))
+    head_perim = float(np.mean(perim_arr[10: 10 + core_window])) if n > 30 else float(np.mean(perim_arr[:core_window]))
+    tail_perim = float(np.mean(perim_arr[-(10 + core_window): -10])) if n > 30 else float(np.mean(perim_arr[-core_window:]))
+    if tail_perim > head_perim + 1e-6:
+        centerline_world = centerline_world[::-1]
+        perim_arr = perim_arr[::-1]
+        wt_vals = wt_vals[::-1]
+        outer_2d_per_idx = list(reversed(outer_2d_per_idx))
+        inner_2d_per_idx = list(reversed(inner_2d_per_idx))
+        outline_3d_per_idx = list(reversed(outline_3d_per_idx))
+
+    cum = cumulative_lengths(centerline_world.tolist())
+
+    # ----- backfill outer_2d / inner_2d / outline_3d at trimmed ends -----
+    def _first_valid_idx(arr):
+        for i, val in enumerate(arr):
+            if val is not None:
+                return i
+        return None
+
+    def _last_valid_idx(arr):
+        for i in range(len(arr) - 1, -1, -1):
+            if arr[i] is not None:
+                return i
+        return None
+
+    for buf in (outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx):
+        first = _first_valid_idx(buf)
+        last = _last_valid_idx(buf)
+        if first is None or last is None:
+            continue
+        for i in range(0, first):
+            buf[i] = buf[first]
+        for i in range(last + 1, n):
+            buf[i] = buf[last]
+
+    for i in range(n):
+        entry = {
+            "position": centerline_world[i].tolist(),
+            "perimeter": round(float(perim_arr[i]), 2),
+            "cumulative_length": round(float(cum[i]), 2),
+        }
+        if np.isfinite(wt_vals[i]):
+            entry["wall_thickness"] = round(float(wt_vals[i]), 2)
+        if outer_2d_per_idx[i] is not None:
+            entry["outer_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in outer_2d_per_idx[i]]
+        if inner_2d_per_idx[i] is not None:
+            entry["inner_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in inner_2d_per_idx[i]]
+        if outline_3d_per_idx[i] is not None:
+            # Already in world coordinates. Include so the 3D viewer can
+            # render an accurate highlight ring at any sampled position.
+            entry["outline_3d"] = [[round(p[0], 3), round(p[1], 3), round(p[2], 3)] for p in outline_3d_per_idx[i]]
+        sections_full.append(entry)
+
+    # ----- sparse sections (~every sparse_step_mm) for 3D viewport -----
+    sparse_idx = sparse_indices_by_arc_length(cum, step_mm=sparse_step_mm)
+    sections: List[dict] = []
+    for i in sparse_idx:
+        entry = {
+            "position": centerline_world[i].tolist(),
+            "perimeter": round(float(perim_arr[i]), 2),
+            "cumulative_length": round(float(cum[i]), 2),
+            "index": int(i),
+        }
+        if np.isfinite(wt_vals[i]):
+            entry["wall_thickness"] = round(float(wt_vals[i]), 2)
+        if outline_3d_per_idx[i] is not None:
+            outline = outline_3d_per_idx[i] + [outline_3d_per_idx[i][0]]
+            entry["outline"] = [[round(p[0], 3), round(p[1], 3), round(p[2], 3)] for p in outline]
+        sections.append(entry)
+
+    # ----- wall thickness stats over the *core* portion (exclude extrapolated ends) -----
+    core_wt = [s["wall_thickness"] for s in sections_full[10: max(11, len(sections_full) - 10)] if "wall_thickness" in s]
+    wt_stats = None
+    if core_wt:
+        arr = np.array(core_wt, dtype=float)
+        wt_stats = {
+            "median_mm": round(float(np.median(arr)), 2),
+            "mean_mm": round(float(np.mean(arr)), 2),
+            "min_mm": round(float(np.min(arr)), 2),
+            "max_mm": round(float(np.max(arr)), 2),
+            "count": int(len(arr)),
+        }
+
+    return {
+        "sections": sections,
+        "sections_full": sections_full,
+        "center_line_points": centerline_world.tolist(),
+        "center_line_length": round(float(cum[-1]) if cum else 0.0, 2),
+        "wall_thickness_stats": wt_stats,
+        "bounding_box": bounding_box_world,
+    }
+
+
+def analyze_stl_tube(
+    file_path: str,
+    *,
+    algorithm: str = "A",
+    sparse_step_mm: float = 25.0,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+) -> dict:
+    if trimesh is None:
+        return {"error": "trimesh 未安装，无法分析 STL"}
+
+    try:
+        _progress(progress_callback, 2, "加载 STL 模型...")
+        mesh = _load_mesh(file_path)
+
+        if algorithm.upper() == "A":
+            _progress(progress_callback, 6, "PCA 主轴对齐...")
+            vertices = mesh.vertices
+            center = vertices.mean(axis=0)
+            long_axis = pca_long_axis(vertices)
+            rotation = rotation_between_vectors(long_axis, np.array([0.0, 0.0, 1.0]))
+            rotated_verts = (rotation @ (vertices - center).T).T
+            work_mesh = trimesh.Trimesh(vertices=rotated_verts, faces=mesh.faces)
+            inverse_rotation = rotation.T
+            inverse_translation = center
+        else:
+            _progress(progress_callback, 6, "B 算法：跳过旋转，使用原始坐标...")
+            work_mesh = mesh
+            inverse_rotation = None
+            inverse_translation = None
+
+        bounds = work_mesh.bounds
+        z_min = float(bounds[0][2]) + 1.0
+        z_max = float(bounds[1][2]) - 1.0
+        if z_max - z_min < 5.0:
+            return {"error": f"模型 Z 方向范围太小: {z_max - z_min:.1f}mm"}
+
+        z_values = np.arange(z_min, z_max + 1e-9, _SLICE_STEP_MM)
+        _progress(progress_callback, 10, f"开始一次切割 ({len(z_values)} 个截面)...")
+
+        primary = _parallel_slice_z(
+            work_mesh,
+            z_values,
+            progress_cb=progress_callback,
+            progress_lo=10,
+            progress_hi=55,
+        )
+        if len(primary) < 4:
+            return {"error": f"有效一次切割截面太少: {len(primary)}"}
+
+        _progress(progress_callback, 56, "构建中心线...")
+        centerline_work, primary_filtered = _build_centerline_from_centroids(primary)
+        tangents = centerline_tangents(centerline_work)
+
+        _progress(progress_callback, 60, "二次切割（垂直于中心线）...")
+        secondary = _parallel_secondary_cut(
+            work_mesh,
+            centerline_work,
+            tangents,
+            progress_cb=progress_callback,
+            progress_lo=60,
+            progress_hi=88,
+        )
+
+        _progress(progress_callback, 90, "构建输出...")
+        # Translate centerline back to world coordinates.
+        if inverse_rotation is not None:
+            centerline_world = (inverse_rotation @ centerline_work.T).T + inverse_translation
+        else:
+            centerline_world = centerline_work
+
+        # Map primary_filtered into per-index slots (length N == len(centerline_work)).
+        # primary_filtered length might be slightly different (we trimmed/extrapolated),
+        # so we just slice it to N for the fallback view.
+        primary_per_idx: List[dict] = []
+        for i in range(len(centerline_work)):
+            if i < len(primary_filtered):
+                primary_per_idx.append(primary_filtered[i])
+            else:
+                primary_per_idx.append(primary_filtered[-1] if primary_filtered else {"perimeter": 0.0})
+
+        bbox = mesh.bounds  # original mesh bbox
+        bbox_world = [
+            float(bbox[0][0]), float(bbox[0][1]), float(bbox[0][2]),
+            float(bbox[1][0]), float(bbox[1][1]), float(bbox[1][2]),
+        ]
+
+        out = _format_output(
+            centerline_world=centerline_world,
+            secondary=secondary,
+            primary_fallback=primary_per_idx,
+            bounding_box_world=bbox_world,
+            sparse_step_mm=sparse_step_mm,
+            inverse_rotation=inverse_rotation,
+            inverse_translation=inverse_translation,
+        )
+        out["algorithm"] = algorithm.upper()
+        _progress(progress_callback, 95, "分析完成")
+        return out
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except Exception as exc:  # pragma: no cover
+        logger.exception("STL 分析失败")
+        return {"error": f"STL 分析失败: {exc}"}
