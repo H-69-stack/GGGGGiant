@@ -40,6 +40,105 @@ except ImportError:  # pragma: no cover — handled at runtime
 _SLICE_STEP_MM = 1.0
 
 
+def _moving_average_smooth(arr: np.ndarray, window: int = 9) -> np.ndarray:
+    """Simple edge-preserving smoother used before 1mm re-sampling."""
+    if arr.size <= 2:
+        return arr.copy()
+    w = int(max(3, window))
+    if w % 2 == 0:
+        w += 1
+    if arr.size < w:
+        return arr.copy()
+    pad = w // 2
+    padded = np.pad(arr, (pad, pad), mode="edge")
+    kernel = np.ones(w, dtype=float) / float(w)
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _resample_to_integer_mm(
+    *,
+    centerline_world: np.ndarray,
+    cum: np.ndarray,
+    perim_arr: np.ndarray,
+    wt_vals: np.ndarray,
+    outer_2d_per_idx: List[Optional[List[List[float]]]],
+    inner_2d_per_idx: List[Optional[List[List[float]]]],
+    outline_3d_per_idx: List[Optional[List[List[float]]]],
+) -> Tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    List[Optional[List[List[float]]]],
+    List[Optional[List[List[float]]]],
+    List[Optional[List[List[float]]]],
+]:
+    """Resample output to 1mm integer arc-length grid and smooth curves.
+
+    Target arc-length axis is: 0, 1, 2, ..., floor(total_length).
+    Perimeter / wall-thickness are first smoothed then interpolated.
+    Geometry payloads (outer/inner/outline) are mapped by nearest source index.
+    """
+    if len(cum) < 2:
+        return (
+            centerline_world, cum, perim_arr, wt_vals,
+            outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx,
+        )
+
+    # Ensure arc-length is strictly increasing for interpolation.
+    keep = np.ones(len(cum), dtype=bool)
+    keep[1:] = np.diff(cum) > 1e-9
+    if not np.all(keep):
+        centerline_world = centerline_world[keep]
+        perim_arr = perim_arr[keep]
+        wt_vals = wt_vals[keep]
+        cum = cum[keep]
+        outer_2d_per_idx = [v for v, k in zip(outer_2d_per_idx, keep) if k]
+        inner_2d_per_idx = [v for v, k in zip(inner_2d_per_idx, keep) if k]
+        outline_3d_per_idx = [v for v, k in zip(outline_3d_per_idx, keep) if k]
+
+    if len(cum) < 2:
+        return (
+            centerline_world, cum, perim_arr, wt_vals,
+            outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx,
+        )
+
+    total_len = float(cum[-1])
+    if total_len < 1.0:
+        return (
+            centerline_world, cum, perim_arr, wt_vals,
+            outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx,
+        )
+
+    target_s = np.arange(0.0, math.floor(total_len) + 1.0, 1.0, dtype=float)
+    if target_s.size < 2:
+        target_s = np.array([0.0, total_len], dtype=float)
+
+    # Smooth + interpolate perimeter and thickness.
+    perim_sm = _moving_average_smooth(perim_arr.astype(float), window=9)
+    wt_sm = _moving_average_smooth(wt_vals.astype(float), window=9)
+    perim_new = np.interp(target_s, cum, perim_sm)
+    wt_new = np.interp(target_s, cum, wt_sm)
+
+    # Interpolate centerline xyz onto 1mm arc-length axis.
+    xyz_new = np.column_stack([
+        np.interp(target_s, cum, centerline_world[:, 0]),
+        np.interp(target_s, cum, centerline_world[:, 1]),
+        np.interp(target_s, cum, centerline_world[:, 2]),
+    ])
+
+    # Map shape payloads by nearest source sample.
+    nearest_idx = np.searchsorted(cum, target_s, side="left")
+    nearest_idx = np.clip(nearest_idx, 0, len(cum) - 1)
+    for i, s in enumerate(target_s):
+        j = nearest_idx[i]
+        if j > 0 and abs(cum[j - 1] - s) <= abs(cum[j] - s):
+            nearest_idx[i] = j - 1
+
+    outer_new = [outer_2d_per_idx[j] for j in nearest_idx]
+    inner_new = [inner_2d_per_idx[j] for j in nearest_idx]
+    outline_new = [outline_3d_per_idx[j] for j in nearest_idx]
+
+    return xyz_new, target_s, perim_new, wt_new, outer_new, inner_new, outline_new
+
+
 def _progress(cb, pct: int, msg: str) -> None:
     if cb is None:
         return
@@ -293,7 +392,7 @@ def _format_output(
         inner_2d_per_idx = list(reversed(inner_2d_per_idx))
         outline_3d_per_idx = list(reversed(outline_3d_per_idx))
 
-    cum = cumulative_lengths(centerline_world.tolist())
+    cum = np.asarray(cumulative_lengths(centerline_world.tolist()), dtype=float)
 
     # ----- backfill outer_2d / inner_2d / outline_3d at trimmed ends -----
     def _first_valid_idx(arr):
@@ -336,6 +435,36 @@ def _format_output(
             entry["outline_3d"] = [[round(p[0], 3), round(p[1], 3), round(p[2], 3)] for p in outline_3d_per_idx[i]]
         sections_full.append(entry)
 
+    # ----- normalize onto integer-mm axis and smooth curves -----
+    # This becomes the canonical section table used downstream.
+    centerline_world, cum, perim_arr, wt_vals, outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx = _resample_to_integer_mm(
+        centerline_world=centerline_world,
+        cum=cum,
+        perim_arr=perim_arr,
+        wt_vals=wt_vals,
+        outer_2d_per_idx=outer_2d_per_idx,
+        inner_2d_per_idx=inner_2d_per_idx,
+        outline_3d_per_idx=outline_3d_per_idx,
+    )
+    n = len(cum)
+    sections_full = []
+    for i in range(n):
+        entry = {
+            "position": centerline_world[i].tolist(),
+            "perimeter": round(float(perim_arr[i]), 2),
+            # Integer-mm axis as requested: 0,1,2,3,...
+            "cumulative_length": float(int(round(cum[i]))),
+        }
+        if np.isfinite(wt_vals[i]):
+            entry["wall_thickness"] = round(float(wt_vals[i]), 2)
+        if outer_2d_per_idx[i] is not None:
+            entry["outer_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in outer_2d_per_idx[i]]
+        if inner_2d_per_idx[i] is not None:
+            entry["inner_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in inner_2d_per_idx[i]]
+        if outline_3d_per_idx[i] is not None:
+            entry["outline_3d"] = [[round(p[0], 3), round(p[1], 3), round(p[2], 3)] for p in outline_3d_per_idx[i]]
+        sections_full.append(entry)
+
     # ----- sparse sections (~every sparse_step_mm) for 3D viewport -----
     sparse_idx = sparse_indices_by_arc_length(cum, step_mm=sparse_step_mm)
     sections: List[dict] = []
@@ -370,7 +499,7 @@ def _format_output(
         "sections": sections,
         "sections_full": sections_full,
         "center_line_points": centerline_world.tolist(),
-        "center_line_length": round(float(cum[-1]) if cum else 0.0, 2),
+        "center_line_length": round(float(cum[-1]) if len(cum) > 0 else 0.0, 2),
         "wall_thickness_stats": wt_stats,
         "bounding_box": bounding_box_world,
     }

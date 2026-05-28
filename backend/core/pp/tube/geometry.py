@@ -337,7 +337,7 @@ def sparse_indices_by_arc_length(
     """Pick indices into `cum_lengths` so that consecutive selected points are
     roughly `step_mm` apart along the centerline.
     """
-    if not cum_lengths:
+    if len(cum_lengths) == 0:
         return []
     total = float(cum_lengths[-1])
     if total <= 0:

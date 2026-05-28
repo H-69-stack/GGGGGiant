@@ -41,11 +41,6 @@ const routes = [
         name: 'ModelUpload',
         component: () => import('../views/upload/ModelUpload.vue')
       },
-      {
-        path: 'upload/manual',
-        name: 'ManualInput',
-        component: () => import('../views/upload/ManualInput.vue')
-      },
       // Process Planning / 工艺优化
       {
         path: 'pp/introduction',

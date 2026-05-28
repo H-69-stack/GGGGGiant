@@ -23,7 +23,6 @@
         </template>
         <el-menu-item index="/upload/introduction">模块介绍</el-menu-item>
         <el-menu-item index="/upload/model">模型文件上传</el-menu-item>
-        <el-menu-item index="/upload/manual">手工输入参数</el-menu-item>
       </el-sub-menu>
 
       <!-- Process Optimization / 工艺优化 -->

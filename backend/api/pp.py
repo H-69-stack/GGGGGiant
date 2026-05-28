@@ -255,6 +255,7 @@ def session_info():
         'thickness_stats': r.get('thickness_stats'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
         'mesh_data': r.get('mesh_data'),
+        'manual_segments': r.get('manual_segments'),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
     })
 
@@ -674,6 +675,7 @@ def tubes_save():
     data = request.get_json(silent=True) or {}
     session_id = data.get('session_id')
     display_name = (data.get('display_name') or '').strip() or None
+    manual_segments = data.get('manual_segments') or None
     if not session_id:
         return jsonify({'success': False, 'message': '缺少session_id'}), 400
 
@@ -683,6 +685,16 @@ def tubes_save():
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
 
     results = sess['results']
+
+    # Bundle the user-confirmed wall-thickness segmentation alongside the
+    # auto-analysis. This is what "把长度-壁厚对应关系" actually persists.
+    if manual_segments:
+        try:
+            results = dict(results)
+            results['manual_segments'] = manual_segments
+            sess['results'] = results
+        except Exception:
+            pass
     original_name = sess.get('original_filename') or 'unknown'
     src_path = sess.get('file_path') or ''
     src_type = (sess.get('file_type') or os.path.splitext(original_name)[1].lstrip('.') or '').lower()

@@ -47,8 +47,12 @@ export const ppApi = {
   deleteTubes(ids) {
     return api.post('/api/pp/tubes/delete', { ids })
   },
-  saveTube(id, displayName = '') {
-    return api.post('/api/pp/tubes/save', { session_id: id, display_name: displayName })
+  saveTube(id, displayName = '', manualSegments = null) {
+    return api.post('/api/pp/tubes/save', {
+      session_id: id,
+      display_name: displayName,
+      manual_segments: manualSegments,
+    })
   },
   renameTube(id, name) {
     return api.post('/api/pp/tubes/rename', { tube_id: id, name })

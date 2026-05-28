@@ -60,70 +60,204 @@
         </template>
 
         <template v-if="loadMode === 'db'">
-          <div class="db-toolbar">
-            <input v-model="dbSearch" placeholder="搜索文件名 / 显示名称" class="db-search-input" @input="loadTubes">
-            <select v-model="dbSortKey" class="db-sort-select" @change="loadTubes">
-              <option value="created_desc">最新优先</option>
-              <option value="created_asc">最早优先</option>
-              <option value="name_asc">名称 A→Z</option>
-              <option value="name_desc">名称 Z→A</option>
-              <option value="length_desc">中心线长度 ↓</option>
-              <option value="length_asc">中心线长度 ↑</option>
-            </select>
-          </div>
-          <div class="db-list" v-if="sortedTubes.length">
-            <div
-              v-for="tube in sortedTubes"
-              :key="tube.ID"
-              class="db-row"
-              :class="{ loading: loadingDbId === tube.ID }"
-              :title="`${tube.文件名} · 算法 ${tube.算法 || '-'}`"
-              @click="handleLoadTube(tube)"
-            >
-              <div class="db-row-main">
-                <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
-                <span class="db-row-meta">
-                  <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
-                  <span>{{ tube.截面数 || 0 }} 截面</span>
-                  <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
-                  <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
-                </span>
-                <span class="db-row-time">{{ tube.创建时间 || '' }}</span>
+          <div class="db-panel">
+            <div class="db-toolbar">
+              <input v-model="dbSearch" placeholder="搜索文件名 / 显示名称" class="db-search-input" @input="loadTubes">
+              <select v-model="dbSortKey" class="db-sort-select" @change="loadTubes">
+                <option value="created_desc">最新优先</option>
+                <option value="created_asc">最早优先</option>
+                <option value="name_asc">名称 A→Z</option>
+                <option value="name_desc">名称 Z→A</option>
+                <option value="length_desc">中心线长度 ↓</option>
+                <option value="length_asc">中心线长度 ↑</option>
+              </select>
+            </div>
+            <div class="db-list-head" v-if="sortedTubes.length">
+              <span class="db-list-title">历史记录</span>
+              <button class="db-list-toggle" @click="dbListExpanded = !dbListExpanded">
+                {{ dbListExpanded ? '收起' : '展开' }}
+              </button>
+            </div>
+            <div class="db-list" :class="{ expanded: dbListExpanded }" v-if="sortedTubes.length">
+              <div
+                v-for="tube in visibleSortedTubes"
+                :key="tube.ID"
+                class="db-row"
+                :class="{ loading: loadingDbId === tube.ID }"
+                :title="`${tube.文件名} · 算法 ${tube.算法 || '-'}`"
+                @click="handleLoadTube(tube)"
+              >
+                <div class="db-row-main">
+                  <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
+                  <span class="db-row-meta">
+                    <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
+                    <span>{{ tube.截面数 || 0 }} 截面</span>
+                    <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
+                    <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
+                  </span>
+                  <span class="db-row-time">{{ tube.创建时间 || '' }}</span>
+                </div>
+                <div class="db-row-actions" @click.stop>
+                  <button class="db-row-btn" title="重命名" @click="handleRenameTube(tube)">✎</button>
+                  <button class="db-row-btn danger" title="删除" @click="handleDeleteTube(tube)">✕</button>
+                </div>
               </div>
-              <div class="db-row-actions" @click.stop>
-                <button class="db-row-btn" title="重命名" @click="handleRenameTube(tube)">✎</button>
-                <button class="db-row-btn danger" title="删除" @click="handleDeleteTube(tube)">✕</button>
+            </div>
+            <el-empty v-else description="暂无历史记录" :image-size="48" />
+          </div>
+        </template>
+
+        <!-- ═══════════ 壁厚分段确认面板 ═══════════ -->
+        <div class="manual-panel" v-if="infoReady">
+          <div class="manual-title">壁厚分段确认</div>
+
+          <!-- ① 段数 -->
+          <div class="manual-row">
+            <span class="manual-label">壁厚段数</span>
+            <div class="seg-choice">
+              <button
+                v-for="n in [1, 2, 3, 4]"
+                :key="n"
+                class="seg-btn"
+                :class="{ active: manualSegmentCount === n }"
+                @click="setSegmentCount(n)"
+              >{{ n }} 段</button>
+            </div>
+          </div>
+
+          <!-- ② 每段壁厚输入 -->
+          <div class="manual-row">
+            <span class="manual-label">各段壁厚 (mm)</span>
+            <div class="thk-inputs">
+              <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
+                <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
+                <input
+                  type="number"
+                  class="thk-input"
+                  :value="t"
+                  step="0.1"
+                  min="0"
+                  @input="updateThickness(i, $event.target.value)"
+                >
               </div>
             </div>
           </div>
-          <el-empty v-else description="暂无历史记录" :image-size="48" />
-        </template>
 
-        <!-- Post-analysis actions: live right under 开始分析 -->
-        <div class="bottom-actions" v-if="infoReady">
-          <button class="action-btn" @click="handleSaveToDb">保存到数据库</button>
+          <!-- ③ 长度滑动条 -->
+          <div class="manual-row">
+            <span class="manual-label">分段位置 (mm)</span>
+            <div class="slider-block" v-if="manualSegmentCount > 1">
+              <div
+                ref="sliderTrackRef"
+                class="slider-track"
+                @mousedown="onTrackMouseDown"
+              >
+                <!-- Colored zone segments -->
+                <div
+                  v-for="(zone, i) in zoneRanges"
+                  :key="`zone-${i}`"
+                  class="slider-zone"
+                  :class="{ transition: zone.isTransition }"
+                  :style="{
+                    left: (zone.start / centerlineLength * 100) + '%',
+                    width: ((zone.end - zone.start) / centerlineLength * 100) + '%',
+                    background: zone.color,
+                  }"
+                ></div>
+                <!-- Handle thumbs -->
+                <div
+                  v-for="(b, i) in manualBoundaries"
+                  :key="`thumb-${i}`"
+                  class="slider-thumb"
+                  :class="{ dragging: draggingIdx === i }"
+                  :style="{ left: (b / centerlineLength * 100) + '%' }"
+                  @mousedown.stop="startDrag(i, $event)"
+                ></div>
+              </div>
+              <div class="boundary-inputs">
+                <div
+                  class="boundary-input-block"
+                  v-for="(b, i) in manualBoundaries"
+                  :key="`bd-${i}`"
+                >
+                  <span class="bd-label">{{ boundaryLabel(i) }}</span>
+                  <input
+                    type="number"
+                    class="bd-input"
+                    :value="Number(b).toFixed(1)"
+                    step="0.1"
+                    min="0"
+                    :max="centerlineLength"
+                    @change="updateBoundary(i, $event.target.value)"
+                  >
+                </div>
+              </div>
+            </div>
+            <div class="slider-empty" v-else>
+              单段壁厚：覆盖全长 0 – {{ centerlineLength.toFixed(1) }} mm
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- Visibility toggles -->
-      <div class="group" v-if="infoReady">
-        <label class="toggle"><span>原始网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
-        <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
-        <label class="toggle"><span>截面轮廓 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
+      <!-- Section data table -->
+      <div class="table-section" v-if="infoReady && sectionsFull.length">
+        <div class="table-title-row">
+          <div class="table-title">截面数据</div>
+          <button class="table-toggle-btn" @click="sectionTableExpanded = !sectionTableExpanded">
+            {{ sectionTableExpanded ? '收起' : `展开 (${sectionsFull.length})` }}
+          </button>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr><th>序号</th><th>累计长度<br>(mm)</th><th>周长(mm)</th><th>壁厚(mm)</th></tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(sec, i) in (sectionTableExpanded ? sectionsFull : sectionsFull.slice(0, 10))"
+                :key="i"
+                :class="{ hovered: hoveredSectionIdx === i }"
+                @mouseenter="onSectionHover(i)"
+                @mouseleave="onSectionHover(-1)"
+                @click="onSectionClick(i)"
+              >
+                <td>{{ i }}</td>
+                <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
+                <td>{{ sec.perimeter?.toFixed(1) ?? '-' }}</td>
+                <td>{{ sectionThicknessForDisplay(sec)?.toFixed(1) ?? '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-hint" v-if="!sectionTableExpanded && sectionsFull.length > 10">
+          已收纳，当前显示前 10 条，点击“展开”查看全部截面数据
+        </div>
       </div>
 
-      <!-- Display controls -->
-      <div class="group" v-if="infoReady">
-        <label class="label-group">
-          网格透明度
-          <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
-        </label>
+      <!-- Save action after section-data block -->
+      <div class="bottom-actions" v-if="infoReady">
+        <button class="action-btn" @click="handleSaveToDb">保存到数据库</button>
       </div>
 
-      <!-- Legend -->
-      <div class="legend" v-if="infoReady">
-        <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
-        <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
+      <!-- Display settings -->
+      <div class="display-settings" v-if="infoReady">
+        <div class="display-settings-title">显示设置</div>
+        <div class="group">
+          <label class="toggle"><span>原始网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
+          <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
+          <label class="toggle"><span>截面轮廓 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
+        </div>
+        <div class="group">
+          <label class="label-group">
+            网格透明度
+            <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
+          </label>
+        </div>
+        <div class="legend">
+          <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
+          <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
+        </div>
       </div>
 
       <!-- Metrics -->
@@ -148,31 +282,6 @@
         </div>
       </div>
 
-      <!-- Section data table -->
-      <div class="table-section" v-if="infoReady && sectionsFull.length">
-        <div class="table-title">截面数据</div>
-        <table class="data-table">
-          <thead>
-            <tr><th>#</th><th>周长(mm)</th><th>累计长度(mm)</th><th>壁厚(mm)</th></tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="(sec, i) in sectionsFull.slice(0, 50)"
-              :key="i"
-              :class="{ hovered: hoveredSectionIdx === i }"
-              @mouseenter="onSectionHover(i)"
-              @mouseleave="onSectionHover(-1)"
-              @click="onSectionClick(i)"
-            >
-              <td>{{ i }}</td>
-              <td>{{ sec.perimeter?.toFixed(1) ?? '-' }}</td>
-              <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
-              <td>{{ sec.wall_thickness?.toFixed(1) ?? '-' }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <div class="table-hint" v-if="sectionsFull.length > 50">仅显示前50行</div>
-      </div>
     </aside>
 
     <!-- ═══════════ MAIN AREA ═══════════ -->
@@ -258,6 +367,7 @@ const dbTubes = ref([])
 const selectedDbId = ref(null)
 const dbSortKey = ref('created_desc')
 const loadingDbId = ref(null)
+const dbListExpanded = ref(false)
 
 const sortedTubes = computed(() => {
   const arr = [...dbTubes.value]
@@ -275,6 +385,10 @@ const sortedTubes = computed(() => {
   }
   return arr
 })
+const visibleSortedTubes = computed(() => {
+  const full = sortedTubes.value || []
+  return dbListExpanded.value ? full : full.slice(0, 2)
+})
 
 // Results
 const infoReady = ref(false)
@@ -283,6 +397,7 @@ const centerlineLength = ref(0)
 const sectionsFull = ref([])
 const thicknessStats = ref(null)
 const hoveredSectionIdx = ref(-1)
+const sectionTableExpanded = ref(false)
 
 // Visibility
 const showMesh = ref(true)
@@ -301,6 +416,16 @@ const perimeterChartRef = ref(null)
 const thicknessChartRef = ref(null)
 let perimChart = null
 let thickChart = null
+
+// ── Manual wall-thickness segmentation ──
+// We use N segments (1..4) with 2*(N-1) movable boundaries between
+// stable thickness zones; transitions linearly interpolate.
+const manualSegmentCount = ref(2)
+const manualThicknesses = ref([])
+const manualBoundaries = ref([])
+const sliderTrackRef = ref(null)
+const draggingIdx = ref(-1)
+const segPalette = ['#1478ff', '#5fb8b0', '#ffa726', '#ef5350']
 
 // File input ref
 const fileInputRef = ref(null)
@@ -329,6 +454,208 @@ const perimMax = computed(() => {
   if (!sectionsFull.value.length) return '--'
   return Math.max(...sectionsFull.value.map(s => s.perimeter || 0)).toFixed(1)
 })
+
+// ── Manual segmentation: helpers + computed ──
+function hexAlpha(hex, a) {
+  const r = parseInt(hex.slice(1, 3), 16)
+  const g = parseInt(hex.slice(3, 5), 16)
+  const b = parseInt(hex.slice(5, 7), 16)
+  return `rgba(${r},${g},${b},${a})`
+}
+function segColor(i) { return segPalette[i % segPalette.length] }
+function boundaryLabel(i) {
+  // Even index ⇒ end of a stable T-zone (start of transition)
+  // Odd  index ⇒ end of a transition (start of next stable zone)
+  const k = Math.floor(i / 2) + 1
+  return i % 2 === 0 ? `T${k}⤴` : `⤴T${k + 1}`
+}
+
+const zoneRanges = computed(() => {
+  const L = centerlineLength.value || 0
+  const N = manualSegmentCount.value
+  const b = manualBoundaries.value
+  const zones = []
+  if (N === 1) {
+    zones.push({ start: 0, end: L, isTransition: false, color: hexAlpha(segPalette[0], 0.2) })
+    return zones
+  }
+  for (let k = 0; k < N; k++) {
+    const stableStart = k === 0 ? 0 : (b[2 * k - 1] ?? 0)
+    const stableEnd = k === N - 1 ? L : (b[2 * k] ?? L)
+    zones.push({
+      start: stableStart,
+      end: stableEnd,
+      isTransition: false,
+      color: hexAlpha(segPalette[k], 0.22),
+    })
+    if (k < N - 1) {
+      zones.push({
+        start: b[2 * k] ?? 0,
+        end: b[2 * k + 1] ?? L,
+        isTransition: true,
+        color: '#e4e7ed',
+      })
+    }
+  }
+  return zones
+})
+
+function manualThicknessAt(x) {
+  const L = centerlineLength.value
+  const N = manualSegmentCount.value
+  const b = manualBoundaries.value
+  const T = manualThicknesses.value
+  if (!T.length) return 0
+  if (N === 1) return T[0]
+  for (let k = 0; k < N; k++) {
+    const stableStart = k === 0 ? 0 : b[2 * k - 1]
+    const stableEnd = k === N - 1 ? L : b[2 * k]
+    if (x >= stableStart && x <= stableEnd) return T[k]
+    if (k < N - 1) {
+      const ts = b[2 * k], te = b[2 * k + 1]
+      if (x > ts && x < te) {
+        const w = te - ts
+        const r = w > 0 ? (x - ts) / w : 0
+        return T[k] + (T[k + 1] - T[k]) * r
+      }
+    }
+  }
+  return T[N - 1]
+}
+
+function hasManualConfirmedCurve() {
+  const n = manualSegmentCount.value
+  return (
+    n >= 1 &&
+    manualThicknesses.value.length === n &&
+    manualThicknesses.value.every(v => Number.isFinite(Number(v)))
+  )
+}
+
+function sectionThicknessForDisplay(sec) {
+  if (!sec) return null
+  if (!hasManualConfirmedCurve()) return sec.wall_thickness ?? null
+  const L = centerlineLength.value || 0
+  const s = Number(sec.cumulative_length || 0)
+  const x = Math.max(0, Math.min(L, s))
+  const t = manualThicknessAt(x)
+  return Number.isFinite(t) ? t : (sec.wall_thickness ?? null)
+}
+
+function setSegmentCount(n) {
+  const L = centerlineLength.value || 1
+  manualSegmentCount.value = n
+  // Evenly distribute boundaries across the centerline. We split the
+  // pipe into 2N-1 equal slots so stable zones and transitions get equal width.
+  const slotCount = 2 * n - 1
+  const slot = L / slotCount
+  const b = []
+  for (let k = 0; k < n - 1; k++) {
+    b.push((2 * k + 1) * slot)
+    b.push((2 * k + 2) * slot)
+  }
+  manualBoundaries.value = b
+
+  // Pre-fill thicknesses from analysis median, preserving any
+  // user-edited values from a previous segment count.
+  const fallback = Number(((thicknessStats.value?.median_mm) ?? 1.0).toFixed(2))
+  const old = manualThicknesses.value
+  manualThicknesses.value = Array.from({ length: n }, (_, i) =>
+    (old && old[i] != null && Number.isFinite(old[i])) ? old[i] : fallback
+  )
+}
+
+function updateThickness(i, v) {
+  const num = parseFloat(v)
+  if (!Number.isFinite(num) || num < 0) return
+  const arr = [...manualThicknesses.value]
+  arr[i] = num
+  manualThicknesses.value = arr
+}
+
+function updateBoundary(i, v) {
+  const num = parseFloat(v)
+  if (!Number.isFinite(num)) return
+  const L = centerlineLength.value
+  const b = [...manualBoundaries.value]
+  const lo = i > 0 ? b[i - 1] + 0.1 : 0
+  const hi = i < b.length - 1 ? b[i + 1] - 0.1 : L
+  b[i] = Math.min(hi, Math.max(lo, num))
+  manualBoundaries.value = b
+}
+
+function startDrag(i, evt) {
+  draggingIdx.value = i
+  evt.preventDefault()
+  window.addEventListener('mousemove', onDragMove)
+  window.addEventListener('mouseup', endDrag)
+}
+function onDragMove(evt) {
+  if (draggingIdx.value < 0 || !sliderTrackRef.value) return
+  const rect = sliderTrackRef.value.getBoundingClientRect()
+  const t = (evt.clientX - rect.left) / Math.max(1, rect.width)
+  const pos = Math.max(0, Math.min(1, t)) * centerlineLength.value
+  updateBoundary(draggingIdx.value, pos)
+}
+function endDrag() {
+  draggingIdx.value = -1
+  window.removeEventListener('mousemove', onDragMove)
+  window.removeEventListener('mouseup', endDrag)
+}
+function onTrackMouseDown(evt) {
+  if (!sliderTrackRef.value || !manualBoundaries.value.length) return
+  const rect = sliderTrackRef.value.getBoundingClientRect()
+  const t = (evt.clientX - rect.left) / Math.max(1, rect.width)
+  const pos = Math.max(0, Math.min(1, t)) * centerlineLength.value
+  let nearest = 0, dist = Infinity
+  manualBoundaries.value.forEach((b, i) => {
+    const d = Math.abs(b - pos)
+    if (d < dist) { dist = d; nearest = i }
+  })
+  updateBoundary(nearest, pos)
+  // Begin drag from the same handle so user can keep dragging without lifting.
+  startDrag(nearest, evt)
+}
+
+function updateManualOverlay() {
+  if (!thickChart || !sectionsFull.value.length) return
+  const valid = sectionsFull.value.filter(s => s.wall_thickness != null)
+  if (!valid.length) return
+  const overlay = valid.map(s => manualThicknessAt(s.cumulative_length || 0))
+  const existing = thickChart.data.datasets.findIndex(d => d._role === 'manual')
+  const meta = {
+    _role: 'manual',
+    label: '用户分段',
+    data: overlay,
+    borderColor: '#3366ff',
+    backgroundColor: 'rgba(51, 102, 255, 0.06)',
+    borderWidth: 2.2,
+    borderDash: [6, 4],
+    pointRadius: 0,
+    fill: false,
+    tension: 0,
+  }
+  if (existing >= 0) {
+    thickChart.data.datasets[existing] = meta
+  } else {
+    thickChart.data.datasets.push(meta)
+  }
+  thickChart.update('none')
+}
+
+function buildManualSegmentsPayload() {
+  const final_curve = (sectionsFull.value || []).map(sec => ({
+    s: Number(sec.cumulative_length || 0),
+    wall_thickness: sectionThicknessForDisplay(sec),
+  }))
+  return {
+    count: manualSegmentCount.value,
+    thicknesses: [...manualThicknesses.value],
+    boundaries: [...manualBoundaries.value],
+    centerline_length_mm: centerlineLength.value,
+    final_curve,
+  }
+}
 
 // ── Three.js Init ──
 function initScene() {
@@ -426,6 +753,11 @@ function resetWorkspace() {
   sectionsFull.value = []
   thicknessStats.value = null
   hoveredSectionIdx.value = -1
+  sectionTableExpanded.value = false
+  manualSegmentCount.value = 2
+  manualThicknesses.value = []
+  manualBoundaries.value = []
+  draggingIdx.value = -1
   csPanelVisible.value = false
   csIdx.value = -1
   csInfoText.value = ''
@@ -434,6 +766,7 @@ function resetWorkspace() {
   progressPct.value = 0
   progressMsg.value = ''
   selectedDbId.value = null
+  dbListExpanded.value = false
   if (fileInputRef.value) fileInputRef.value.value = ''
   try { perimChart?.destroy?.(); perimChart = null } catch (_) {}
   try { thickChart?.destroy?.(); thickChart = null } catch (_) {}
@@ -737,6 +1070,15 @@ async function loadSessionInfo() {
     sectionsFull.value = d.sections_full || []
     thicknessStats.value = d.thickness_stats || null
 
+    // Stash any previously-saved manual segmentation so the watcher on
+    // ``infoReady`` re-applies it after the chart is built.
+    const ms = d.manual_segments
+    if (ms && Array.isArray(ms.thicknesses) && Array.isArray(ms.boundaries)) {
+      manualSegmentCount.value = Number(ms.count) || ms.thicknesses.length || 2
+      manualThicknesses.value = ms.thicknesses.map(Number)
+      manualBoundaries.value = ms.boundaries.map(Number)
+    }
+
     infoReady.value = true
     statusText.value = `完成: ${sectionsFull.value.length} 个截面`
     await nextTick()
@@ -866,6 +1208,8 @@ function renderThicknessChart() {
       plugins: { ...chartDefaults.plugins, legend: { display: false } },
     },
   })
+  // Re-paint the user-confirmed overlay on top of the freshly built chart.
+  nextTick(() => updateManualOverlay())
 }
 
 // ── Cross-section panel ──
@@ -884,7 +1228,8 @@ function onSectionClick(idx) {
   const sec = sectionsFull.value[idx]
   if (!sec) return
   csIdx.value = idx
-  csInfoText.value = `周长: ${sec.perimeter?.toFixed(1) || 0} mm${sec.wall_thickness != null ? ' | 壁厚: ' + sec.wall_thickness.toFixed(1) + ' mm' : ''} | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
+  const t = sectionThicknessForDisplay(sec)
+  csInfoText.value = `周长: ${sec.perimeter?.toFixed(1) || 0} mm${t != null ? ' | 壁厚: ' + t.toFixed(1) + ' mm' : ''} | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
   csPanelVisible.value = true
   highlightSection(idx)
   syncChartCursors(idx)
@@ -1182,7 +1527,7 @@ async function handleSaveToDb() {
       return // 用户取消
     }
 
-    const res = await ppApi.saveTube(sessionId.value, displayName)
+    const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload())
     if (res.data && res.data.success) {
       ElMessage.success('保存成功')
       await loadTubes()
@@ -1223,6 +1568,35 @@ watch(loadMode, (mode) => {
     loadTubes()
   }
 })
+
+// Whenever analysis becomes available (fresh upload OR DB load), seed
+// the manual panel. If we already restored manual_segments from the DB
+// they are preserved; otherwise we fall back to an even 2-segment split
+// using the analyzed median thickness.
+watch(infoReady, (ready) => {
+  if (ready) {
+    const n = manualSegmentCount.value || 2
+    const expectedBoundaries = Math.max(0, 2 * (n - 1))
+    const sized = manualBoundaries.value.length === expectedBoundaries
+      && manualThicknesses.value.length === n
+    if (!sized) {
+      setSegmentCount(n)
+    }
+    nextTick(() => updateManualOverlay())
+  } else {
+    manualSegmentCount.value = 2
+    manualThicknesses.value = []
+    manualBoundaries.value = []
+  }
+})
+
+// Live overlay: refresh the dashed "user-confirmed" line in the thickness
+// chart whenever the segmentation panel changes.
+watch(
+  [manualSegmentCount, manualThicknesses, manualBoundaries],
+  () => updateManualOverlay(),
+  { deep: true }
+)
 </script>
 
 <style scoped>
@@ -1256,6 +1630,21 @@ watch(loadMode, (mode) => {
 .sidebar-header .subtitle { font-size: 11px; color: #909399; margin-top: 2px; }
 
 .group { display: grid; gap: 8px; }
+.display-settings {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fafbfc;
+  display: grid;
+  gap: 8px;
+}
+.display-settings-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #303133;
+  letter-spacing: 0.4px;
+}
 .label-group { display: grid; gap: 4px; font-size: 12px; color: #606266; }
 .label-group input[type="number"],
 .label-group input[type="range"] {
@@ -1320,6 +1709,15 @@ watch(loadMode, (mode) => {
 .analyze-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* DB list */
+.db-panel {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fafbfc;
+  display: grid;
+  gap: 8px;
+}
 .db-toolbar { display: flex; gap: 6px; align-items: center; }
 .db-search-input {
   flex: 1;
@@ -1338,13 +1736,39 @@ watch(loadMode, (mode) => {
   color: #303133;
   font-size: 12px;
 }
+.db-list-head {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.db-list-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #606266;
+}
+.db-list-toggle {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  background: #fff;
+  color: #606266;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.db-list-toggle:hover { background: #f5f7fa; }
 .db-list {
-  max-height: 320px;
+  margin-top: 4px;
+  max-height: 158px;
   overflow-y: auto;
   border: 1px solid #e4e7ed;
   border-radius: 6px;
   background: #fff;
 }
+.db-list.expanded { max-height: 390px; }
 .db-row {
   display: flex;
   align-items: center;
@@ -1431,15 +1855,72 @@ watch(loadMode, (mode) => {
 .metric-value { color: #303133; font-weight: 600; }
 
 /* Table */
-.table-section { display: grid; gap: 4px; }
-.table-title { font-size: 12px; color: #606266; font-weight: 600; padding: 2px 0; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 11px; color: #606266; }
-.data-table th { text-align: right; padding: 3px 2px; color: #909399; font-weight: 500; border-bottom: 1px solid #e4e7ed; }
-.data-table td { text-align: right; padding: 3px 2px; }
+.table-section {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fafbfc;
+}
+.table-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.table-title { font-size: 12px; color: #606266; font-weight: 700; padding: 2px 0; }
+.table-toggle-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  background: #fff;
+  color: #606266;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.table-toggle-btn:hover { background: #f0f2f5; }
+.table-scroll {
+  width: 100%;
+  min-width: 0;
+  max-height: 300px;
+  overflow-y: auto;
+  overflow-x: auto;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  background: #fff;
+}
+.data-table { width: 100%; border-collapse: collapse; font-size: 11px; color: #606266; table-layout: fixed; }
+.data-table th { text-align: right; padding: 5px 6px; color: #909399; font-weight: 500; border-bottom: 1px solid #e4e7ed; position: sticky; top: 0; background: #fff; z-index: 1; }
+.data-table td { text-align: right; padding: 5px 6px; }
+.data-table th,
+.data-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.data-table th:nth-child(1),
+.data-table td:nth-child(1) {
+  width: 18%;
+  text-align: center;
+  overflow: visible;
+  text-overflow: clip;
+}
+.data-table th:nth-child(2),
+.data-table td:nth-child(2) { width: 29%; }
+.data-table th:nth-child(2) {
+  white-space: normal;
+  line-height: 1.15;
+  overflow: visible;
+  text-overflow: clip;
+}
+.data-table th:nth-child(3),
+.data-table td:nth-child(3) { width: 29%; }
+.data-table th:nth-child(4),
+.data-table td:nth-child(4) { width: 24%; }
 .data-table tbody tr { border-bottom: 1px solid #f0f2f5; cursor: pointer; }
 .data-table tbody tr:hover { background: rgba(64,158,255,0.05); }
 .data-table tbody tr.hovered { background: rgba(230,162,60,0.12); }
-.table-hint { font-size: 10px; color: #909399; text-align: center; }
+.table-hint { font-size: 10px; color: #909399; text-align: center; padding: 2px 0; }
 
 /* Bottom actions */
 .bottom-actions { display: grid; gap: 6px; margin-top: 8px; }
@@ -1458,6 +1939,170 @@ watch(loadMode, (mode) => {
 .action-btn:hover { background: #f0f2f5; border-color: #c0c4cc; }
 .action-btn.primary { background: #409eff; border-color: #409eff; color: #fff; }
 .action-btn.primary:hover { background: #337ecc; }
+
+/* ═══════════ 壁厚分段确认 ═══════════ */
+.manual-panel {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fafbfc;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.manual-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #303133;
+  letter-spacing: 0.4px;
+}
+.manual-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.manual-label {
+  font-size: 11px;
+  color: #909399;
+  font-weight: 600;
+}
+.seg-choice { display: flex; gap: 4px; }
+.seg-btn {
+  flex: 1;
+  height: 26px;
+  font-size: 11px;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  background: #fff;
+  color: #606266;
+  cursor: pointer;
+  font-weight: 600;
+}
+.seg-btn:hover { background: #f0f2f5; }
+.seg-btn.active {
+  background: #409eff;
+  border-color: #409eff;
+  color: #fff;
+}
+
+.thk-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+}
+.thk-input-block {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #fff;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  padding: 2px;
+}
+.thk-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  border-radius: 4px;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+.thk-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  border: none;
+  outline: none;
+  font-size: 12px;
+  text-align: right;
+  padding-right: 4px;
+  background: transparent;
+  color: #303133;
+}
+
+.slider-block { display: flex; flex-direction: column; gap: 8px; }
+.slider-track {
+  position: relative;
+  height: 22px;
+  border-radius: 11px;
+  background: #ecedef;
+  overflow: visible;
+  cursor: pointer;
+}
+.slider-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.slider-zone:first-child { border-radius: 11px 0 0 11px; }
+.slider-zone:last-child { border-radius: 0 11px 11px 0; }
+.slider-zone.transition {
+  background: repeating-linear-gradient(
+    45deg,
+    #e8e8e8 0 4px,
+    #f4f4f4 4px 8px
+  ) !important;
+}
+.slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 26px;
+  border-radius: 4px;
+  background: #fff;
+  border: 2px solid #3366ff;
+  transform: translate(-50%, -50%);
+  cursor: ew-resize;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  transition: box-shadow 0.15s;
+  z-index: 2;
+}
+.slider-thumb:hover,
+.slider-thumb.dragging {
+  box-shadow: 0 0 0 4px rgba(51, 102, 255, 0.18);
+}
+
+.boundary-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.boundary-input-block {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #fff;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  padding: 2px 4px;
+}
+.bd-label { font-size: 10px; color: #909399; font-weight: 600; min-width: 36px; }
+.bd-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  border: none;
+  outline: none;
+  font-size: 11px;
+  text-align: right;
+  background: transparent;
+  color: #303133;
+}
+.slider-empty {
+  font-size: 11px;
+  color: #909399;
+  padding: 6px 8px;
+  background: #fff;
+  border: 1px dashed #dcdfe6;
+  border-radius: 5px;
+  text-align: center;
+}
 
 /* ═══════════ MAIN AREA ═══════════ */
 .main-area {
