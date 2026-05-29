@@ -61,18 +61,18 @@
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
           <el-tab-pane label="外径形腔" name="outer">
             <div class="viewer-wrap">
-              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" height="380" />
+              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" :url="rfmApi.previewUrl(rfmSessionId)" height="380" />
             </div>
           </el-tab-pane>
           <el-tab-pane label="实心内壁" name="inner">
             <div class="viewer-wrap">
-              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" height="380" />
+              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" :url="rfmApi.previewInnerUrl(rfmSessionId)" height="380" />
             </div>
           </el-tab-pane>
         </el-tabs>
       </div>
       <div v-else class="viewer-wrap">
-        <StlViewer ref="viewerRef" :key="previewKey" height="380" />
+        <StlViewer ref="viewerRef" :key="previewKey" :url="rfmApi.previewUrl(rfmSessionId)" height="380" />
       </div>
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
@@ -165,44 +165,20 @@ async function handleGenerate() {
     rfmSessionId.value = sid
 
     if (props.operation === 'shaping') {
+      // generate-inner first, then let viewer fetch via :url prop
       try {
         await rfmApi.generateInner(sid)
         hasInnerMold.value = true
       } catch { /* optional */ }
-
-      // Fetch both outer and inner STL data before remounting viewers
-      const [outerRes, innerRes] = await Promise.all([
-        fetch(rfmApi.previewUrl(sid)),
-        fetch(rfmApi.previewInnerUrl(sid)),
-      ])
-      if (!outerRes.ok) throw new Error(`外模预览加载失败: HTTP ${outerRes.status}`)
-      if (!innerRes.ok) throw new Error(`内模预览加载失败: HTTP ${innerRes.status}`)
-      const outerBuf = await outerRes.arrayBuffer()
-      const innerBuf = await innerRes.arrayBuffer()
-
-      rfmSessionId.value = sid
       outerPreviewKey.value++
       innerPreviewKey.value++
-      sessionReady.value = true
-      await nextTick()
-      if (outerViewerRef.value) outerViewerRef.value.loadFromData(outerBuf)
-      if (innerViewerRef.value) innerViewerRef.value.loadFromData(innerBuf)
-      activePreviewTab.value = 'outer'
-    } else {
-      // Original single-viewer flow
-      const previewRes = await fetch(rfmApi.previewUrl(sid))
-      if (!previewRes.ok) {
-        const errBody = await previewRes.json().catch(() => ({}))
-        throw new Error(errBody.message || `预览加载失败: HTTP ${previewRes.status}`)
-      }
-      const buffer = await previewRes.arrayBuffer()
       rfmSessionId.value = sid
+    } else {
       previewKey.value++
-      sessionReady.value = true
-      await nextTick()
-      if (viewerRef.value) viewerRef.value.loadFromData(buffer)
+      rfmSessionId.value = sid
     }
 
+    sessionReady.value = true
     emit('generated')
     ElMessage.success('模型生成成功')
   } catch (e) {

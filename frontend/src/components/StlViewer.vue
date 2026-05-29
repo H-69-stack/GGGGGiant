@@ -17,9 +17,9 @@ const props = defineProps({
 
 const containerRef = ref(null)
 let scene, camera, renderer, controls, mesh
-let _pendingData = null
 
 onMounted(() => {
+  console.log('[StlViewer] onMounted, url:', props.url)
   initScene()
   if (props.url) loadFromUrl(props.url)
   else if (props.data) loadFromData(props.data)
@@ -33,8 +33,13 @@ onBeforeUnmount(() => {
   if (controls) controls.dispose()
 })
 
-watch(() => props.url, (val) => { if (val) loadFromUrl(val) })
-watch(() => props.data, (val) => { if (val) loadFromData(val) })
+watch(() => props.url, (val) => {
+  console.log('[StlViewer] url changed to:', val)
+  if (val) loadFromUrl(val)
+})
+watch(() => props.data, (val) => {
+  if (val) loadFromData(val)
+})
 
 function initScene() {
   const container = containerRef.value
@@ -69,7 +74,7 @@ function initScene() {
   directional.position.set(100, 200, 150)
   scene.add(directional)
 
-  // Grid — use a large enough grid for the model bounds
+  // Grid
   const grid = new THREE.GridHelper(2000, 20, 0xcccccc, 0xe0e0e0)
   scene.add(grid)
 
@@ -84,17 +89,30 @@ function animate() {
 }
 
 function loadFromUrl(url) {
-  console.log('[StlViewer] Loading from:', url)
+  if (!url) {
+    console.warn('[StlViewer] loadFromUrl called with empty url')
+    return
+  }
+  console.log('[StlViewer] loadFromUrl:', url)
   fetch(url)
     .then(r => {
       console.log('[StlViewer] fetch status:', r.status, 'size:', r.headers.get('content-length'))
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${r.statusText}`)
       return r.arrayBuffer()
     })
     .then(buffer => {
       console.log('[StlViewer] fetched buffer size:', buffer.byteLength)
+      if (buffer.byteLength === 0) {
+        console.error('[StlViewer] Empty buffer received')
+        return
+      }
       const loader = new STLLoader()
       const geometry = loader.parse(buffer)
-      console.log('[StlViewer] parsed geometry, vertices:', geometry.attributes.position?.count)
+      if (!geometry || !geometry.attributes.position || geometry.attributes.position.count === 0) {
+        console.error('[StlViewer] Geometry has no vertices')
+        return
+      }
+      console.log('[StlViewer] parsed geometry, vertices:', geometry.attributes.position.count)
       addGeometry(geometry)
     })
     .catch(err => {
@@ -105,12 +123,6 @@ function loadFromUrl(url) {
 function loadFromData(data) {
   if (!data || data.byteLength === 0) {
     console.warn('[StlViewer] Empty data, skipping')
-    return
-  }
-  // If container not ready yet, queue data and retry after init
-  if (!containerRef.value || containerRef.value.clientWidth === 0) {
-    console.warn('[StlViewer] Container not ready (0x0), queuing data and retrying...')
-    _pendingData = data
     return
   }
   try {
@@ -127,7 +139,7 @@ function loadFromData(data) {
 }
 
 function addGeometry(geometry) {
-  console.log('[StlViewer] addGeometry called, mesh exists:', !!mesh)
+  console.log('[StlViewer] addGeometry, mesh exists:', !!mesh)
   if (mesh) scene.remove(mesh)
 
   const material = new THREE.MeshPhongMaterial({
@@ -138,7 +150,7 @@ function addGeometry(geometry) {
   })
   mesh = new THREE.Mesh(geometry, material)
 
-  // Center and fit
+  // Center and fit camera to model bounds
   geometry.computeBoundingBox()
   const box = geometry.boundingBox
   const center = new THREE.Vector3()
@@ -155,19 +167,11 @@ function addGeometry(geometry) {
   camera.far = maxDim * 10
   camera.updateProjectionMatrix()
 
-  // Update controls target
   controls.target.set(0, 0, 0)
   controls.update()
 
   scene.add(mesh)
-  console.log('[StlViewer] mesh added to scene, scene children:', scene.children.length)
-
-  // Flush any queued data
-  if (_pendingData) {
-    console.log('[StlViewer] Flushing pending data:', _pendingData.byteLength)
-    const d = _pendingData; _pendingData = null
-    loadFromData(d)
-  }
+  console.log('[StlViewer] mesh added, scene children:', scene.children.length, 'mesh visible:', mesh.visible)
 }
 
 defineExpose({ loadFromUrl, loadFromData, initScene })
