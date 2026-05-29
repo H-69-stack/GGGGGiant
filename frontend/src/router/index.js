@@ -131,11 +131,6 @@ const routes = [
         name: 'RFMShaping',
         component: () => import('../views/rfm/Shaping.vue')
       },
-      {
-        path: 'rfm/shaping-debug',
-        name: 'RFMShapingDebug',
-        component: () => import('../views/rfm/ShapingDebug.vue')
-      },
       // Admin
       {
         path: 'admin/users',
