@@ -11,12 +11,13 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 const props = defineProps({
   url: { type: String, default: '' },
   data: { type: [ArrayBuffer, null], default: null },
-  height: { type: Number, default: 400 },
+  height: { type: [Number, String], default: 400 },
   color: { type: String, default: '#1890ff' }
 })
 
 const containerRef = ref(null)
 let scene, camera, renderer, controls, mesh
+let _pendingData = null
 
 onMounted(() => {
   initScene()
@@ -68,11 +69,12 @@ function initScene() {
   directional.position.set(100, 200, 150)
   scene.add(directional)
 
-  // Grid
-  const grid = new THREE.GridHelper(200, 20, 0xcccccc, 0xe0e0e0)
+  // Grid — use a large enough grid for the model bounds
+  const grid = new THREE.GridHelper(2000, 20, 0xcccccc, 0xe0e0e0)
   scene.add(grid)
 
   animate()
+  console.log('[StlViewer] Scene initialized, renderer attached')
 }
 
 function animate() {
@@ -101,9 +103,27 @@ function loadFromUrl(url) {
 }
 
 function loadFromData(data) {
-  const loader = new STLLoader()
-  const geometry = loader.parse(data)
-  addGeometry(geometry)
+  if (!data || data.byteLength === 0) {
+    console.warn('[StlViewer] Empty data, skipping')
+    return
+  }
+  // If container not ready yet, queue data and retry after init
+  if (!containerRef.value || containerRef.value.clientWidth === 0) {
+    console.warn('[StlViewer] Container not ready (0x0), queuing data and retrying...')
+    _pendingData = data
+    return
+  }
+  try {
+    const loader = new STLLoader()
+    const geometry = loader.parse(data)
+    if (!geometry || !geometry.attributes.position || geometry.attributes.position.count === 0) {
+      console.warn('[StlViewer] Geometry has no vertices, skipping')
+      return
+    }
+    addGeometry(geometry)
+  } catch (e) {
+    console.error('[StlViewer] Parse error:', e)
+  }
 }
 
 function addGeometry(geometry) {
@@ -141,9 +161,16 @@ function addGeometry(geometry) {
 
   scene.add(mesh)
   console.log('[StlViewer] mesh added to scene, scene children:', scene.children.length)
+
+  // Flush any queued data
+  if (_pendingData) {
+    console.log('[StlViewer] Flushing pending data:', _pendingData.byteLength)
+    const d = _pendingData; _pendingData = null
+    loadFromData(d)
+  }
 }
 
-defineExpose({ loadFromUrl, loadFromData })
+defineExpose({ loadFromUrl, loadFromData, initScene })
 </script>
 
 <style scoped>

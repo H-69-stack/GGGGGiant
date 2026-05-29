@@ -515,10 +515,40 @@ class ShapingProcessor:
     def set_mesh(self, mesh: trimesh.Trimesh):
         self.mesh = mesh.copy()
 
+    def set_stl_path(self, stl_path: str, algorithm: str = "A"):
+        """Load mesh from an STL file on disk.
+        
+        Args:
+            stl_path: Path to the STL file.
+            algorithm: 'A' (PCA-rotate to Z) or 'B' (no rotation).
+        """
+        import trimesh
+        if not os.path.exists(stl_path):
+            raise FileNotFoundError(f"STL file not found: {stl_path}")
+
+        # Use load_mesh with explicit file_type to avoid cascadio dependency in newer trimesh
+        mesh = trimesh.load_mesh(stl_path, file_type='stl', process=True)
+        if algorithm.upper() == "A":
+            # Align to Z axis like the analysis engine does
+            from scipy.linalg import eigh
+            centered = mesh.vertices - mesh.vertices.mean(axis=0)
+            _, eigvecs = eigh(centered.T @ centered)
+            long_axis = eigvecs[:, -1]
+            long_axis = long_axis / np.linalg.norm(long_axis)
+            rot44 = trimesh.geometry.align_vectors(long_axis, np.array([0.0, 0.0, 1.0]))
+            rotated = trimesh.transformations.transform_points(mesh.vertices, rot44)
+            self.mesh = trimesh.Trimesh(vertices=rotated, faces=mesh.faces, process=True)
+        else:
+            self.mesh = mesh
+        self.extract_sections(delta=5.0)
+
     def extract_sections(self, delta: float = 5.0):
         """Extract 2D section point clouds from mesh at `delta` mm intervals."""
         if self.mesh is None:
-            raise ValueError("No mesh loaded")
+            raise ValueError("No mesh loaded for section extraction")
+        bounds = self.mesh.bounds
+        if bounds is None:
+            raise ValueError("Mesh has no bounds — possible degenerate mesh")
         bounds = self.mesh.bounds
         z_min, z_max = bounds[0][2], bounds[1][2]
         z_positions = np.arange(z_min + delta / 2, z_max, delta)

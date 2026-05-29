@@ -56,8 +56,22 @@
         <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
       </el-descriptions>
 
-      <!-- 3D Preview -->
-      <div class="viewer-wrap">
+      <!-- 3D Preview — shape operation has two viewers (outer + inner) -->
+      <div v-if="props.operation === 'shaping'">
+        <el-tabs v-model="activePreviewTab" style="margin-top:8px">
+          <el-tab-pane label="外径形腔" name="outer">
+            <div class="viewer-wrap">
+              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" height="380" />
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="实心内壁" name="inner">
+            <div class="viewer-wrap">
+              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" height="380" />
+            </div>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+      <div v-else class="viewer-wrap">
         <StlViewer ref="viewerRef" :key="previewKey" height="380" />
       </div>
 
@@ -91,8 +105,13 @@ const sessionReady = ref(false)
 const hasInnerMold = ref(false)
 const resultInfo = ref({ vertices: 0, faces: 0 })
 const previewKey = ref(0)
+const outerPreviewKey = ref(0)
+const innerPreviewKey = ref(0)
+const activePreviewTab = ref('outer')
 const rfmSessionId = ref('')
 const viewerRef = ref(null)
+const outerViewerRef = ref(null)
+const innerViewerRef = ref(null)
 const config = reactive({})
 
 watch(
@@ -150,24 +169,38 @@ async function handleGenerate() {
         await rfmApi.generateInner(sid)
         hasInnerMold.value = true
       } catch { /* optional */ }
-    }
 
-    // Fetch STL binary and pass directly to StlViewer
-    const previewRes = await fetch(rfmApi.previewUrl(sid))
-    if (!previewRes.ok) {
-      const errBody = await previewRes.json().catch(() => ({}))
-      throw new Error(errBody.message || `预览加载失败: HTTP ${previewRes.status}`)
-    }
-    const buffer = await previewRes.arrayBuffer()
+      // Fetch both outer and inner STL data before remounting viewers
+      const [outerRes, innerRes] = await Promise.all([
+        fetch(rfmApi.previewUrl(sid)),
+        fetch(rfmApi.previewInnerUrl(sid)),
+      ])
+      if (!outerRes.ok) throw new Error(`外模预览加载失败: HTTP ${outerRes.status}`)
+      if (!innerRes.ok) throw new Error(`内模预览加载失败: HTTP ${innerRes.status}`)
+      const outerBuf = await outerRes.arrayBuffer()
+      const innerBuf = await innerRes.arrayBuffer()
 
-    rfmSessionId.value = sid
-    sessionReady.value = true
-
-    // Force StlViewer remount via key, then load data after DOM is ready
-    previewKey.value++
-    await nextTick()
-    if (viewerRef.value) {
-      viewerRef.value.loadFromData(buffer)
+      rfmSessionId.value = sid
+      outerPreviewKey.value++
+      innerPreviewKey.value++
+      sessionReady.value = true
+      await nextTick()
+      if (outerViewerRef.value) outerViewerRef.value.loadFromData(outerBuf)
+      if (innerViewerRef.value) innerViewerRef.value.loadFromData(innerBuf)
+      activePreviewTab.value = 'outer'
+    } else {
+      // Original single-viewer flow
+      const previewRes = await fetch(rfmApi.previewUrl(sid))
+      if (!previewRes.ok) {
+        const errBody = await previewRes.json().catch(() => ({}))
+        throw new Error(errBody.message || `预览加载失败: HTTP ${previewRes.status}`)
+      }
+      const buffer = await previewRes.arrayBuffer()
+      rfmSessionId.value = sid
+      previewKey.value++
+      sessionReady.value = true
+      await nextTick()
+      if (viewerRef.value) viewerRef.value.loadFromData(buffer)
     }
 
     emit('generated')
