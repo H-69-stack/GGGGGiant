@@ -30,6 +30,12 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:5050',
         changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('proxyRes', (proxyRes) => {
+            // Delete content-encoding so browser decodes the stream itself
+            delete proxyRes.headers['content-encoding']
+          })
+        },
       },
       '/socket.io': {
         target: 'http://localhost:5050',

@@ -1,302 +1,214 @@
 <template>
   <div class="rfm-shell">
-    <!-- Source picker -->
-    <el-card class="section-card">
-      <template #header><span>数据来源</span></template>
-      <el-tabs v-model="sourceTab">
-        <el-tab-pane label="上传STL" name="upload">
-          <el-upload
-            :auto-upload="false"
-            :limit="1"
-            accept=".stl"
-            :on-change="handleFileChange"
-          >
-            <template #trigger>
-              <el-button type="primary">选择STL文件</el-button>
-            </template>
-            <template #tip>
-              <div class="el-upload__tip">请选择STL文件</div>
-            </template>
-          </el-upload>
-          <el-button type="primary" @click="handleUpload" :loading="loading" :disabled="!selectedFile" style="margin-top:8px">
-            上传并分析
-          </el-button>
-        </el-tab-pane>
-        <el-tab-pane v-if="prevOp" :label="`从${prevOpLabel}加载`" name="previous">
-          <el-select v-model="selectedPrevModel" placeholder="选择模型" style="width:100%">
-            <el-option v-for="m in prevModels" :key="m" :label="m" :value="m" />
-          </el-select>
-          <el-button type="primary" @click="handleLoadPrevious" :loading="loading" :disabled="!selectedPrevModel" style="margin-top:8px">
-            加载
-          </el-button>
-        </el-tab-pane>
-      </el-tabs>
+    <el-alert
+      v-if="!rfmStore.hasSession"
+      title="请先在「加载数据」页面选择并加载工艺设计"
+      type="warning"
+      :closable="false"
+      style="margin-bottom: 12px"
+    />
+
+    <!-- Data summary -->
+    <el-card v-if="rfmStore.hasSession" class="section-card">
+      <template #header><span>已加载工艺设计</span></template>
+      <el-descriptions :column="3" border size="small">
+        <el-descriptions-item label="工艺名称">{{ rfmStore.displayName }}</el-descriptions-item>
+        <el-descriptions-item label="车种规格">{{ rfmStore.vehicleSpec }}</el-descriptions-item>
+        <el-descriptions-item label="抽管方式">{{ rfmStore.ppMethod }}</el-descriptions-item>
+        <el-descriptions-item label="管件号">{{ rfmStore.tubeNumber }}</el-descriptions-item>
+        <el-descriptions-item label="中心线长度">{{ rfmStore.centerlineLength?.toFixed(1) }} mm</el-descriptions-item>
+        <el-descriptions-item label="壁厚数据">{{ rfmStore.wallThicknessData.length }} 条</el-descriptions-item>
+      </el-descriptions>
     </el-card>
 
-    <!-- STL Viewer + Sections -->
-    <el-card v-if="sessionId" class="section-card">
-      <template #header><span>模型预览</span></template>
-      <el-row :gutter="16">
-        <el-col :span="16">
-          <StlViewer :url="stlUrl" height="400px" />
-        </el-col>
-        <el-col :span="8">
-          <div class="section-info">
-            <h4>截面信息</h4>
-            <p>截面数量: {{ numSections }}</p>
-            <div v-if="sections.length > 0">
-              <p>前3个截面预览:</p>
-              <ul>
-                <li v-for="(sec, idx) in sections.slice(0, 3)" :key="idx">
-                  截面{{ idx + 1 }}: {{ sec.length }} 个点
-                </li>
-              </ul>
-            </div>
-          </div>
-        </el-col>
-      </el-row>
+    <!-- Process design params display -->
+    <el-card v-if="rfmStore.hasSession && showParams" class="section-card">
+      <template #header><span>工艺设计参数</span></template>
+      <el-descriptions :column="3" border size="small">
+        <el-descriptions-item label="L1 (扩口段长度)">{{ rfmStore.L1?.toFixed(1) }} mm</el-descriptions-item>
+        <el-descriptions-item label="T3 (壁厚)">{{ rfmStore.T3?.toFixed(2) }} mm</el-descriptions-item>
+        <el-descriptions-item label="D1 (扩口段大径)">{{ rfmStore.D1?.toFixed(2) }} mm</el-descriptions-item>
+        <el-descriptions-item label="D2 (TP抽段小径)">{{ rfmStore.D2?.toFixed(2) }} mm</el-descriptions-item>
+        <el-descriptions-item label="D3 (直线段直径)">{{ rfmStore.D3?.toFixed(2) }} mm</el-descriptions-item>
+        <el-descriptions-item label="L4 (直线段长度)">{{ rfmStore.L4?.toFixed(1) }} mm</el-descriptions-item>
+      </el-descriptions>
     </el-card>
 
-    <!-- Judgement table -->
-    <el-card v-if="judgement.length > 0" class="section-card">
-      <template #header>
-        <div class="card-header">
-          <span>截面判断</span>
-          <el-button type="primary" size="small" @click="handleComputeJudgement">重新计算</el-button>
-        </div>
-      </template>
-      <el-table :data="judgementTableData" border size="small" max-height="300">
-        <el-table-column prop="index" label="截面" width="80" />
-        <el-table-column prop="needProcess" label="需要处理" width="120">
-          <template #default="{ row }">
-            <el-switch v-model="row.needProcess" @change="onJudgementChange(row)" />
-          </template>
-        </el-table-column>
-        <el-table-column prop="perimeter" label="周长(mm)" width="120" />
-      </el-table>
-    </el-card>
-
-    <!-- Config form (slot for operation-specific params) -->
-    <el-card v-if="sessionId" class="section-card">
+    <!-- Operation config (slot) -->
+    <el-card v-if="rfmStore.hasSession" class="section-card">
       <template #header><span>操作参数</span></template>
       <slot :config="config" />
-      <el-button type="primary" @click="handleProcess" :loading="processing" style="margin-top:8px">
-        执行处理
-      </el-button>
+      <div style="margin-top:12px; display:flex; gap:8px">
+        <el-button type="primary" @click="handleGenerate" :loading="generating">
+          生成模型
+        </el-button>
+        <el-button v-if="sessionReady" @click="regenerate" :loading="generating">
+          重新生成
+        </el-button>
+      </div>
     </el-card>
 
-    <!-- Generate + Save + Download -->
-    <el-card v-if="processed" class="section-card">
+    <!-- Result -->
+    <el-card v-if="sessionReady" class="section-card">
       <template #header><span>生成结果</span></template>
-      <el-button type="success" @click="handleGenerate" :loading="generating">生成模型</el-button>
-      <el-button type="primary" @click="handleSave" :loading="saving">保存到数据库</el-button>
-      <el-button type="warning" @click="handleDownload" :disabled="!generated">下载STL</el-button>
+      <el-descriptions :column="2" border size="small" style="margin-bottom:12px">
+        <el-descriptions-item label="顶点数">{{ resultInfo.vertices?.toLocaleString() }}</el-descriptions-item>
+        <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
+      </el-descriptions>
+
+      <!-- 3D Preview -->
+      <div class="viewer-wrap">
+        <StlViewer ref="viewerRef" :key="previewKey" height="380" />
+      </div>
+
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
+        <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
+        <el-button type="warning" @click="handleDownload">下载STL</el-button>
+        <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载内模STL</el-button>
+      </div>
     </el-card>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
-import axios from 'axios'
+import { useRfmStore } from '@/stores/rfm'
+import { rfmApi } from '@/api/rfm'
 import StlViewer from '@/components/StlViewer.vue'
 
 const props = defineProps({
   operation: { type: String, required: true },
-  prevOp: { type: String, default: '' },
-  prevOpLabel: { type: String, default: '前序操作' },
+  showParams: { type: Boolean, default: true },
 })
 
-const emit = defineEmits(['processed', 'generated'])
+const emit = defineEmits(['generated'])
 
-const sourceTab = ref('upload')
-const selectedFile = ref(null)
-const selectedPrevModel = ref('')
-const sessionId = ref('')
-const loading = ref(false)
-const processing = ref(false)
+const rfmStore = useRfmStore()
 const generating = ref(false)
 const saving = ref(false)
-const processed = ref(false)
-const generated = ref(false)
-const numSections = ref(0)
-const sections = ref([])
-const judgement = ref([])
-const prevModels = ref([])
-const stlUrl = ref('')
-
+const sessionReady = ref(false)
+const hasInnerMold = ref(false)
+const resultInfo = ref({ vertices: 0, faces: 0 })
+const previewKey = ref(0)
+const rfmSessionId = ref('')
+const viewerRef = ref(null)
 const config = reactive({})
-const judgementTableData = computed(() => {
-  return judgement.value.map((val, idx) => ({
-    index: idx + 1,
-    needProcess: val,
-    perimeter: '-',
-  }))
-})
 
-onMounted(async () => {
-  if (props.prevOp) {
-    try {
-      const res = await axios.get(`/api/rfm/${props.prevOp}/saved-models`)
-      if (res.data.success) prevModels.value = res.data.models || []
-    } catch {
-      // previous models endpoint may not exist for all ops
+watch(
+  () => rfmStore.designParams,
+  (params) => {
+    if (!params || Object.keys(params).length === 0) return
+    if (props.operation === 'belling') {
+      config.belling_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
+      config.length_allowance = 0
+      config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
+    } else if (props.operation === 'flattening') {
+      config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
+      config.flattening_allowance = 0
+      config.transition_length = 5.0
+    } else if (props.operation === 'bending') {
+      config.num_sections = 152
+      config.flattening_executed = false
     }
-  }
-})
-
-function handleFileChange(file) {
-  selectedFile.value = file.raw
-}
-
-async function handleUpload() {
-  if (!selectedFile.value) return
-  loading.value = true
-  try {
-    const formData = new FormData()
-    formData.append('file', selectedFile.value)
-    formData.append('operation', props.operation)
-    const res = await axios.post('/api/rfm/upload', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
-    })
-    if (res.data.success) {
-      sessionId.value = res.data.session_id
-      ElMessage.success('上传成功')
-      await handleAnalyze()
-    } else {
-      ElMessage.error(res.data.message)
-    }
-  } catch (e) {
-    ElMessage.error('上传失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-async function handleAnalyze() {
-  try {
-    const res = await axios.post('/api/rfm/analyze', { session_id: sessionId.value })
-    if (res.data.success) {
-      numSections.value = res.data.num_sections
-      sections.value = res.data.sections_preview || []
-    }
-  } catch (e) {
-    ElMessage.error('分析失败')
-  }
-}
-
-async function handleLoadPrevious() {
-  if (!selectedPrevModel.value) return
-  loading.value = true
-  try {
-    const res = await axios.post(`/api/rfm/${props.operation}/load-previous`, {
-      model_name: selectedPrevModel.value
-    })
-    if (res.data.success) {
-      sessionId.value = res.data.session_id
-      numSections.value = res.data.num_sections
-      ElMessage.success('加载成功')
-      await handleAnalyze()
-    } else {
-      ElMessage.error(res.data.message)
-    }
-  } catch (e) {
-    ElMessage.error('加载失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-async function handleComputeJudgement() {
-  try {
-    const res = await axios.post(`/api/rfm/${props.operation}/judgement`, {
-      session_id: sessionId.value,
-      config: { ...config }
-    })
-    if (res.data.success) {
-      judgement.value = res.data.judgement
-      ElMessage.success('判断计算完成')
-    }
-  } catch (e) {
-    ElMessage.error('判断计算失败')
-  }
-}
-
-async function handleProcess() {
-  processing.value = true
-  try {
-    const res = await axios.post('/api/rfm/process', {
-      session_id: sessionId.value,
-      config: { ...config }
-    })
-    if (res.data.success) {
-      processed.value = true
-      emit('processed')
-      ElMessage.success('处理完成')
-    } else {
-      ElMessage.error(res.data.message)
-    }
-  } catch (e) {
-    ElMessage.error('处理失败')
-  } finally {
-    processing.value = false
-  }
-}
+  },
+  { immediate: true }
+)
 
 async function handleGenerate() {
+  if (!rfmStore.hasSession) {
+    ElMessage.warning('请先加载数据')
+    return
+  }
   generating.value = true
+  sessionReady.value = false
   try {
-    const res = await axios.post('/api/rfm/generate', {
-      session_id: sessionId.value
-    })
-    if (res.data.success) {
-      generated.value = true
-      stlUrl.value = `/api/rfm/download/${sessionId.value}`
-      emit('generated')
-      ElMessage.success('模型生成完成')
-    } else {
-      ElMessage.error(res.data.message)
+    const designId = rfmStore.designRecord?.id
+    const initRes = await rfmApi.initFromDesign(designId, props.operation)
+    if (!initRes.data.success) {
+      ElMessage.error(initRes.data.message || '初始化失败')
+      return
     }
+    const sid = initRes.data.session_id
+
+    await rfmApi.process(sid, { ...config })
+
+    const genRes = await rfmApi.generate(sid)
+    if (!genRes.data.success) {
+      ElMessage.error(genRes.data.message || '生成失败')
+      return
+    }
+
+    resultInfo.value = {
+      vertices: genRes.data.vertices,
+      faces: genRes.data.faces,
+    }
+    rfmSessionId.value = sid
+
+    if (props.operation === 'shaping') {
+      try {
+        await rfmApi.generateInner(sid)
+        hasInnerMold.value = true
+      } catch { /* optional */ }
+    }
+
+    // Fetch STL binary and pass directly to StlViewer
+    const previewRes = await fetch(rfmApi.previewUrl(sid))
+    if (!previewRes.ok) {
+      const errBody = await previewRes.json().catch(() => ({}))
+      throw new Error(errBody.message || `预览加载失败: HTTP ${previewRes.status}`)
+    }
+    const buffer = await previewRes.arrayBuffer()
+
+    rfmSessionId.value = sid
+    sessionReady.value = true
+
+    // Force StlViewer remount via key, then load data after DOM is ready
+    previewKey.value++
+    await nextTick()
+    if (viewerRef.value) {
+      viewerRef.value.loadFromData(buffer)
+    }
+
+    emit('generated')
+    ElMessage.success('模型生成成功')
   } catch (e) {
-    ElMessage.error('模型生成失败')
+    ElMessage.error(e.message || '生成失败')
   } finally {
     generating.value = false
   }
 }
 
+async function regenerate() {
+  sessionReady.value = false
+  hasInnerMold.value = false
+  await handleGenerate()
+}
+
 async function handleSave() {
+  if (!rfmSessionId.value) return
   saving.value = true
   try {
-    const res = await axios.post('/api/rfm/save', {
-      session_id: sessionId.value
-    })
+    const res = await rfmApi.save(rfmSessionId.value)
     if (res.data.success) ElMessage.success('保存成功')
     else ElMessage.error(res.data.message)
-  } catch (e) {
-    ElMessage.error('保存失败')
-  } finally {
-    saving.value = false
-  }
+  } catch { ElMessage.error('保存失败') }
+  finally { saving.value = false }
 }
 
-async function handleDownload() {
-  if (!sessionId.value) return
-  window.open(`/api/rfm/download/${sessionId.value}`, '_blank')
+function handleDownload() {
+  if (!rfmSessionId.value) return
+  window.open(rfmApi.downloadUrl(rfmSessionId.value), '_blank')
 }
 
-function onJudgementChange(row) {
-  const idx = row.index - 1
-  if (idx >= 0 && idx < judgement.value.length) {
-    judgement.value[idx] = row.needProcess
-  }
+function handleDownloadInner() {
+  if (!rfmSessionId.value) return
+  window.open(rfmApi.previewInnerUrl(rfmSessionId.value), '_blank')
 }
 </script>
 
 <style scoped>
-.rfm-shell { display: flex; flex-direction: column; gap: 16px; padding: 16px; }
-.section-card { max-width: 1200px; }
-.card-header { display: flex; justify-content: space-between; align-items: center; }
-.section-info h4 { margin-bottom: 8px; }
-.section-info ul { list-style: none; padding-left: 0; }
-.section-info li { padding: 4px 0; border-bottom: 1px solid #eee; }
+.rfm-shell { display: flex; flex-direction: column; gap: 16px; }
+.section-card { max-width: 1000px; }
+.viewer-wrap { margin-bottom: 12px; }
 </style>

@@ -10,8 +10,8 @@
       <el-form :model="form" label-width="120px" class="calc-form">
         <el-form-item label="数据来源">
           <el-radio-group v-model="form.loadMode">
-            <el-radio-button label="dxf">来自DXF文件</el-radio-button>
             <el-radio-button label="design">来自工艺设计数据库</el-radio-button>
+            <el-radio-button label="dxf">来自DXF文件</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="form.loadMode === 'design'" label="工艺设计记录">
@@ -122,7 +122,7 @@
         <div class="card-header">
           <span>计算结果</span>
           <div>
-            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">保存到数据库</el-button>
+            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">保存到模具数据库</el-button>
             <el-button type="warning" size="small" @click="handleExport" :loading="loadingExport">导出ZIP</el-button>
           </div>
         </div>
@@ -157,7 +157,7 @@ const designOptions = ref([])
 const selectedDesignId = ref(null)
 
 const form = reactive({
-  loadMode: 'dxf',
+  loadMode: 'design',
   moldList: [],
   interferenceLength: 50,
 })

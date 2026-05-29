@@ -74,10 +74,12 @@
           <el-icon><MagicStick /></el-icon>
           <span>硬膜成型</span>
         </template>
-        <el-menu-item index="/rfm/belling">扩口</el-menu-item>
-        <el-menu-item index="/rfm/bending">压弯</el-menu-item>
-        <el-menu-item index="/rfm/flattening">压扁</el-menu-item>
-        <el-menu-item index="/rfm/shaping">成型</el-menu-item>
+        <el-menu-item index="/rfm/introduction">模块介绍</el-menu-item>
+        <el-menu-item index="/rfm/load-data">加载数据</el-menu-item>
+        <el-menu-item index="/rfm/flattening" :disabled="!rfmStore.hasSession">压扁</el-menu-item>
+        <el-menu-item index="/rfm/bending" :disabled="!rfmStore.hasSession">压弯</el-menu-item>
+        <el-menu-item index="/rfm/belling" :disabled="!rfmStore.hasSession">扩口</el-menu-item>
+        <el-menu-item index="/rfm/shaping" :disabled="!rfmStore.hasSession">成型</el-menu-item>
       </el-sub-menu>
 
       <!-- Admin -->
@@ -112,9 +114,11 @@
 <script setup>
 import { useAppStore } from '../../stores/app'
 import { useAuthStore } from '../../stores/auth'
+import { useRfmStore } from '../../stores/rfm'
 
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const rfmStore = useRfmStore()
 
 function canAccess(role) {
   if (authStore.isAdmin) return true

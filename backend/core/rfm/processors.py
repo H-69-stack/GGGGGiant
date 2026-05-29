@@ -1,477 +1,715 @@
 """
-RFM (Rigid Film Forming) - Base model and processors.
-Ported from bin/rfm_bin/ — includes real section extraction, judgment, reconstruction.
+RFM (Rigid Film Forming) processors.
+All four algorithms are ported from the old Streamlit program:
+  13_rfm_belling.py  – 扩口芯轴旋转体
+  14_rfm_bending.py  – 压弯圆形/椭圆截面管件
+  15_rfm_flattening.py – 压扁椭圆截面管件（压扁段+过渡段+圆形段）
+  16_rfm_shaping.py   – 成型模具（外壁形腔+实心内壁）
 """
 import os
-import json
 import numpy as np
-
-try:
-    import trimesh
-except ImportError:
-    trimesh = None
-
+import trimesh
 from config import DATA_DIR
 
 
-class RFMBaseModel:
-    """Base class for all RFM operations (ported from RFM.py)."""
+# ─── Shared helpers ───────────────────────────────────────────────────────────
 
-    def __init__(self, operation_name, operation_name_chinese,
-                 previous_operation_name=None, previous_operation_name_chinese=None):
-        self.current_operation_name = operation_name
-        self.current_operation_name_chinese = operation_name_chinese
-        self.previous_operation_name = previous_operation_name
-        self.previous_operation_name_chinese = previous_operation_name_chinese
+def ellipse_params_from_perimeter(perimeter: float, short_axis: float = None) -> tuple:
+    """Return (a, b) ellipse semi-axes from perimeter and short axis length."""
+    from scipy.optimize import fsolve
 
-        # File paths
-        self.file_save_path = os.path.join(DATA_DIR, f'rfm_{operation_name}')
-        os.makedirs(self.file_save_path, exist_ok=True)
-        self.database_path = os.path.join(self.file_save_path, f'{operation_name}_database.json')
-
-        # Previous operation DB path
-        self.previous_database_path = None
-        if previous_operation_name:
-            prev_dir = os.path.join(DATA_DIR, f'rfm_{previous_operation_name}')
-            self.previous_database_path = os.path.join(prev_dir, f'{previous_operation_name}_database.json')
-
-        # State
-        self.upload_stl_file = None
-        self.upload_stl_mesh = None
-        self.upload_sections_points = None
-        self.current_operation_sections_judgement = None
-        self.current_operation_sections_points = None
-        self.current_operation_mesh = None
-        self.current_operation_data = {}
-        self.current_operation_config = {}
-
-    # ── File / DB operations ──
-
-    def load_stl(self, file_path):
-        """Load an STL file."""
-        if trimesh is None:
-            raise ImportError("trimesh is required for RFM operations")
-        self.upload_stl_file = file_path
-        self.upload_stl_mesh = trimesh.load(file_path)
-        self.current_operation_data['模型名字'] = os.path.basename(file_path).replace('.stl', '').replace('.STL', '')
-        self.current_operation_data['模型存放地址'] = file_path
-
-    def load_from_previous_operation(self, model_name):
-        """Load a model from the previous operation's database."""
-        if not self.previous_database_path or not os.path.exists(self.previous_database_path):
-            raise ValueError(f"前序操作数据库不存在: {self.previous_database_path}")
-
-        with open(self.previous_database_path, 'r', encoding='utf-8') as f:
-            prev_db = json.load(f)
-
-        # Handle both dict-keyed and list-based DB formats
-        if isinstance(prev_db, dict):
-            prev_data = prev_db.get(model_name)
-        else:
-            prev_data = None
-            for entry in prev_db:
-                if isinstance(entry, dict) and entry.get('模型名字') == model_name:
-                    prev_data = entry
-                    break
-
-        if prev_data is None:
-            raise ValueError(f"未找到模型: {model_name}")
-
-        # Load the STL file from previous operation
-        stl_path = prev_data.get('模型存放地址', '')
-        if not stl_path or not os.path.exists(stl_path):
-            raise ValueError(f"STL文件不存在: {stl_path}")
-
-        self.load_stl(stl_path)
-        self.current_operation_data.update({k: v for k, v in prev_data.items()})
-        # Add current operation model name
-        self.current_operation_data['模型名字'] = model_name + '_' + self.current_operation_name_chinese
-        return True
-
-    def get_previous_models(self):
-        """List model names from previous operation's database."""
-        if not self.previous_database_path or not os.path.exists(self.previous_database_path):
-            return []
-        with open(self.previous_database_path, 'r', encoding='utf-8') as f:
-            prev_db = json.load(f)
-        if isinstance(prev_db, dict):
-            return list(prev_db.keys())
-        return [entry.get('模型名字', '') for entry in prev_db if isinstance(entry, dict)]
-
-    def save_to_database(self):
-        """Save operation data to JSON database."""
-        db = {}
-        if os.path.exists(self.database_path):
-            try:
-                with open(self.database_path, 'r', encoding='utf-8') as f:
-                    content = f.read().strip()
-                    if content:
-                        db = json.loads(content)
-            except (json.JSONDecodeError, ValueError):
-                db = {}
-
-        model_name = self.current_operation_data.get('模型名字', 'unnamed')
-
-        # Overwrite if exists
-        if isinstance(db, dict):
-            db[model_name] = self.current_operation_data
-        else:
-            # Convert list to dict format
-            new_db = {}
-            for entry in (db if isinstance(db, list) else []):
-                if isinstance(entry, dict):
-                    name = entry.get('模型名字', 'unnamed')
-                    new_db[name] = entry
-            new_db[model_name] = self.current_operation_data
-            db = new_db
-
-        with open(self.database_path, 'w', encoding='utf-8') as f:
-            json.dump(db, f, ensure_ascii=False, indent=2)
-
-    def get_saved_models(self):
-        """Get list of saved model names."""
-        if not os.path.exists(self.database_path):
-            return []
+    if short_axis is not None:
+        b = short_axis / 2.0
+        def eq(a):
+            h = ((a - b) / (a + b)) ** 2
+            p = np.pi * (a + b) * (1 + 3 * h / (10 + np.sqrt(4 - 3 * h)))
+            return p - perimeter
+        a0 = b * 1.5
         try:
-            with open(self.database_path, 'r', encoding='utf-8') as f:
-                content = f.read().strip()
-                if not content:
-                    return []
-                db = json.loads(content)
-            if isinstance(db, dict):
-                return list(db.keys())
-            return [entry.get('模型名字', '') for entry in db if isinstance(entry, dict)]
-        except (json.JSONDecodeError, ValueError):
-            return []
+            a = fsolve(eq, a0, full_output=False)[0]
+            a = max(a, b)
+        except Exception:
+            a = perimeter / (2 * np.pi)
+    else:
+        a = perimeter / (2 * np.pi)
+        b = a
+    return a, b
 
-    def export_stl(self, output_name=None):
-        """Export the generated mesh as STL."""
-        if self.current_operation_mesh is None:
-            return None
-        if output_name is None:
-            output_name = f"{self.current_operation_name}_output.stl"
-        output_path = os.path.join(self.file_save_path, output_name)
-        self.current_operation_mesh.export(output_path)
+
+def create_circle_section(radius: float, n: int = 32) -> np.ndarray:
+    theta = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return np.column_stack([radius * np.cos(theta), radius * np.sin(theta)])
+
+
+def create_ellipse_section(a: float, b: float, n: int = 32) -> np.ndarray:
+    theta = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return np.column_stack([a * np.cos(theta), b * np.sin(theta)])
+
+
+def make_local_frame(direction: np.ndarray):
+    """Return orthonormal (u, v) basis for a tube section at `direction`."""
+    direction = np.asarray(direction, dtype=float)
+    norm = np.linalg.norm(direction)
+    if norm < 1e-8:
+        direction = np.array([0.0, 0.0, 1.0])
+    else:
+        direction = direction / norm
+
+    if abs(direction[2]) > 0.9:
+        u = np.array([1.0, 0.0, 0.0])
+    else:
+        u = np.array([0.0, 0.0, 1.0])
+    v = np.cross(direction, u)
+    vn = np.linalg.norm(v)
+    if vn < 1e-8:
+        v = np.array([1.0, 0.0, 0.0])
+    else:
+        v = v / vn
+    u = np.cross(v, direction)
+    un = np.linalg.norm(u)
+    if un > 1e-8:
+        u = u / un
+    return u, v
+
+
+def loft_sections(centerline: np.ndarray, sections: list, closed: bool = True) -> trimesh.Trimesh:
+    """
+    Create a mesh by lofting `sections` (list of (n,3) point arrays) along `centerline`.
+    Assumes each section is already positioned in 3D.
+    """
+    n_sections = len(sections)
+    n_pts = len(sections[0])
+    vertices, faces = [], []
+
+    # Build vertex rings
+    for i, sec in enumerate(sections):
+        for p in sec:
+            vertices.append(p)
+
+    # Side faces
+    for i in range(n_sections - 1):
+        for j in range(n_pts):
+            j1 = (j + 1) % n_pts
+            a = i * n_pts + j
+            b = i * n_pts + j1
+            c = (i + 1) * n_pts + j
+            d = (i + 1) * n_pts + j1
+            faces.append([a, c, b])
+            faces.append([b, c, d])
+
+    # Bottom cap
+    if closed:
+        center = sections[0].mean(axis=0)
+        ci = len(vertices)
+        vertices.append(center)
+        for j in range(n_pts):
+            j1 = (j + 1) % n_pts
+            faces.append([ci, j, j1])
+
+    # Top cap
+    if closed:
+        center = sections[-1].mean(axis=0)
+        ci = len(vertices)
+        vertices.append(center)
+        base = (n_sections - 1) * n_pts
+        for j in range(n_pts):
+            j1 = (j + 1) % n_pts
+            faces.append([ci, base + j1, base + j])
+
+    mesh = trimesh.Trimesh(vertices=np.array(vertices), faces=np.array(faces))
+    mesh.remove_duplicate_faces()
+    mesh.remove_degenerate_faces()
+    mesh.fix_normals()
+    return mesh
+
+
+# ─── Belling ─────────────────────────────────────────────────────────────────
+
+class BellingProcessor:
+    """扩口 – generates a mandrel (芯轴) model as a surface of revolution.
+
+    Algorithm (from 13_rfm_belling.py):
+      1. Take perimeter data from PP session, slice to [0, belling_length].
+      2. r(z) = perimeter(z) / (2π), resample at resample_step.
+      3. Rotate r(z) around Z axis (96 segments).
+      4. Cap both ends → closed STL.
+    """
+
+    def __init__(self):
+        self.centerline = None          # (N,3)
+        self.perimeter_data = []        # [{ 中心线长度(mm), 外径周长(mm) }, ...]
+        self.belling_length = 200.0     # mm
+        self.wall_thickness = 2.0      # mm
+        self.length_allowance = 0.0    # mm
+        self.mesh = None
+
+    def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
+        self.centerline = centerline
+        self.perimeter_data = perimeter_data
+
+    def generate_model(self) -> trimesh.Trimesh:
+        df_z = [row['中心线长度(mm)'] for row in self.perimeter_data]
+        df_p = [row['外径周长(mm)'] for row in self.perimeter_data]
+        z_arr = np.array(df_z, dtype=float)
+        p_arr = np.array(df_p, dtype=float)
+
+        # Sort by length
+        sort_idx = np.argsort(z_arr)
+        z_arr = z_arr[sort_idx]
+        p_arr = p_arr[sort_idx]
+
+        # De-duplicate: keep last entry per z
+        _, uidx = np.unique(z_arr, return_index=True)
+        z_arr = z_arr[np.sort(uidx)]
+        p_arr = p_arr[np.sort(uidx)]
+
+        # Slice to [0, belling_length]
+        target = self.belling_length
+        mask = (z_arr >= 0) & (z_arr <= target)
+        z_s = z_arr[mask]
+        p_s = p_arr[mask]
+        if len(z_s) < 2:
+            # Fallback: constant radius tube
+            r0 = p_s[0] / (2 * np.pi) if len(p_s) > 0 else 10.0
+            z_s = np.array([0.0, target])
+            p_s = np.array([r0 * 2 * np.pi, r0 * 2 * np.pi])
+
+        # Ensure endpoints
+        if z_s[0] > 0:
+            z_s = np.concatenate([[0.0], z_s])
+            p_s = np.concatenate([[p_s[0]], p_s])
+        if z_s[-1] < target:
+            z_s = np.concatenate([z_s, [target]])
+            p_s = np.concatenate([p_s, [p_s[-1]]])
+
+        # Resample
+        resample_step = max(0.2, 2.0)
+        z_grid = np.arange(0.0, target + 1e-9, resample_step)
+        if len(z_grid) < 2:
+            z_grid = np.array([0.0, target])
+        p_grid = np.interp(z_grid, z_s, p_s, left=p_s[0], right=p_s[-1])
+        r_grid = np.maximum(p_grid / (2 * np.pi), 0.05)
+
+        # Build surface of revolution
+        segments = 96
+        theta = np.linspace(0, 2 * np.pi, segments, endpoint=False)
+        cos_t, sin_t = np.cos(theta), np.sin(theta)
+
+        vertices, faces = [], []
+        ring_starts = []
+        for zi, ri in zip(z_grid, r_grid):
+            ring_starts.append(len(vertices))
+            for ct, st in zip(cos_t, sin_t):
+                vertices.append([ct * ri, st * ri, zi])
+
+        for k in range(len(ring_starts) - 1):
+            a0 = ring_starts[k]
+            b0 = ring_starts[k + 1]
+            for i in range(segments):
+                j = (i + 1) % segments
+                faces.append([a0 + i, b0 + i, a0 + j])
+                faces.append([a0 + j, b0 + i, b0 + j])
+
+        # Bottom cap (z=0)
+        bc = len(vertices)
+        vertices.append([0.0, 0.0, 0.0])
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append([bc, ring_starts[0] + j, ring_starts[0] + i])
+
+        # Top cap (z=target)
+        tc = len(vertices)
+        vertices.append([0.0, 0.0, float(target)])
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append([tc, ring_starts[-1] + i, ring_starts[-1] + j])
+
+        self.mesh = trimesh.Trimesh(vertices=np.array(vertices), faces=np.array(faces), process=False)
+        self.mesh.merge_vertices()
+        self.mesh.remove_duplicate_faces()
+        self.mesh.remove_degenerate_faces()
+        self.mesh.remove_unreferenced_vertices()
+        self.mesh.fix_normals()
+        return self.mesh
+
+    def export_stl(self, output_path=None):
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        if output_path is None:
+            output_path = os.path.join(DATA_DIR, 'rfm_belling', 'belling_mandrel.stl')
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.mesh.export(output_path)
         return output_path
 
-    # ── Getters ──
 
-    def get_upload_mesh(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded.")
-        return self.upload_stl_mesh
+# ─── Bending ─────────────────────────────────────────────────────────────────
 
-    def get_current_mesh(self):
-        if self.current_operation_mesh is None:
-            raise ValueError(f"No {self.current_operation_name} mesh.")
-        return self.current_operation_mesh
+class BendingProcessor:
+    """压弯 – generates a tube model with circular or elliptical sections.
 
-    def get_data(self):
-        return self.current_operation_data
-
-    def get_sections_points(self):
-        if self.upload_sections_points is None:
-            raise ValueError("No analyzed sections.")
-        return self.upload_sections_points
-
-    def get_judgement(self):
-        if self.current_operation_sections_judgement is None:
-            raise ValueError("No judgement computed.")
-        return self.current_operation_sections_judgement
-
-    # ── Subclass hooks ──
-
-    def analyze_upload_stl(self):
-        raise NotImplementedError
-
-    def process(self, config):
-        raise NotImplementedError
-
-    def generate_model(self):
-        raise NotImplementedError
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Section extraction utility
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def extract_sections(mesh, n_sections=20, z_min=None, z_max=None):
+    Algorithm (from 14_rfm_bending.py):
+      1. Use centerline + perimeter data from PP session.
+      2. If flattening_already_executed → ellipse sections (aspect=0.6).
+         Else → circle sections.
+      3. Build mesh by lofting sections along centerline (num_sections=152).
     """
-    Extract cross-sections from mesh at evenly-spaced Z positions.
-    Returns list of section point arrays.
-    """
-    bounds = mesh.bounds
-    if z_min is None:
-        z_min = bounds[0][2]
-    if z_max is None:
-        z_max = bounds[1][2]
-
-    z_positions = np.linspace(z_min, z_max, n_sections + 2)[1:-1]
-    sections = []
-
-    for z in z_positions:
-        try:
-            section = mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
-            if section is not None:
-                path_result = section.to_planar()
-                if path_result is not None and len(path_result) > 0:
-                    path = path_result[0]
-                    if path is not None and hasattr(path, 'vertices') and len(path.vertices) > 0:
-                        sections.append(path.vertices.tolist())
-                        continue
-            sections.append([])
-        except Exception:
-            sections.append([])
-
-    return sections
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Processors
-# ═══════════════════════════════════════════════════════════════════════════════
-
-class BellingProcessor(RFMBaseModel):
-    """扩口 - Belling operation."""
 
     def __init__(self):
-        super().__init__(
-            operation_name='belling',
-            operation_name_chinese='扩口',
-            previous_operation_name='flattening',
-            previous_operation_name_chinese='压扁'
-        )
+        self.centerline = None          # (N,3)
+        self.perimeter_data = []        # [{ 中心线长度(mm), 外径周长(mm) }, ...]
+        self.flattening_executed = False
+        self.num_sections = 152
+        self.mesh = None
 
-    def analyze_upload_stl(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded")
-        self.upload_sections_points = extract_sections(self.upload_stl_mesh)
-        return self.upload_sections_points
+    def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
+        self.centerline = centerline
+        self.perimeter_data = perimeter_data
 
-    def compute_judgement(self, expansion_threshold=None):
-        """Determine which sections need belling based on perimeter vs threshold."""
-        if self.upload_sections_points is None:
-            raise ValueError("No analyzed sections")
-        config = self.current_operation_config
-        threshold = expansion_threshold or config.get('expansion_threshold', 1.0)
-        judgement = []
-        for section in self.upload_sections_points:
-            if section:
-                pts = np.array(section)
-                perimeter = np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1))
-                judgement.append(perimeter > threshold)
+    def generate_model(self) -> trimesh.Trimesh:
+        df_z = [row['中心线长度(mm)'] for row in self.perimeter_data]
+        df_p = [row['外径周长(mm)'] for row in self.perimeter_data]
+        z_arr = np.array(df_z, dtype=float)
+        p_arr = np.array(df_p, dtype=float)
+
+        sort_idx = np.argsort(z_arr)
+        z_arr = z_arr[sort_idx]
+        p_arr = p_arr[sort_idx]
+        _, uidx = np.unique(z_arr, return_index=True)
+        z_arr = z_arr[np.sort(uidx)]
+        p_arr = p_arr[np.sort(uidx)]
+
+        cl = self.centerline
+        if cl is None or len(cl) < 2:
+            # Fallback straight tube
+            length = z_arr[-1] if len(z_arr) > 0 else 100.0
+            cl = np.column_stack([np.zeros(int(self.num_sections)),
+                                   np.zeros(int(self.num_sections)),
+                                   np.linspace(0, length, int(self.num_sections))])
+
+        # Interpolate centerline to num_sections
+        from scipy.interpolate import interp1d
+        cumlen = [0.0]
+        for i in range(1, len(cl)):
+            cumlen.append(cumlen[-1] + np.linalg.norm(cl[i] - cl[i - 1]))
+        cumlen = np.array(cumlen)
+        if cumlen[-1] < 1.0:
+            cumlen[-1] = z_arr[-1] if len(z_arr) > 0 else 100.0
+
+        z_interp = np.linspace(cumlen[0], cumlen[-1], int(self.num_sections))
+        cx = interp1d(cumlen, cl[:, 0], kind='cubic', bounds_error=False, fill_value='extrapolate')(z_interp)
+        cy = interp1d(cumlen, cl[:, 1], kind='cubic', bounds_error=False, fill_value='extrapolate')(z_interp)
+        cz = interp1d(cumlen, cl[:, 2], kind='cubic', bounds_error=False, fill_value='extrapolate')(z_interp)
+        centerline_sampled = np.column_stack([cx, cy, cz])
+
+        # Interpolate perimeters
+        p_interp = interp1d(z_arr, p_arr, kind='cubic', bounds_error=False, fill_value='extrapolate')
+        p_sampled = p_interp(z_interp)
+
+        # Build 3D sections
+        sections = []
+        n_pts = 32
+        for i in range(int(self.num_sections)):
+            center = centerline_sampled[i]
+            perimeter = p_sampled[i]
+            if perimeter <= 0 or np.isnan(perimeter):
+                perimeter = 10.0
+
+            if self.flattening_executed:
+                a, b = ellipse_params_from_perimeter(perimeter, short_axis=None)
+                a, b = a * 1.0, b * 0.6   # apply flattening aspect ratio
+                section_2d = create_ellipse_section(a, b, n_pts)
             else:
-                judgement.append(False)
-        self.current_operation_sections_judgement = judgement
+                r = perimeter / (2 * np.pi)
+                section_2d = create_circle_section(r, n_pts)
 
-    def process(self, config):
-        self.current_operation_config = config
-        self.compute_judgement()
-
-        # Reconstruct sections
-        self.current_operation_sections_points = []
-        expansion_ratio = config.get('expansion_ratio', 1.1)
-        for i, needs_processing in enumerate(self.current_operation_sections_judgement):
-            if needs_processing and i < len(self.upload_sections_points):
-                section = np.array(self.upload_sections_points[i])
-                if len(section) > 0:
-                    centroid = section.mean(axis=0)
-                    scaled = (section - centroid) * expansion_ratio + centroid
-                    self.current_operation_sections_points.append(scaled.tolist())
-                else:
-                    self.current_operation_sections_points.append(self.upload_sections_points[i])
+            # Local frame
+            if i < int(self.num_sections) - 1:
+                direction = centerline_sampled[i + 1] - center
             else:
-                self.current_operation_sections_points.append(
-                    self.upload_sections_points[i] if i < len(self.upload_sections_points) else []
-                )
+                direction = center - centerline_sampled[i - 1]
+            u, v = make_local_frame(direction)
 
-    def generate_model(self):
-        if self.current_operation_sections_points is None:
-            raise ValueError("No processed sections")
-        # Generate by lofting the processed sections
-        self.current_operation_mesh = self._reconstruct_from_sections()
-        self.current_operation_data[f'{self.current_operation_name_chinese}模型名字'] = \
-            self.current_operation_data.get('模型名字', '') + '_' + self.current_operation_name_chinese
-        return self.current_operation_mesh
+            section_3d = np.array([center + section_2d[k, 0] * u + section_2d[k, 1] * v
+                                    for k in range(n_pts)])
+            sections.append(section_3d)
 
-    def _reconstruct_from_sections(self):
-        """Simple reconstruction: copy original and apply transformation."""
-        mesh = self.upload_stl_mesh.copy()
-        vertices = mesh.vertices.copy()
-        # Apply expansion to vertices based on sections
-        bounds = mesh.bounds
-        z_min, z_max = bounds[0][2], bounds[1][2]
-        sections = self.current_operation_sections_points
-        if sections and any(len(s) > 0 for s in sections):
-            # Find centroid at each Z and scale
-            for i, section in enumerate(sections):
-                if len(section) > 0:
-                    z = z_min + (z_max - z_min) * (i + 1) / (len(sections) + 1)
-                    mask = np.abs(vertices[:, 2] - z) < (z_max - z_min) / len(sections) * 0.5
-                    if np.any(mask):
-                        centroid = np.array(section).mean(axis=0)
-                        orig_centroid = np.array(self.upload_sections_points[i]).mean(axis=0) if i < len(self.upload_sections_points) else centroid
-                        shift = centroid - orig_centroid
-                        vertices[mask, :2] += shift[:2]
-            mesh.vertices = vertices
-        return mesh
+        self.mesh = loft_sections(centerline_sampled, sections)
+        return self.mesh
+
+    def export_stl(self, output_path=None):
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        if output_path is None:
+            output_path = os.path.join(DATA_DIR, 'rfm_bending', 'bending_tube.stl')
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.mesh.export(output_path)
+        return output_path
 
 
-class BendingProcessor(RFMBaseModel):
-    """压弯 - Bending operation."""
+# ─── Flattening ───────────────────────────────────────────────────────────────
+
+class FlatteningProcessor:
+    """压扁 – generates an ellipse-section tube (压扁段 + 过渡段 + 圆形段).
+
+    Algorithm (from 15_rfm_flattening.py `generate_complete_flattening_tube_model`):
+      1. Flattened segment (z ≤ flattening_length): ellipse with short_axis = max(x_len, y_len) - allowance
+      2. Transition segment (flattening_length < z ≤ flattening_length + transition_length):
+         linearly interpolate ellipse → circle
+      3. Circular segment (z > flattening_length + transition_length): circle
+      4. Each ellipse is sized from perimeter + short_axis using the exact old formula.
+    """
 
     def __init__(self):
-        super().__init__(
-            operation_name='bending',
-            operation_name_chinese='压弯',
-            previous_operation_name='belling',
-            previous_operation_name_chinese='扩口'
-        )
+        self.centerline = None
+        self.perimeter_data = []        # [{ 中心线长度(mm), 外径周长(mm), x_length, y_length }, ...]
+        self.flattening_length = 200.0   # mm
+        self.flattening_allowance = 0.0  # mm
+        self.transition_length = 5.0    # mm
+        self.num_sections = 200
+        self.mesh = None
 
-    def analyze_upload_stl(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded")
-        self.upload_sections_points = extract_sections(self.upload_stl_mesh)
-        return self.upload_sections_points
+    def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
+        self.centerline = centerline
+        self.perimeter_data = perimeter_data
 
-    def process(self, config):
-        self.current_operation_config = config
-        # Bending: all sections are processed
-        self.current_operation_sections_judgement = [True] * len(self.upload_sections_points) if self.upload_sections_points else []
-        bend_angle = config.get('bend_angle', 0)
-        bend_radius = config.get('bend_radius', 0)
+    def _get_xy_lengths(self, z: float, z_arr, x_arr, y_arr):
+        """Interpolate x/y lengths at position z."""
+        if len(z_arr) < 2:
+            return 20.0, 20.0
+        x = float(np.interp(z, z_arr, x_arr, left=x_arr[0], right=x_arr[-1]))
+        y = float(np.interp(z, z_arr, y_arr, left=y_arr[0], right=y_arr[-1]))
+        return x, y
 
-        if bend_angle and self.upload_sections_points:
-            # Apply bend transformation
-            self.current_operation_sections_points = []
-            for section in self.upload_sections_points:
-                if len(section) > 0:
-                    pts = np.array(section)
-                    # Simple Y-axis bend
-                    angle_rad = np.radians(bend_angle)
-                    pts[:, 1] += np.sin(angle_rad) * bend_radius
-                    self.current_operation_sections_points.append(pts.tolist())
-                else:
-                    self.current_operation_sections_points.append([])
+    def generate_model(self) -> trimesh.Trimesh:
+        df_z = [row['中心线长度(mm)'] for row in self.perimeter_data]
+        df_p = [row['外径周长(mm)'] for row in self.perimeter_data]
+        z_arr = np.array(df_z, dtype=float)
+        p_arr = np.array(df_p, dtype=float)
+
+        # Try to get x_length / y_length
+        has_xy = all('x_length' in row for row in self.perimeter_data) and \
+                  all('y_length' in row for row in self.perimeter_data)
+        if has_xy:
+            df_x = [row['x_length'] for row in self.perimeter_data]
+            df_y = [row['y_length'] for row in self.perimeter_data]
+            x_arr = np.array(df_x, dtype=float)
+            y_arr = np.array(df_y, dtype=float)
         else:
-            self.current_operation_sections_points = list(self.upload_sections_points)
+            x_arr = y_arr = np.zeros_like(z_arr) + 20.0
 
-    def generate_model(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded")
-        self.current_operation_mesh = self.upload_stl_mesh.copy()
-        return self.current_operation_mesh
+        sort_idx = np.argsort(z_arr)
+        z_arr = z_arr[sort_idx]
+        p_arr = p_arr[sort_idx]
+        if has_xy:
+            x_arr = x_arr[sort_idx]
+            y_arr = y_arr[sort_idx]
+
+        # Straight Z-axis centerline
+        total_len = float(z_arr[-1]) if len(z_arr) > 0 else self.flattening_length
+        n_total = int(self.num_sections)
+        z_positions = np.linspace(0, total_len, n_total)
+        centerline_sampled = np.column_stack([np.zeros(n_total),
+                                               np.zeros(n_total),
+                                               z_positions])
+
+        # Interpolate perimeter & xy
+        from scipy.interpolate import interp1d
+        p_interp = interp1d(z_arr, p_arr, kind='cubic', bounds_error=False, fill_value='extrapolate')
+        p_sampled = p_interp(z_positions)
+        if has_xy:
+            x_interp = interp1d(z_arr, x_arr, kind='cubic', bounds_error=False, fill_value='extrapolate')
+            y_interp = interp1d(z_arr, y_arr, kind='cubic', bounds_error=False, fill_value='extrapolate')
+            x_sampled = x_interp(z_positions)
+            y_sampled = y_interp(z_positions)
+        else:
+            x_sampled = y_sampled = np.zeros(n_total) + 20.0
+
+        fl = self.flattening_length
+        tl = self.transition_length
+        fa = self.flattening_allowance
+
+        # Precompute ellipse params at flattening end
+        if has_xy:
+            x_fl = float(np.interp(fl, z_positions, x_sampled, left=x_sampled[0], right=x_sampled[-1]))
+            y_fl = float(np.interp(fl, z_positions, y_sampled, left=y_sampled[0], right=y_sampled[-1]))
+            short_fl = max(x_fl, y_fl) - fa
+            a_fl, b_fl = ellipse_params_from_perimeter(p_interp(fl), short_fl)
+        else:
+            short_fl = None
+            a_fl = b_fl = p_interp(fl) / (2 * np.pi)
+
+        circ_r = p_interp(fl + tl) / (2 * np.pi)
+
+        sections = []
+        n_pts = 32
+
+        for i in range(n_total):
+            z_pos = z_positions[i]
+            perimeter = p_sampled[i]
+            if perimeter <= 0 or np.isnan(perimeter):
+                perimeter = 10.0
+
+            if z_pos <= fl:
+                # Flattened segment
+                if has_xy:
+                    short_axis = max(x_sampled[i], y_sampled[i]) - fa
+                    a, b = ellipse_params_from_perimeter(perimeter, short_axis)
+                else:
+                    a, b = ellipse_params_from_perimeter(perimeter, None)
+                    a, b = a, b * 0.6   # default flattening aspect
+            elif z_pos <= fl + tl:
+                # Transition segment
+                t = (z_pos - fl) / tl
+                if has_xy:
+                    short_axis = max(x_sampled[i], y_sampled[i]) - fa
+                    a_end, b_end = ellipse_params_from_perimeter(perimeter, short_axis)
+                else:
+                    a_end, b_end = ellipse_params_from_perimeter(perimeter, None)
+                    a_end, b_end = a_end, b_end * 0.6
+                a = a_fl + (circ_r - a_fl) * t
+                b = b_fl + (circ_r - b_fl) * t
+            else:
+                # Circular segment
+                a = b = perimeter / (2 * np.pi)
+
+            section_2d = create_ellipse_section(a, b, n_pts)
+            center = centerline_sampled[i]
+            direction = np.array([0.0, 0.0, 1.0])
+            u, v = make_local_frame(direction)
+            section_3d = np.array([center + section_2d[k, 0] * u + section_2d[k, 1] * v
+                                    for k in range(n_pts)])
+            sections.append(section_3d)
+
+        self.mesh = loft_sections(centerline_sampled, sections)
+        return self.mesh
+
+    def export_stl(self, output_path=None):
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        if output_path is None:
+            output_path = os.path.join(DATA_DIR, 'rfm_flattening', 'flattening_tube.stl')
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.mesh.export(output_path)
+        return output_path
 
 
-class FlatteningProcessor(RFMBaseModel):
-    """压扁 - Flattening operation."""
+# ─── Shaping ─────────────────────────────────────────────────────────────────
+
+class ShapingProcessor:
+    """成型 – generates two mold models:
+      1. Outer cavity mold  – the original tube shape
+      2. Solid inner mold  – rebuilt from inner-wall sections
+
+    Algorithm (from 16_rfm_shaping.py):
+      1. Extract sections at delta=5mm.
+      2. Separate inner/outer wall points per section (convex-hull centroid method).
+      3. Build solid mesh from inner-wall sections.
+      4. Outer cavity = original mesh.
+    """
 
     def __init__(self):
-        super().__init__(
-            operation_name='flattening',
-            operation_name_chinese='压扁',
-            previous_operation_name=None,
-            previous_operation_name_chinese=None
-        )
+        self.mesh = None          # original mesh (outer cavity)
+        self.inner_mesh = None    # solid inner mold
+        self.sections = []        # raw 2D section points
 
-    def analyze_upload_stl(self):
-        if self.upload_stl_mesh is None:
+    def set_mesh(self, mesh: trimesh.Trimesh):
+        self.mesh = mesh.copy()
+
+    def extract_sections(self, delta: float = 5.0):
+        """Extract 2D section point clouds from mesh at `delta` mm intervals."""
+        if self.mesh is None:
             raise ValueError("No mesh loaded")
-        self.upload_sections_points = extract_sections(self.upload_stl_mesh, n_sections=22)
-        return self.upload_sections_points
+        bounds = self.mesh.bounds
+        z_min, z_max = bounds[0][2], bounds[1][2]
+        z_positions = np.arange(z_min + delta / 2, z_max, delta)
+        self.sections = []
+        for z in z_positions:
+            try:
+                sec = self.mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
+                if sec is not None:
+                    planar = sec.to_planar()
+                    if planar and len(planar) > 0 and planar[0] is not None:
+                        pts = planar[0].vertices
+                        if len(pts) > 0:
+                            self.sections.append(pts[:, :2])  # (N, 2)
+                            continue
+                self.sections.append(np.zeros((0, 2)))
+            except Exception:
+                self.sections.append(np.zeros((0, 2)))
+        return self.sections
 
-    def compute_judgement(self):
-        """Determine which sections are flattened (perimeter check)."""
-        if self.upload_sections_points is None:
-            return
-        config = self.current_operation_config
-        target_thickness = config.get('target_thickness', 1.0)
-        judgement = []
-        for section in self.upload_sections_points:
-            if section:
-                pts = np.array(section)
-                thickness = pts[:, 2].max() - pts[:, 2].min() if pts.shape[1] > 2 else 0
-                judgement.append(thickness > target_thickness)
-            else:
-                judgement.append(False)
-        self.current_operation_sections_judgement = judgement
+    def identify_inner_outer(self, shrink_ratio: float = 0.99):
+        """Separate each section into outer / inner wall points (convex-hull centroid method)."""
+        from scipy.spatial import ConvexHull
+        from scipy.interpolate import splprep, splev
 
-    def process(self, config):
-        self.current_operation_config = config
-        self.compute_judgement()
+        outer_list, inner_list = [], []
+        for section_2d in self.sections:
+            if section_2d.ndim != 2 or section_2d.shape[1] != 2 or len(section_2d) < 4:
+                outer_list.append(np.zeros((0, 2)))
+                inner_list.append(np.zeros((0, 2)))
+                continue
 
-        pressure = config.get('pressure', 1.0)
-        self.current_operation_sections_points = []
-        for i, section in enumerate(self.upload_sections_points or []):
-            if section:
-                pts = np.array(section)
-                # Flatten Z dimension
-                z_mean = pts[:, 2].mean() if pts.shape[1] > 2 else 0
-                pts[:, 2] = z_mean + (pts[:, 2] - z_mean) * (1.0 / pressure)
-                self.current_operation_sections_points.append(pts.tolist())
-            else:
-                self.current_operation_sections_points.append([])
+            try:
+                centroid = section_2d.mean(axis=0)
+                hull = ConvexHull(section_2d)
+                hull_pts = section_2d[hull.vertices]
 
-    def generate_model(self):
-        if self.upload_stl_mesh is None:
+                angles = np.arctan2(hull_pts[:, 1] - centroid[1], hull_pts[:, 0] - centroid[0])
+                sorted_idx = np.argsort(angles)
+                sorted_hull = hull_pts[sorted_idx]
+                closed = np.vstack([sorted_hull, sorted_hull[0]])
+
+                tck, u = splprep([closed[:, 0], closed[:, 1]], s=0, k=3, per=True)
+                u_new = np.linspace(0, 1, 100)
+                smooth_curve = np.column_stack(splev(u_new, tck))
+
+                vectors = smooth_curve - centroid
+                shrunk = centroid + vectors * shrink_ratio
+
+                def point_in_polygon(pt, poly):
+                    x, y = pt
+                    inside = False
+                    p1x, p1y = poly[0]
+                    for i in range(len(poly)):
+                        p2x, p2y = poly[i % len(poly)]
+                        if min(p1y, p2y) < y <= max(p1y, p2y):
+                            if p1y != p2y:
+                                xi = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
+                            else:
+                                xi = p1x
+                            if x <= xi:
+                                inside = not inside
+                        p1x, p1y = p2x, p2y
+                    return inside
+
+                mask = np.array([point_in_polygon(p, shrunk) for p in section_2d])
+                outer_list.append(section_2d[~mask])
+                inner_list.append(section_2d[mask])
+            except Exception:
+                outer_list.append(np.zeros((0, 2)))
+                inner_list.append(np.zeros((0, 2)))
+
+        return outer_list, inner_list
+
+    def generate_model(self) -> trimesh.Trimesh:
+        """Generate outer cavity mold = original mesh."""
+        if self.mesh is None:
             raise ValueError("No mesh loaded")
-        self.current_operation_mesh = self.upload_stl_mesh.copy()
-        return self.current_operation_mesh
+        return self.mesh
+
+    def generate_inner_mold(self) -> trimesh.Trimesh:
+        """Generate solid inner mold from inner-wall sections."""
+        if not self.sections:
+            self.extract_sections()
+        _, inner_sections = self.identify_inner_outer()
+
+        # Filter valid sections
+        valid = [s for s in inner_sections if len(s) >= 3]
+        if len(valid) < 5:
+            # Fallback: solid cylinder
+            bounds = self.mesh.bounds if self.mesh else None
+            if bounds is not None:
+                height = bounds[1][2] - bounds[0][2]
+                center_xy = bounds.mean(axis=0)[:2]
+                r = float(np.mean(np.linalg.norm(self.mesh.vertices[:, :2] - center_xy, axis=1)) * 0.75)
+                cyl = trimesh.creation.cylinder(radius=r, height=height, sections=32)
+                cyl.apply_translation([center_xy[0], center_xy[1], height / 2 + bounds[0][2]])
+                self.inner_mesh = cyl
+                return cyl
+            raise ValueError("Cannot generate inner mold: insufficient section data")
+
+        # Resample each section to fixed number of points
+        from scipy.interpolate import splprep, splev
+
+        def resample_section(pts, n_target=250):
+            if len(pts) < 3:
+                return np.zeros((n_target, 2))
+            centroid = pts.mean(axis=0)
+            angles = np.arctan2(pts[:, 1] - centroid[1], pts[:, 0] - centroid[0])
+            sorted_idx = np.argsort(angles)
+            sorted_pts = pts[sorted_idx]
+            closed = np.vstack([sorted_pts, sorted_pts[0]])
+            try:
+                tck, u = splprep([closed[:, 0], closed[:, 1]], s=3, k=3, per=True)
+                u_new = np.linspace(u.min(), u.max(), n_target)
+                x_new, y_new = splev(u_new, tck)
+                result = np.column_stack([x_new, y_new])
+                if not self._is_clockwise(result[:-1]):
+                    result = result[::-1]
+                return result[:-1]
+            except Exception:
+                return pts[:n_target] if len(pts) >= n_target else np.pad(pts, ((0, n_target - len(pts)), (0, 0)))
+
+        def is_clockwise(pts):
+            s = 0.0
+            for i in range(len(pts)):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % len(pts)]
+                s += (x2 - x1) * (y2 + y1)
+            return s > 0
+
+        self._is_clockwise = is_clockwise
+
+        resampled = [resample_section(s) for s in valid]
+        # Align sections
+        aligned = [resampled[0]]
+        for sec in resampled[1:]:
+            best_shift, best_dist = 0, float('inf')
+            for shift in range(len(sec)):
+                rolled = np.roll(sec, shift, axis=0)
+                dist = np.sum(np.linalg.norm(aligned[-1] - rolled, axis=1))
+                if dist < best_dist:
+                    best_dist = dist
+                    best_shift = shift
+            aligned.append(np.roll(sec, best_shift, axis=0))
+
+        # Build 3D sections
+        z_start = 0.0
+        z_step = (self.mesh.bounds[1][2] - self.mesh.bounds[0][2]) / len(aligned) if self.mesh else 10.0
+        sections_3d = []
+        n_pts = len(aligned[0])
+        for i, sec_2d in enumerate(aligned):
+            z = z_start + i * z_step
+            sec_3d = np.column_stack([sec_2d[:, 0], sec_2d[:, 1], np.full(n_pts, z)])
+            sections_3d.append(sec_3d)
+
+        self.inner_mesh = loft_sections(np.array([[0, 0, z] for z in
+                                 np.linspace(z_start, z_start + (len(aligned) - 1) * z_step, len(aligned))]),
+                                 sections_3d)
+        return self.inner_mesh
+
+    def export_stl(self, output_path=None):
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        if output_path is None:
+            output_path = os.path.join(DATA_DIR, 'rfm_shaping', 'shaping_outer_cavity.stl')
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.mesh.export(output_path)
+        return output_path
+
+    def export_inner_stl(self, output_path=None):
+        if self.inner_mesh is None:
+            raise ValueError("No inner mold generated")
+        if output_path is None:
+            output_path = os.path.join(DATA_DIR, 'rfm_shaping', 'shaping_solid_inner.stl')
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.inner_mesh.export(output_path)
+        return output_path
 
 
-class ShapingProcessor(RFMBaseModel):
-    """成型 - Shaping operation."""
-
-    def __init__(self):
-        super().__init__(
-            operation_name='shaping',
-            operation_name_chinese='成型',
-            previous_operation_name='flattening',
-            previous_operation_name_chinese='压扁'
-        )
-
-    def analyze_upload_stl(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded")
-        self.upload_sections_points = extract_sections(self.upload_stl_mesh, n_sections=22)
-        return self.upload_sections_points
-
-    def process(self, config):
-        self.current_operation_config = config
-        self.current_operation_sections_judgement = [True] * len(self.upload_sections_points) if self.upload_sections_points else []
-        shape_factor = config.get('shape_factor', 1.0)
-
-        self.current_operation_sections_points = []
-        for section in (self.upload_sections_points or []):
-            if section:
-                pts = np.array(section)
-                centroid = pts.mean(axis=0)
-                shaped = (pts - centroid) * shape_factor + centroid
-                self.current_operation_sections_points.append(shaped.tolist())
-            else:
-                self.current_operation_sections_points.append([])
-
-    def generate_model(self):
-        if self.upload_stl_mesh is None:
-            raise ValueError("No mesh loaded")
-        self.current_operation_mesh = self.upload_stl_mesh.copy()
-        return self.current_operation_mesh
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Factory
-# ═══════════════════════════════════════════════════════════════════════════════
+# ─── Factory ──────────────────────────────────────────────────────────────────
 
 PROCESSOR_MAP = {
-    'belling': BellingProcessor,
-    'bending': BendingProcessor,
+    'belling':    BellingProcessor,
+    'bending':    BendingProcessor,
     'flattening': FlatteningProcessor,
-    'shaping': ShapingProcessor,
+    'shaping':    ShapingProcessor,
 }
 
 
-def get_processor(operation_name):
-    """Get an RFM processor by name."""
-    factory = PROCESSOR_MAP.get(operation_name)
-    if factory is None:
-        raise ValueError(f"Unknown RFM operation: {operation_name}")
-    return factory()
+def get_processor(operation: str):
+    cls = PROCESSOR_MAP.get(operation)
+    if cls is None:
+        raise ValueError(f"Unknown RFM operation: {operation}")
+    return cls()

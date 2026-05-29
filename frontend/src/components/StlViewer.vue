@@ -37,8 +37,15 @@ watch(() => props.data, (val) => { if (val) loadFromData(val) })
 
 function initScene() {
   const container = containerRef.value
+  if (!container) { console.error('[StlViewer] container not found'); return }
   const width = container.clientWidth
   const height = container.clientHeight
+  console.log('[StlViewer] container size:', width, 'x', height)
+  if (width === 0 || height === 0) {
+    console.warn('[StlViewer] container has zero dimensions, waiting...')
+    setTimeout(() => initScene(), 200)
+    return
+  }
 
   scene = new THREE.Scene()
   scene.background = new THREE.Color(0xf0f2f5)
@@ -75,10 +82,22 @@ function animate() {
 }
 
 function loadFromUrl(url) {
-  const loader = new STLLoader()
-  loader.load(url, (geometry) => {
-    addGeometry(geometry)
-  })
+  console.log('[StlViewer] Loading from:', url)
+  fetch(url)
+    .then(r => {
+      console.log('[StlViewer] fetch status:', r.status, 'size:', r.headers.get('content-length'))
+      return r.arrayBuffer()
+    })
+    .then(buffer => {
+      console.log('[StlViewer] fetched buffer size:', buffer.byteLength)
+      const loader = new STLLoader()
+      const geometry = loader.parse(buffer)
+      console.log('[StlViewer] parsed geometry, vertices:', geometry.attributes.position?.count)
+      addGeometry(geometry)
+    })
+    .catch(err => {
+      console.error('[StlViewer] Load error:', err)
+    })
 }
 
 function loadFromData(data) {
@@ -88,6 +107,7 @@ function loadFromData(data) {
 }
 
 function addGeometry(geometry) {
+  console.log('[StlViewer] addGeometry called, mesh exists:', !!mesh)
   if (mesh) scene.remove(mesh)
 
   const material = new THREE.MeshPhongMaterial({
@@ -120,6 +140,7 @@ function addGeometry(geometry) {
   controls.update()
 
   scene.add(mesh)
+  console.log('[StlViewer] mesh added to scene, scene children:', scene.children.length)
 }
 
 defineExpose({ loadFromUrl, loadFromData })

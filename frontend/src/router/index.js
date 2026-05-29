@@ -102,6 +102,16 @@ const routes = [
       },
       // RFM
       {
+        path: 'rfm/introduction',
+        name: 'RFMIntroduction',
+        component: () => import('../views/rfm/Introduction.vue')
+      },
+      {
+        path: 'rfm/load-data',
+        name: 'RFMLoadData',
+        component: () => import('../views/rfm/LoadData.vue')
+      },
+      {
         path: 'rfm/belling',
         name: 'RFMBelling',
         component: () => import('../views/rfm/Belling.vue')

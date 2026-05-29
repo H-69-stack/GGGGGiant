@@ -67,7 +67,7 @@
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
-import StlViewer from '../components/StlViewer.vue'
+import StlViewer from '@/components/StlViewer.vue'
 
 const selectedFile = ref(null)
 const analysisData = ref(null)

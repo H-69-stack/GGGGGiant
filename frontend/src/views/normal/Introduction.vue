@@ -8,7 +8,7 @@
       <el-step title="导入管件的DXF文件" description="将标准DXF文件上传到系统中" />
       <el-step title="计算模具参数" description="选择机床类型和模具，自动计算参数" />
       <el-step title="查看与修改参数" description="查看计算结果并可手动修改" />
-      <el-step title="保存与导出" description="保存到数据库，导出DXF和Excel" />
+      <el-step title="保存与导出" description="保存到模具数据库，导出DXF和Excel" />
     </el-steps>
 
     <el-divider />

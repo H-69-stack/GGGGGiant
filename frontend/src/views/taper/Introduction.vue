@@ -14,7 +14,7 @@
           <el-step title="上传管件DXF" description="选择管件标准DXF图纸文件，系统自动解析管件尺寸参数" />
           <el-step title="选择机台和模具" description="选择EC0120或EC0121机台，选择需要计算的模具类型" />
           <el-step title="计算参数" description="系统根据管件参数自动计算锥度模具尺寸" />
-          <el-step title="保存/导出" description="将计算结果保存到数据库或导出为DXF+Excel压缩包" />
+          <el-step title="保存/导出" description="将计算结果保存到模具数据库或导出为DXF+Excel压缩包" />
         </el-steps>
 
         <h3>支持的模具类型</h3>

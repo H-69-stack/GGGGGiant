@@ -6,7 +6,7 @@
       </template>
 
       <el-alert
-        title="说明：角度遵循右手系；"顺时针/逆时针"按"从 +轴 方向朝向原点看"来定义。"
+        title='说明：角度遵循右手系；"顺时针/逆时针"按"从 +轴 方向朝向原点看"来定义。'
         type="info"
         :closable="false"
         style="margin-bottom: 20px;"
