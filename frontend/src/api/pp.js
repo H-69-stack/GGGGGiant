@@ -74,11 +74,39 @@ export const ppApi = {
   optimize(data) {
     return api.post('/api/pp/optimize', data)
   },
+  optimizeMethods() {
+    return api.get('/api/pp/optimize-methods')
+  },
+  optimizeRecalc(data) {
+    return api.post('/api/pp/optimize-recalc', data)
+  },
   optimizeStatus(taskId) {
     return api.get(`/api/pp/optimize-status?task_id=${encodeURIComponent(taskId)}`)
   },
   optimizeResult(taskId) {
     return api.get(`/api/pp/optimize-result?task_id=${encodeURIComponent(taskId)}`)
+  },
+  // 工艺设计数据库
+  designParamMeta() {
+    return api.get('/api/pp/design/param-meta')
+  },
+  designPreview(payload) {
+    return api.post('/api/pp/design/preview', payload)
+  },
+  saveDesign(payload) {
+    return api.post('/api/pp/design/save', payload)
+  },
+  listDesigns() {
+    return api.get('/api/pp/design/list')
+  },
+  getDesign(id) {
+    return api.get(`/api/pp/design/${encodeURIComponent(id)}`)
+  },
+  renameDesign(id, name) {
+    return api.post('/api/pp/design/rename', { design_id: id, name })
+  },
+  deleteDesigns(ids) {
+    return api.post('/api/pp/design/delete', { ids })
   },
 }
 

@@ -9,9 +9,25 @@
 
       <!-- Step 1: Upload & Config -->
       <el-form :model="form" label-width="120px" class="calc-form">
+        <el-form-item label="数据来源">
+          <el-radio-group v-model="form.loadMode">
+            <el-radio-button label="dxf">来自DXF文件</el-radio-button>
+            <el-radio-button label="design">来自工艺设计数据库</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="form.loadMode === 'design'" label="工艺设计记录">
+          <el-select v-model="selectedDesignId" placeholder="请选择工艺设计记录" style="width: 100%">
+            <el-option
+              v-for="d in designOptions"
+              :key="d.id"
+              :label="`${d.display_name || '未命名'} | ${d.pp_method || '-'} | ${d.vehicle_spec || '-'}`"
+              :value="d.id"
+            />
+          </el-select>
+        </el-form-item>
         <el-row :gutter="20">
           <el-col :span="12">
-            <el-form-item label="管件DXF文件">
+            <el-form-item label="管件DXF文件" v-if="form.loadMode === 'dxf'">
               <el-upload
                 ref="uploadRef"
                 :auto-upload="false"
@@ -35,7 +51,7 @@
                 <el-option v-for="mt in machineTypes" :key="mt" :label="mt" :value="mt" />
               </el-select>
             </el-form-item>
-            <el-form-item label="Normal Add">
+            <el-form-item label="额外壁厚">
               <el-switch v-model="form.normalAdd" />
             </el-form-item>
           </el-col>
@@ -44,7 +60,7 @@
         <!-- Tube params table (shown after load) -->
         <div v-if="tubeParams.length > 0" class="section">
           <h4>管件参数</h4>
-          <el-table :data="tubeParams" border size="small" max-height="300">
+          <el-table :data="tubeParams" border size="small">
             <el-table-column prop="参数" label="参数" width="200" />
             <el-table-column prop="值" label="值">
               <template #default="{ row }">
@@ -67,7 +83,7 @@
         </div>
 
         <el-form-item>
-          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="!selectedFile">
+          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="form.loadMode === 'dxf' ? !selectedFile : !selectedDesignId">
             加载管件
           </el-button>
           <el-button type="success" @click="handleCalculate" :loading="loadingCalc" :disabled="tubeParams.length === 0">
@@ -115,10 +131,12 @@
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
+import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
 
 const form = reactive({
+  loadMode: 'dxf',
   machineType: 'DC0124',
-  normalAdd: false,
+  normalAdd: true,
   moldList: []
 })
 
@@ -126,14 +144,18 @@ const selectedFile = ref(null)
 const tubeParams = ref([])
 const results = ref(null)
 const activeTab = ref('')
+const sessionId = ref(null)
 const allMoldsMap = ref({})
+const designOptions = ref([])
+const selectedDesignId = ref(null)
 
 const availableMolds = computed(() => {
-  return allMoldsMap.value[form.machineType] || []
+  const moldKey = form.normalAdd ? `${form.machineType} forming` : form.machineType
+  return allMoldsMap.value[moldKey] || allMoldsMap.value[form.machineType] || []
 })
 
 const machineTypes = computed(() => {
-  return Object.keys(allMoldsMap.value)
+  return Object.keys(allMoldsMap.value).filter((key) => !key.includes(' forming'))
 })
 
 const loadingLoad = ref(false)
@@ -146,15 +168,31 @@ onMounted(async () => {
     const res = await axios.get('/api/normal/mold-options')
     if (res.data.success) {
       allMoldsMap.value = res.data.molds
-      form.moldList = [...(allMoldsMap.value[form.machineType] || [])]
+      const moldKey = form.normalAdd ? `${form.machineType} forming` : form.machineType
+      form.moldList = [...(allMoldsMap.value[moldKey] || allMoldsMap.value[form.machineType] || [])]
     }
   } catch (e) {
     console.error('Failed to load mold options', e)
   }
+  try {
+    const res = await axios.get('/api/normal/design-options')
+    if (res.data.success) {
+      designOptions.value = res.data.designs || []
+      if (designOptions.value.length) selectedDesignId.value = designOptions.value[0].id
+    }
+  } catch (e) {
+    console.error('Failed to load design options', e)
+  }
 })
 
 watch(() => form.machineType, (newType) => {
-  form.moldList = [...(allMoldsMap.value[newType] || [])]
+  const moldKey = form.normalAdd ? `${newType} forming` : newType
+  form.moldList = [...(allMoldsMap.value[moldKey] || allMoldsMap.value[newType] || [])]
+})
+
+watch(() => form.normalAdd, () => {
+  const moldKey = form.normalAdd ? `${form.machineType} forming` : form.machineType
+  form.moldList = [...(allMoldsMap.value[moldKey] || allMoldsMap.value[form.machineType] || [])]
 })
 
 function handleFileChange(file) {
@@ -167,14 +205,23 @@ function handleFileRemove() {
 }
 
 async function handleLoad() {
-  if (!selectedFile.value) return
+  if (form.loadMode === 'dxf' && !selectedFile.value) return
+  if (form.loadMode === 'design' && !selectedDesignId.value) {
+    ElMessage.warning('请先选择工艺设计记录')
+    return
+  }
   loadingLoad.value = true
   try {
-    const formData = new FormData()
-    formData.append('file', selectedFile.value)
-    const res = await axios.post('/api/normal/load', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
-    })
+    let res
+    if (form.loadMode === 'dxf') {
+      const formData = new FormData()
+      formData.append('file', selectedFile.value)
+      res = await axios.post('/api/normal/load', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      })
+    } else {
+      res = await axios.post('/api/normal/load-design', { design_id: selectedDesignId.value })
+    }
     if (res.data.success) {
       tubeParams.value = res.data.params_table || []
       ElMessage.success('管件参数加载成功')
@@ -191,15 +238,19 @@ async function handleLoad() {
 async function handleCalculate() {
   loadingCalc.value = true
   try {
+    const { userName, license } = getCalcAuth()
     const res = await axios.post('/api/normal/calculate', {
       tube_params: tubeParams.value,
-      user_name: localStorage.getItem('username') || '/',
+      user_name: userName,
       normal_add: form.normalAdd,
       mold_list: form.moldList,
-      machine_type: form.machineType
-    })
+      machine_type: form.machineType,
+      session_id: sessionId.value,
+      license,
+    }, licenseRequestConfig(license))
     if (res.data.success) {
       results.value = res.data.molds
+      sessionId.value = res.data.session_id
       const keys = Object.keys(res.data.molds)
       if (keys.length > 0) activeTab.value = keys[0]
       ElMessage.success('计算完成')
@@ -213,17 +264,23 @@ async function handleCalculate() {
   }
 }
 
-function onParamChange(moldName, row) {
-  // Could call modify endpoint for real-time recalculation
+async function onParamChange(moldName, row) {
+  if (!sessionId.value) return
+  try {
+    const res = await modifyMoldParam('/api/normal', sessionId.value, moldName, row)
+    if (res.data.success) {
+      results.value = res.data.molds
+    }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '参数修改失败')
+  }
 }
 
 async function handleSave() {
   loadingSave.value = true
   try {
     const res = await axios.post('/api/normal/save', {
-      tube_params: tubeParams.value,
-      molds: results.value,
-      machine_type: form.machineType
+      session_id: sessionId.value,
     })
     if (res.data.success) {
       ElMessage.success(res.data.message || '保存成功')
@@ -240,13 +297,19 @@ async function handleSave() {
 async function handleExport() {
   loadingExport.value = true
   try {
+    const { userName, license } = getCalcAuth()
     const res = await axios.post('/api/normal/export', {
+      session_id: sessionId.value,
       tube_params: tubeParams.value,
-      user_name: localStorage.getItem('username') || '/',
+      user_name: userName,
       normal_add: form.normalAdd,
       mold_list: form.moldList,
-      machine_type: form.machineType
-    }, { responseType: 'blob' })
+      machine_type: form.machineType,
+      license,
+    }, {
+      responseType: 'blob',
+      ...licenseRequestConfig(license),
+    })
 
     const url = window.URL.createObjectURL(new Blob([res.data]))
     const link = document.createElement('a')
@@ -266,6 +329,17 @@ async function handleExport() {
 </script>
 
 <style scoped>
+.page-container {
+  min-height: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding-bottom: 24px;
+}
+
+.page-card {
+  overflow: visible;
+}
+
 .calc-form {
   max-width: 900px;
 }

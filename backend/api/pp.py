@@ -23,11 +23,170 @@ from core.pp.thickness_db import (
     save_tube_data, delete_multiple_tube_data, query_tube_data,
     save_full_analysis, get_full_analysis, rename_tube, get_source_file_path,
 )
-from core.pp.optimization import optimize_process_parameters
+from core.pp.design_db import (
+    save_design as save_pp_design,
+    list_designs as list_pp_designs,
+    get_design as get_pp_design,
+    rename_design as rename_pp_design,
+    delete_designs as delete_pp_designs,
+    DESIGN_PARAM_META,
+    DESIGN_PARAM_ORDER,
+    DESIGN_PARAM_DESC,
+)
+from core.pp.modify_thick import apply_modify_thick
+from core.pp.optimization import (
+    optimize_process_parameters,
+    optimize_process_parameters_by_method,
+    recalc_solution_by_method,
+    available_pp_methods,
+)
 
 logger = logging.getLogger(__name__)
 
 pp_bp = Blueprint('pp', __name__)
+
+
+def _build_segments_for_optimization(results: dict) -> dict:
+    """Build/repair a ``segments`` dict suitable for legacy optimizers.
+
+    Legacy optimizers require ``T1..T4`` plus ``D1/D3`` and ``TL4``. When the
+    record was saved via the manual wall-thickness panel, ``wall_thickness_data``
+    already contains the user-confirmed curve, but ``segments`` may not carry
+    explicit T values. This helper derives them from ``manual_segments`` first,
+    and otherwise falls back to per-cumulative-length statistics of
+    ``wall_thickness_data``.
+    """
+    seg = dict(results.get('segments') or {})
+    wt = results.get('wall_thickness_data') or []
+    manual = results.get('manual_segments') or {}
+
+    # ----- Diameters (D1: max perimeter, D3: min perimeter) -----
+    if not seg.get('D1') or not seg.get('D3'):
+        try:
+            perimeters = [
+                float(row.get('外径周长(mm)', 0))
+                for row in wt
+                if float(row.get('外径周长(mm)', 0)) > 0
+            ]
+            if perimeters:
+                seg.setdefault('D1', round(max(perimeters) / np.pi, 2))
+                seg.setdefault('D3', round(min(perimeters) / np.pi, 2))
+        except Exception:
+            pass
+
+    # ----- Wall thicknesses T1..T4 -----
+    has_valid_t = any(
+        float(seg.get(k, 0) or 0) > 0 for k in ('T1', 'T2', 'T3', 'T4')
+    )
+    if not has_valid_t:
+        thicknesses = []
+        try:
+            mt = manual.get('thicknesses') if isinstance(manual, dict) else None
+            if isinstance(mt, list) and mt:
+                thicknesses = [
+                    float(v) for v in mt
+                    if v is not None and float(v) > 0
+                ]
+        except Exception:
+            thicknesses = []
+
+        if not thicknesses:
+            try:
+                vals = [
+                    float(row.get('壁厚(mm)', 0))
+                    for row in wt
+                    if row.get('壁厚(mm)') is not None
+                    and float(row.get('壁厚(mm)', 0)) > 0
+                ]
+                if vals:
+                    unique = sorted(set(round(v, 2) for v in vals))
+                    if len(unique) >= 3:
+                        thicknesses = [unique[-1], unique[0], unique[len(unique) // 2]]
+                    elif len(unique) == 2:
+                        thicknesses = [unique[1], unique[0]]
+                    else:
+                        thicknesses = [unique[0]]
+            except Exception:
+                thicknesses = []
+
+        for idx in range(4):
+            key = f'T{idx + 1}'
+            seg[key] = float(thicknesses[idx]) if idx < len(thicknesses) else 0.0
+
+    # ----- Segment lengths TL1..TL4 (best-effort from manual boundaries) -----
+    has_tl = any(seg.get(k) for k in ('TL1', 'TL2', 'TL3', 'TL4'))
+    if not has_tl and isinstance(manual, dict):
+        try:
+            count = int(manual.get('count') or len(manual.get('thicknesses') or []))
+            boundaries = [float(b) for b in (manual.get('boundaries') or [])]
+            total = float(
+                manual.get('centerline_length_mm')
+                or results.get('actual_z_length')
+                or results.get('centerline_length')
+                or 0
+            )
+            tl = [0.0, 0.0, 0.0, 0.0]
+            if count == 1:
+                tl[0] = total
+            elif count == 2 and len(boundaries) >= 2:
+                tl[0] = boundaries[0]
+                tl[1] = max(0.0, total - boundaries[1])
+            elif count == 3 and len(boundaries) >= 4:
+                tl[0] = boundaries[0]
+                tl[1] = max(0.0, boundaries[2] - boundaries[1])
+                tl[2] = max(0.0, total - boundaries[3])
+            elif count == 4 and len(boundaries) >= 6:
+                tl[0] = boundaries[0]
+                tl[1] = max(0.0, boundaries[2] - boundaries[1])
+                tl[2] = max(0.0, boundaries[4] - boundaries[3])
+                tl[3] = max(0.0, total - boundaries[5])
+            for i in range(4):
+                seg[f'TL{i + 1}'] = round(tl[i], 2)
+        except Exception:
+            pass
+
+    seg.setdefault('TL1', 0.0)
+    seg.setdefault('TL2', 0.0)
+    seg.setdefault('TL3', 0.0)
+    seg.setdefault('TL4', 0.0)
+    return seg
+
+
+def _estimate_volume_from_wt(results: dict) -> float:
+    """Fallback wall-material volume estimate using thin-wall approximation.
+
+    Used when the saved record has ``volume == 0`` (old DB records pre-volume).
+    V ≈ Σ perimeter * wall_thickness * Δs over centerline.
+    """
+    wt = results.get('wall_thickness_data') or []
+    if not wt:
+        return 0.0
+    try:
+        s = np.asarray(
+            [float(r.get('中心线长度(mm)', 0)) for r in wt],
+            dtype=float,
+        )
+        per = np.asarray(
+            [float(r.get('外径周长(mm)', 0)) for r in wt],
+            dtype=float,
+        )
+        thk = np.asarray(
+            [float(r.get('壁厚(mm)', 0) or 0) for r in wt],
+            dtype=float,
+        )
+    except Exception:
+        return 0.0
+    if s.size < 2:
+        return 0.0
+    order = np.argsort(s)
+    s = s[order]
+    per = per[order]
+    thk = thk[order]
+    ring_area = per * thk
+    avg = (ring_area[:-1] + ring_area[1:]) * 0.5
+    ds = np.diff(s)
+    vol = float(np.sum(avg * ds))
+    return max(0.0, vol)
 
 # In-memory sessions (follows rfm.py / normal.py pattern)
 _pp_sessions = {}
@@ -692,6 +851,60 @@ def tubes_save():
         try:
             results = dict(results)
             results['manual_segments'] = manual_segments
+
+            # If the front-end provides the finalized per-length wall-thickness
+            # curve, upgrade wall_thickness_data/centerline_perimeter_data so
+            # downstream optimization consumes the user-confirmed values.
+            final_curve = manual_segments.get('final_curve') if isinstance(manual_segments, dict) else None
+            if isinstance(final_curve, list) and final_curve:
+                sec_full = results.get('sections_full') or []
+                xs = []
+                ps = []
+                for sf in sec_full:
+                    cl = sf.get('cumulative_length')
+                    per = sf.get('perimeter')
+                    if cl is None or per is None:
+                        continue
+                    try:
+                        xs.append(float(cl))
+                        ps.append(float(per))
+                    except (TypeError, ValueError):
+                        continue
+
+                wt_records = []
+                if xs and ps:
+                    x_arr = np.asarray(xs, dtype=float)
+                    p_arr = np.asarray(ps, dtype=float)
+                    for pt in final_curve:
+                        try:
+                            s = float(pt.get('s', 0))
+                            t = pt.get('wall_thickness')
+                            t = float(t) if t is not None else None
+                        except (TypeError, ValueError):
+                            continue
+                        per = float(np.interp(s, x_arr, p_arr))
+                        wt_records.append({
+                            '中心线长度(mm)': round(s, 2),
+                            '外径周长(mm)': round(per, 2),
+                            '壁厚(mm)': round(t, 3) if t is not None else None,
+                        })
+                else:
+                    for pt in final_curve:
+                        try:
+                            s = float(pt.get('s', 0))
+                            t = pt.get('wall_thickness')
+                            t = float(t) if t is not None else None
+                        except (TypeError, ValueError):
+                            continue
+                        wt_records.append({
+                            '中心线长度(mm)': round(s, 2),
+                            '外径周长(mm)': 0.0,
+                            '壁厚(mm)': round(t, 3) if t is not None else None,
+                        })
+
+                if wt_records:
+                    results['wall_thickness_data'] = wt_records
+                    results['centerline_perimeter_data'] = wt_records
             sess['results'] = results
         except Exception:
             pass
@@ -1000,6 +1213,11 @@ def run_optimize():
     repetitions = data.get('repetitions', 1)
     add1 = data.get('add1', 10)
     add2 = data.get('add2', 10)
+    add3 = data.get('add3', 0)
+    pp_method = data.get('pp_method', 'Taper+TP抽+扩口')
+    d_precision = data.get('d_precision', 0)
+    t_precision = data.get('t_precision', 1)
+    l_precision = data.get('l_precision', 0)
 
     if not session_id:
         return jsonify({'success': False, 'message': '缺少session_id'}), 400
@@ -1011,12 +1229,28 @@ def run_optimize():
 
     results = sess['results']
 
-    # Build optimization input
+    # Build optimization input. Legacy optimizers require ``segments`` to
+    # carry valid T1..T4 / D1 / D3 / TL4, which the analysis pipeline may
+    # not populate when the user finalized values via the manual panel.
+    # Derive a usable segments dict on the fly here.
+    derived_segments = _build_segments_for_optimization(results)
+    sess['results']['segments'] = derived_segments
+
+    volume = float(results.get('volume') or 0)
+    if volume <= 0:
+        volume = _estimate_volume_from_wt(results)
+        if volume > 0:
+            sess['results']['volume'] = round(volume, 2)
+
     analysis_input = {
         'wall_thickness_data': results.get('wall_thickness_data', []),
-        'segments': results.get('segments', {}),
-        'actual_z_length': results.get('actual_z_length', 0),
-        'volume': results.get('volume', 0),
+        'segments': derived_segments,
+        'actual_z_length': (
+            results.get('actual_z_length')
+            or results.get('centerline_length')
+            or 0
+        ),
+        'volume': volume,
     }
 
     task_id = f"opt_{session_id}_{int(time.time())}"
@@ -1035,14 +1269,19 @@ def run_optimize():
                     if task:
                         task['progress'] = {'pct': pct, 'message': msg, 'done': False, 'error': None}
 
-            opt_result = optimize_process_parameters(
+            opt_result = optimize_process_parameters_by_method(
                 analysis_input,
+                pp_method=pp_method,
                 progress_callback=progress_cb,
                 population_size=population_size,
                 generations=generations,
                 repetitions=repetitions,
+                d_precision=d_precision,
+                t_precision=t_precision,
+                l_precision=l_precision,
                 add1=add1,
                 add2=add2,
+                add3=add3,
             )
 
             with _opt_task_lock:
@@ -1097,5 +1336,629 @@ def optimize_result():
 
     result = task['result']
     return jsonify({'success': True, 'result': result})
+
+
+@pp_bp.route('/optimize-methods', methods=['GET'])
+def optimize_methods():
+    """Return available process-optimization methods (legacy-compatible)."""
+    return jsonify({'success': True, 'methods': available_pp_methods()})
+
+
+@pp_bp.route('/optimize-recalc', methods=['POST'])
+def optimize_recalc():
+    """Recalculate one edited solution by method + manual params."""
+    data = request.get_json(silent=True) or {}
+    session_id = data.get('session_id')
+    pp_method = data.get('pp_method')
+    params = data.get('params') or {}
+    if not session_id:
+        return jsonify({'success': False, 'message': '缺少session_id'}), 400
+    if not pp_method:
+        return jsonify({'success': False, 'message': '缺少pp_method'}), 400
+    with _session_lock:
+        sess = _pp_sessions.get(session_id)
+    if not sess or not sess.get('results'):
+        return jsonify({'success': False, 'message': '分析会话不存在'}), 400
+
+    results = sess['results']
+    derived_segments = _build_segments_for_optimization(results)
+    sess['results']['segments'] = derived_segments
+    volume = float(results.get('volume') or 0)
+    if volume <= 0:
+        volume = _estimate_volume_from_wt(results)
+        if volume > 0:
+            sess['results']['volume'] = round(volume, 2)
+    analysis_input = {
+        'wall_thickness_data': results.get('wall_thickness_data', []),
+        'segments': derived_segments,
+        'actual_z_length': (
+            results.get('actual_z_length')
+            or results.get('centerline_length')
+            or 0
+        ),
+        'volume': volume,
+    }
+    recalc = recalc_solution_by_method(
+        analysis_input,
+        pp_method=pp_method,
+        params=params,
+        d_precision=int(data.get('d_precision', 0) or 0),
+        t_precision=int(data.get('t_precision', 1) or 1),
+        l_precision=int(data.get('l_precision', 0) or 0),
+        add1=float(data.get('add1', 10) or 10),
+        add2=float(data.get('add2', 10) or 10),
+        add3=float(data.get('add3', 0) or 0),
+    )
+    if not recalc.get('success'):
+        return jsonify({'success': False, 'message': recalc.get('error', '重算失败')}), 400
+    return jsonify({'success': True, **recalc})
+
+
+# ---------------------------------------------------------------------------
+# 工艺设计数据库 API（pp_design.db）
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
+    """为某个工艺方案产出"分段评估"信息（与老程序 show_process_parameters 等价）。
+
+    返回字段：
+        sections: list of {key, title, items, evals}
+          - items：每段要展示的具体参数 [{label, value, key, editable}]
+          - evals：每段的评估提示 [{level, text}]  level ∈ success/warning/error
+    """
+    method = (pp_method or '').strip()
+    s = solution or {}
+
+    def get(k, default=0):
+        try:
+            v = s.get(k)
+            if v is None:
+                return default
+            return float(v)
+        except Exception:
+            return default
+
+    def round2(v):
+        try:
+            return round(float(v), 2)
+        except Exception:
+            return 0
+
+    # 共同的"素材基础参数"块
+    base_section = {
+        'key': 'material',
+        'title': '1. 素材基础参数',
+        'items': [
+            {'label': '外径 D0 (mm)', 'value': round2(get('D0')), 'key': 'D0', 'editable': True},
+            {'label': '壁厚 T0 (mm)', 'value': round2(get('T0')), 'key': 'T0', 'editable': True},
+            {'label': '长度 L0 (mm)', 'value': round2(get('L0')), 'key': 'L0', 'editable': True},
+        ],
+        'evals': [],
+    }
+    sections = [base_section]
+
+    # area_change_rate 可能是 number 也可能是 {area_change | area_change1 | area_change2}
+    acr = s.get('area_change_rate') or {}
+    if isinstance(acr, (int, float)):
+        acr = {'area_change': float(acr)}
+    if not isinstance(acr, dict):
+        acr = {}
+
+    L1 = get('L1')
+    L2 = get('L2')
+    Ln = get('Ln')
+
+    def length_warn(name, val, lo=20, hi=150):
+        evals = []
+        if val > hi:
+            evals.append({'level': 'error', 'text': f'⚠️ {name}异常大：{val:.2f}mm（标准{hi}mm以内）'})
+        elif 0 < val < lo:
+            evals.append({'level': 'error', 'text': f'⚠️ {name}异常小：{val:.2f}mm'})
+        return evals
+
+    def area_warn(rate, lo=15, hi=50):
+        if rate is None:
+            return []
+        if rate < lo:
+            return [{'level': 'warning', 'text': f'⚠️ 截面积变化率 ({rate:.2f}%) 小于{lo}%，成型可能不稳定'}]
+        if rate > hi:
+            return [{'level': 'warning', 'text': f'⚠️ 截面积变化率 ({rate:.2f}%) 大于{hi}%，成型难度较大'}]
+        return [{'level': 'success', 'text': f'✅ 截面积变化率正常 ({rate:.2f}%)'}]
+
+    if method in ('Taper+TP抽+扩口', '加长Taper+TP抽+扩口'):
+        # 扩口段
+        D1 = get('D1')
+        D0v = get('D0')
+        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        kuokou_evals = []
+        if L1 > 0:
+            if flaring > 60:
+                kuokou_evals.append({'level': 'warning', 'text': f'⚠️ 扩口率较高 ({flaring:.2f}%) ，成型难度较大'})
+            else:
+                kuokou_evals.append({'level': 'success', 'text': f'✅ 扩口率正常 ({flaring:.2f}%)'})
+            kuokou_evals.extend(length_warn('L1', L1))
+        else:
+            kuokou_evals.append({'level': 'info', 'text': '- 扩口段：无需扩口处理 (L1 = 0)'})
+        sections.append({
+            'key': 'kuokou', 'title': '2. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': kuokou_evals,
+        })
+        # TAPER抽段
+        D2 = get('D2')
+        taper_rate = acr.get('area_change')
+        taper_evals = []
+        if L2 > 0:
+            taper_evals.extend(area_warn(taper_rate))
+            taper_evals.extend(length_warn('L2', L2))
+        else:
+            taper_evals.append({'level': 'info', 'text': '- TAPER抽段：无需 (L2 = 0)'})
+        sections.append({
+            'key': 'taper', 'title': '3. TAPER抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
+            ],
+            'evals': taper_evals,
+        })
+
+    elif method == '普通抽+TP抽+Taper+扩口':
+        # 老程序模式 2：四段 [扩口] + [TP抽] + [taper] + [普通抽]
+        D1 = get('D1')
+        D0v = get('D0')
+        D2 = get('D2')
+        D3 = get('D3')
+        # 扩口
+        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        evals1 = []
+        if L1 > 0:
+            evals1.append({'level': 'success' if flaring <= 60 else 'warning',
+                           'text': f'扩口率 {flaring:.2f}%'})
+            evals1.extend(length_warn('L1', L1))
+        sections.append({
+            'key': 'kuokou', 'title': '2. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': evals1,
+        })
+        # TP抽
+        evals2 = area_warn(acr.get('area_change2'))
+        sections.append({
+            'key': 'tp', 'title': '3. TP抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
+            ],
+            'evals': evals2,
+        })
+        # 普通抽
+        evals3 = area_warn(acr.get('area_change1'))
+        sections.append({
+            'key': 'normal', 'title': '4. 普通抽段',
+            'items': [
+                {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
+                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+            ],
+            'evals': evals3,
+        })
+
+    elif method == '仅TP抽':
+        sections.append({
+            'key': 'tp', 'title': '2. TP抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(get('D0')), 'key': 'D0', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(get('D3')), 'key': 'D3', 'editable': False},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
+            ],
+            'evals': area_warn(acr.get('area_change')) + length_warn('L2', L2),
+        })
+
+    elif method == '普通抽+TP抽':
+        # (1) 普通抽 (2) TP抽
+        evals1 = area_warn(acr.get('area_change1'))
+        sections.append({
+            'key': 'normal', 'title': '2. 普通抽段',
+            'items': [
+                {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
+                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+            ],
+            'evals': evals1,
+        })
+        evals2 = area_warn(acr.get('area_change2')) + length_warn('L2', L2)
+        sections.append({
+            'key': 'tp', 'title': '3. TP抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(get('D0')), 'key': 'D0', 'editable': False},
+                {'label': '小径 D2 (mm)', 'value': round2(get('D2') or get('D3')), 'key': 'D2', 'editable': True},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': True},
+            ],
+            'evals': evals2,
+        })
+
+    elif method == '普通抽+扩口':
+        D1 = get('D1')
+        D0v = get('D0')
+        D3 = get('D3')
+        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        # 普通抽
+        rate = acr.get('area_change')
+        sections.append({
+            'key': 'normal', 'title': '2. 普通抽段',
+            'items': [
+                {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+            ],
+            'evals': area_warn(rate, lo=20, hi=25),
+        })
+        # 扩口
+        sections.append({
+            'key': 'kuokou', 'title': '3. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
+                        'text': f'扩口率 {flaring:.2f}%'}] +
+                      length_warn('L1', L1)),
+        })
+
+    elif method == 'TP抽+扩口':
+        D1 = get('D1')
+        D0v = get('D0')
+        D2 = get('D2')
+        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        sections.append({
+            'key': 'kuokou', 'title': '2. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
+                        'text': f'扩口率 {flaring:.2f}%'}] +
+                      length_warn('L1', L1)),
+        })
+        sections.append({
+            'key': 'tp', 'title': '3. TP抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
+            ],
+            'evals': area_warn(acr.get('area_change')) + length_warn('L2', L2),
+        })
+
+    elif method in ('普通抽+Taper+扩口', '普通抽+Taper'):
+        D1 = get('D1')
+        D0v = get('D0')
+        D3 = get('D3')
+        L3 = get('L3')
+        sections.append({
+            'key': 'normal', 'title': '2. 普通抽段',
+            'items': [
+                {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+            ],
+            'evals': area_warn(acr.get('area_change1')),
+        })
+        sections.append({
+            'key': 'taper', 'title': '3. Taper段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 L3 (mm)', 'value': round2(L3), 'key': 'L3', 'editable': False},
+            ],
+            'evals': area_warn(acr.get('area_change2')) + length_warn('L3', L3),
+        })
+        if method == '普通抽+Taper+扩口':
+            flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+            sections.append({
+                'key': 'kuokou', 'title': '4. 扩口段',
+                'items': [
+                    {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                    {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                    {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+                ],
+                'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
+                            'text': f'扩口率 {flaring:.2f}%'}] +
+                          length_warn('L1', L1)),
+            })
+
+    return {'sections': sections}
+
+
+def _build_alldata_table(solution: dict, segments2: dict, total_length: float) -> list:
+    """构造老项目 All_data 风格的总参数表（30 项），按 DESIGN_PARAM_ORDER 排列。"""
+    out = []
+    seg = segments2 or {}
+    sol = solution or {}
+    for key in DESIGN_PARAM_ORDER:
+        val = ''
+        if key in seg and seg[key] not in (None, ''):
+            val = seg[key]
+        elif key in sol and sol[key] not in (None, ''):
+            val = sol[key]
+        elif key == 'LL':
+            val = total_length or 0
+        # 数值整理
+        try:
+            if val != '':
+                fv = float(val)
+                val = round(fv, 3)
+        except Exception:
+            pass
+        out.append({
+            '参数': key,
+            '含义': DESIGN_PARAM_DESC.get(key, ''),
+            '值': val,
+        })
+    return out
+
+
+def _modified_wt_records(modified_df, original_wt) -> list:
+    """把 modify_thick 输出的 DataFrame 与原始 wall_thickness_data 合并成前端可显示的行列表。"""
+    if modified_df is None or len(modified_df) == 0:
+        return list(original_wt or [])
+    import pandas as pd
+    out = []
+    try:
+        x1 = list(modified_df['中心线长度(mm)'].values)
+        x2 = list(modified_df['壁厚(mm)'].values)
+        # 周长按位置对齐
+        perim_map = {
+            round(float(row.get('中心线长度(mm)', 0) or 0), 2): float(row.get('外径周长(mm)', 0) or 0)
+            for row in (original_wt or [])
+            if isinstance(row, dict)
+        }
+        for i in range(len(x1)):
+            cl = float(x1[i])
+            perim = perim_map.get(round(cl, 2), 0.0)
+            wt_orig = float(original_wt[i].get('壁厚(mm)', 0)) if i < len(original_wt or []) else 0.0
+            out.append({
+                '中心线长度(mm)': round(cl, 2),
+                '壁厚(mm)': round(float(wt_orig), 3),
+                '修改后壁厚(mm)': round(float(x2[i]), 3),
+                '外径周长(mm)': round(float(perim), 3),
+            })
+    except Exception:
+        out = list(original_wt or [])
+    return out
+
+
+@pp_bp.route('/design/param-meta', methods=['GET'])
+def design_param_meta():
+    """返回所有工艺设计参数的中文含义（与老项目 All_data 完全一致）。"""
+    return jsonify({'success': True, 'meta': DESIGN_PARAM_META})
+
+
+@pp_bp.route('/design/preview', methods=['POST'])
+def design_preview():
+    """根据 solution + pp_method + Taper_thick 计算：
+
+    - 修改后壁厚曲线 modified_wt_data
+    - 重算后的 segments2（T1..T4 / TL1..TL4 / TLM1..TLM3）
+    - 老项目 All_data 风格的总参数表
+    - 各工艺段评估提示
+    """
+    data = request.get_json(silent=True) or {}
+    session_id = data.get('session_id')
+    pp_method = (data.get('pp_method') or '').strip()
+    solution = data.get('solution') or {}
+    taper_thick = bool(data.get('taper_thick', False))
+
+    if not session_id:
+        return jsonify({'success': False, 'message': '缺少session_id'}), 400
+    if not isinstance(solution, dict) or not solution:
+        return jsonify({'success': False, 'message': '缺少 solution'}), 400
+
+    with _session_lock:
+        sess = _pp_sessions.get(session_id)
+    if not sess or not sess.get('results'):
+        return jsonify({'success': False, 'message': '会话不存在或没有分析结果'}), 400
+    results = sess['results']
+
+    original_wt = results.get('wall_thickness_data') or []
+    seg_in = results.get('segments') or {}
+    total_length = float(
+        results.get('actual_z_length')
+        or results.get('centerline_length')
+        or 0
+    )
+
+    try:
+        modified_df, segments2 = apply_modify_thick(
+            wall_thickness_data=original_wt,
+            solution=solution,
+            pp_method=pp_method,
+            Taper_thick=taper_thick,
+            segments=seg_in,
+        )
+    except Exception as exc:
+        logger.error("design_preview 计算修改后壁厚失败: %s", exc, exc_info=True)
+        modified_df, segments2 = None, dict(seg_in)
+
+    wt_table = _modified_wt_records(modified_df, original_wt)
+    sections = _evaluate_segments_for_method(pp_method, solution)['sections']
+    all_data = _build_alldata_table(solution, segments2 or {}, total_length)
+
+    return jsonify({
+        'success': True,
+        'modified_wt_data': wt_table,
+        'segments2': segments2 or {},
+        'all_data': all_data,
+        'sections': sections,
+        'total_length': total_length,
+    })
+
+
+@pp_bp.route('/design/save', methods=['POST'])
+def design_save():
+    """保存当前优化方案到工艺设计数据库。
+
+    优先使用 ``all_data``（前端总参数表的最终编辑结果）；
+    若未提供，则回退到 ``solution`` 的原始值。
+    """
+    data = request.get_json(silent=True) or {}
+    session_id = data.get('session_id')
+    if not session_id:
+        return jsonify({'success': False, 'message': '缺少session_id'}), 400
+
+    with _session_lock:
+        sess = _pp_sessions.get(session_id)
+    if not sess:
+        return jsonify({'success': False, 'message': '会话不存在'}), 400
+
+    solution = data.get('solution') or {}
+    if not isinstance(solution, dict) or not solution:
+        return jsonify({'success': False, 'message': '缺少要保存的方案数据 (solution)'}), 400
+
+    pp_method = (data.get('pp_method') or '').strip()
+    if not pp_method:
+        return jsonify({'success': False, 'message': '缺少 pp_method'}), 400
+
+    display_name = (data.get('display_name') or '').strip()
+    vehicle_spec = (data.get('vehicle_spec') or '').strip()
+    tube_number = (data.get('tube_number') or '').strip()
+    taper_thick = bool(data.get('taper_thick', False))
+    if not display_name:
+        return jsonify({'success': False, 'message': '缺少设计名称'}), 400
+    if not vehicle_spec:
+        return jsonify({'success': False, 'message': '缺少车种号'}), 400
+    if not tube_number:
+        return jsonify({'success': False, 'message': '缺少管件号'}), 400
+
+    # 取出用户在总参数表里最终敲定的值（如果有）
+    edited_all = data.get('all_data') or []
+    edited_map = {}
+    for row in edited_all:
+        if isinstance(row, dict) and row.get('参数'):
+            edited_map[row['参数']] = row.get('值')
+
+    # 合并：solution + segments2 + 用户编辑值，编辑值优先
+    merged_solution = dict(solution)
+    for k, v in edited_map.items():
+        if v in (None, ''):
+            continue
+        merged_solution[k] = v
+
+    results = sess.get('results') or {}
+    source_file_name = sess.get('original_filename') or results.get('file_name') or ''
+    source_file_path = sess.get('file_path') or ''
+    source_tube_id = sess.get('tube_id')
+
+    cp_data = results.get('centerline_perimeter_data') or []
+
+    try:
+        fitness = float(merged_solution.get('fitness') or solution.get('fitness') or 0)
+    except Exception:
+        fitness = 0.0
+    area_change = merged_solution.get('area_change_rate')
+    if area_change is None:
+        area_change = solution.get('area_change_rate')
+    extension = (
+        merged_solution.get('extension_ratio')
+        or merged_solution.get('outer_extension_ratio')
+        or solution.get('extension_ratio')
+        or solution.get('outer_extension_ratio')
+    )
+
+    extra_params = {'Taper段壁厚过渡': taper_thick}
+    # 用户编辑的壁厚数据表（含修改后壁厚列）
+    modified_wt = data.get('modified_wt_data')
+    if modified_wt:
+        extra_params['壁厚数据'] = modified_wt
+    elif results.get('wall_thickness_data'):
+        extra_params['壁厚数据'] = results.get('wall_thickness_data')
+    seg = results.get('segments')
+    if seg:
+        extra_params['原始segments'] = seg
+
+    new_id = save_pp_design(
+        display_name=display_name,
+        vehicle_spec=vehicle_spec,
+        tube_number=tube_number,
+        pp_method=pp_method,
+        source_tube_id=source_tube_id,
+        source_file_name=source_file_name,
+        source_file_path=source_file_path,
+        solution=merged_solution,
+        fitness=fitness,
+        area_change_rate=area_change,
+        extension_ratio=extension,
+        centerline_perimeter_data=cp_data,
+        extra_params=extra_params,
+    )
+    if new_id < 0:
+        return jsonify({'success': False, 'message': '保存工艺设计失败'}), 500
+    return jsonify({
+        'success': True,
+        'design_id': new_id,
+        'display_name': display_name,
+        'message': '工艺设计已保存到工艺设计数据库',
+    })
+
+
+@pp_bp.route('/design/list', methods=['GET'])
+def design_list():
+    """列出所有已保存的工艺设计。"""
+    try:
+        rows = list_pp_designs()
+        return jsonify({'success': True, 'designs': rows})
+    except Exception as exc:
+        logger.error("design_list error: %s", exc, exc_info=True)
+        return jsonify({'success': False, 'message': str(exc)}), 500
+
+
+@pp_bp.route('/design/<int:design_id>', methods=['GET'])
+def design_get(design_id):
+    """读取一条完整的工艺设计（含 tube_params_df_compatible 给下游模块）。"""
+    try:
+        rec = get_pp_design(int(design_id))
+        if rec is None:
+            return jsonify({'success': False, 'message': '未找到设计'}), 404
+        # raw_payload 体积较大，前端列表/详情不需要，剥离掉
+        rec.pop('raw_payload', None)
+        return jsonify({'success': True, 'design': rec})
+    except Exception as exc:
+        logger.error("design_get error: %s", exc, exc_info=True)
+        return jsonify({'success': False, 'message': str(exc)}), 500
+
+
+@pp_bp.route('/design/rename', methods=['POST'])
+def design_rename():
+    data = request.get_json(silent=True) or {}
+    design_id = data.get('design_id')
+    new_name = (data.get('name') or '').strip()
+    if not design_id:
+        return jsonify({'success': False, 'message': '缺少 design_id'}), 400
+    if not new_name:
+        return jsonify({'success': False, 'message': '缺少新的设计名称'}), 400
+    ok = rename_pp_design(int(design_id), new_name)
+    if not ok:
+        return jsonify({'success': False, 'message': '重命名失败'}), 500
+    return jsonify({'success': True, 'design_id': int(design_id), 'display_name': new_name})
+
+
+@pp_bp.route('/design/delete', methods=['POST'])
+def design_delete():
+    data = request.get_json(silent=True) or {}
+    ids = data.get('ids') or []
+    if isinstance(ids, (int, str)):
+        ids = [ids]
+    if not ids:
+        return jsonify({'success': False, 'message': '未提供要删除的 ids'}), 400
+    count = delete_pp_designs(ids)
+    return jsonify({'success': True, 'deleted': count})
 
 

@@ -3,54 +3,157 @@
     <div class="page-card">
       <h2 class="page-title">工艺参数优化</h2>
 
-      <!-- Session check -->
-      <el-alert
-        v-if="!sessionId"
-        title="未检测到分析数据"
-        type="warning"
-        :closable="false"
-        style="margin-bottom: 20px"
-      >
-        请先在「上传分析」模块中完成模型分析和壁厚输入，并点击"传递数据到工艺优化"。
-        <template #default>
-          <div style="margin-top: 8px; display: flex; gap: 8px;">
-            <el-button type="primary" size="small" @click="goToModelUpload">前往模型文件上传</el-button>
-            <el-button size="small" @click="goToManualInput">前往手工输入参数</el-button>
+      <el-card class="loader-card" shadow="never">
+        <template #header>
+          <div class="loader-head">
+            <span>第一步：从数据库加载分析结果</span>
+            <el-button size="small" @click="loadTubes">刷新</el-button>
           </div>
         </template>
-      </el-alert>
+
+        <div class="loader-toolbar">
+          <el-input
+            v-model="dbSearch"
+            placeholder="搜索文件名 / 显示名称"
+            clearable
+            @input="loadTubes"
+          />
+          <el-select v-model="dbSortKey" style="width: 180px">
+            <el-option label="最新优先" value="created_desc" />
+            <el-option label="最早优先" value="created_asc" />
+            <el-option label="名称 A→Z" value="name_asc" />
+            <el-option label="名称 Z→A" value="name_desc" />
+            <el-option label="中心线长度 ↓" value="length_desc" />
+            <el-option label="中心线长度 ↑" value="length_asc" />
+          </el-select>
+        </div>
+
+        <div class="tube-list" v-if="sortedTubes.length">
+          <div
+            v-for="tube in sortedTubes"
+            :key="tube.ID"
+            class="tube-row"
+            :class="{ active: selectedTubeId === tube.ID }"
+            @click="selectedTubeId = tube.ID"
+          >
+            <div class="tube-main">
+              <div class="tube-name">{{ tube.显示名称 || tube.文件名 }}</div>
+              <div class="tube-meta">
+                <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
+                <span>{{ tube.截面数 || 0 }} 截面</span>
+                <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
+                <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
+              </div>
+            </div>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="loadingTubeId === tube.ID"
+              @click.stop="loadTubeIntoOptimization(tube)"
+            >
+              加载
+            </el-button>
+          </div>
+        </div>
+        <el-empty v-else description="数据库中暂无可用记录" :image-size="90" />
+      </el-card>
+
+      <el-alert
+        v-if="sessionId"
+        type="success"
+        :closable="false"
+        style="margin-bottom: 12px"
+        :title="`已加载会话：${sessionId}`"
+      />
+      <el-alert
+        v-else
+        title="请先从数据库加载一条已分析记录"
+        type="warning"
+        :closable="false"
+        style="margin-bottom: 12px"
+      />
 
       <Tab3Optimization v-if="sessionId" :session-id="sessionId" />
-      <el-empty v-else description="请先完成上传分析" :image-size="120" />
+      <el-empty v-else description="加载后即可开始工艺优化" :image-size="120" />
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
 import Tab3Optimization from './Tab3Optimization.vue'
+import { ppApi } from '@/api/pp'
 
-const router = useRouter()
 const sessionId = ref('')
+const dbSearch = ref('')
+const dbSortKey = ref('created_desc')
+const dbTubes = ref([])
+const loadingTubeId = ref(null)
+const selectedTubeId = ref(null)
+
+const sortedTubes = computed(() => {
+  const arr = [...dbTubes.value]
+  const k = dbSortKey.value
+  const num = (v) => Number(v || 0)
+  const name = (t) => String(t.显示名称 || t.文件名 || '')
+  const time = (t) => String(t.创建时间 || '')
+  switch (k) {
+    case 'created_asc': arr.sort((a, b) => time(a).localeCompare(time(b))); break
+    case 'name_asc': arr.sort((a, b) => name(a).localeCompare(name(b))); break
+    case 'name_desc': arr.sort((a, b) => name(b).localeCompare(name(a))); break
+    case 'length_desc': arr.sort((a, b) => num(b['中心线长度(mm)']) - num(a['中心线长度(mm)'])); break
+    case 'length_asc': arr.sort((a, b) => num(a['中心线长度(mm)']) - num(b['中心线长度(mm)'])); break
+    default: arr.sort((a, b) => time(b).localeCompare(time(a)))
+  }
+  return arr
+})
 
 onMounted(() => {
   sessionId.value = sessionStorage.getItem('pp_session_id') || ''
+  loadTubes()
 })
 
-function goToModelUpload() {
-  router.push('/upload/model')
+async function loadTubes() {
+  try {
+    const res = await ppApi.listTubes(dbSearch.value)
+    if (res.data.success) dbTubes.value = res.data.tubes || []
+  } catch (e) {
+    ElMessage.error('读取数据库列表失败')
+  }
 }
-function goToManualInput() {
-  router.push('/upload/manual')
+
+async function loadTubeIntoOptimization(tube) {
+  const tubeId = tube?.ID
+  if (!tubeId) return
+  loadingTubeId.value = tubeId
+  try {
+    const res = await ppApi.loadTube(tubeId)
+    if (!res.data.success) {
+      ElMessage.error(res.data.message || '加载失败')
+      return
+    }
+    sessionId.value = res.data.session_id
+    sessionStorage.setItem('pp_session_id', sessionId.value)
+    ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}`)
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '加载失败')
+  } finally {
+    loadingTubeId.value = null
+  }
 }
 </script>
 
 <style scoped>
 .page-content {
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
   padding: 20px;
 }
 .page-card {
+  min-height: 100%;
+  box-sizing: border-box;
   padding: 20px;
 }
 .page-title {
@@ -58,5 +161,59 @@ function goToManualInput() {
   font-size: 20px;
   font-weight: 600;
   color: #303133;
+}
+.loader-card {
+  margin-bottom: 16px;
+}
+.loader-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.loader-toolbar {
+  display: grid;
+  grid-template-columns: 1fr 180px;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.tube-list {
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+}
+.tube-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f2f3f5;
+  cursor: pointer;
+}
+.tube-row:last-child {
+  border-bottom: none;
+}
+.tube-row.active {
+  background: rgba(64, 158, 255, 0.08);
+}
+.tube-main {
+  min-width: 0;
+}
+.tube-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tube-meta {
+  margin-top: 3px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: #909399;
 }
 </style>

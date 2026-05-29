@@ -1,8 +1,10 @@
 """
 TP Shrink Tube Calculator - Main business logic for TP tube module.
 """
+import csv
 import os
 import json
+import shutil
 import zipfile
 import pandas as pd
 from openpyxl import load_workbook
@@ -138,29 +140,59 @@ class TPShrinkTubeCalculator:
         return result
 
     def save_all(self):
-        """Save all parameters to database."""
-        all_params = self.get_all_params()
-        for key, params in all_params.items():
-            if key != '管件参数' and isinstance(params, dict):
-                graph_number = params.get('图号', '')
-                if graph_number:
-                    base = graph_number[:-4] if len(graph_number) > 4 else graph_number
-                    self.db.insert_data('DC0128', base, params)
+        """Save all parameters to database.
 
-    def export_zip(self):
-        """Export results as ZIP file."""
+        Extracts table name from graph number: 'DC0128-ADBT0001' -> 'ADBT'.
+        """
+        for mold_name, mold in self.mold_objects.items():
+            params = mold.get_params()
+            if params is None or params.empty:
+                continue
+            params_dict = {}
+            for _, row in params.iterrows():
+                params_dict[row.iloc[0]] = row.iloc[1]
+            graph_number = params_dict.get('图号', '')
+            if not graph_number:
+                continue
+            # 'DC0128-ADBT0001' -> 'ADBT'
+            parts = graph_number.split('-')
+            table_name = parts[1][:-4] if len(parts) > 1 else graph_number[:-4]
+            self.db.insert_data('DC0128', table_name, params_dict)
+
+    def export_zip(self, profile_data=None):
+        """Export DXF files, Excel summary, and line_points.csv as ZIP.
+
+        Mirrors the old ``output_zip_from_cache`` workflow.
+        """
         tube_params = self.get_tube_params()
         vehicle = tube_params.get('车种规格', 'tp_output')
         output_dir = os.path.join(EXPORTS_DIR, vehicle)
-        ensure_dir(output_dir)
 
-        # Excel summary
+        # Clean & recreate
+        if os.path.exists(output_dir):
+            shutil.rmtree(output_dir, ignore_errors=True)
+        os.makedirs(output_dir, exist_ok=True)
+
+        # ── 1. Generate DXF files ────────────────────────────────────────────
+        for mold_name, mold in self.mold_objects.items():
+            mold_params = mold.get_params()
+            mold_params_dict = {}
+            if mold_params is not None and not mold_params.empty:
+                for _, row in mold_params.iterrows():
+                    mold_params_dict[row.iloc[0]] = row.iloc[1]
+            graph_no = mold_params_dict.get('图号', mold_name)
+            mold.modify_dxf()
+            mold.save_dxf(output_dir, graph_no)
+
+        # ── 2. Generate Excel summary ─────────────────────────────────────────
         excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')
         with pd.ExcelWriter(excel_path, engine='openpyxl', mode='w') as writer:
-            if self.tube_df_params is not None:
+            if self.tube_df_params is not None and not self.tube_df_params.empty:
                 self.tube_df_params.to_excel(writer, sheet_name='管件参数', index=False)
             for mold_name, mold in self.mold_objects.items():
-                mold.get_params().to_excel(writer, sheet_name=mold_name, index=False)
+                mp = mold.get_params()
+                if mp is not None and not mp.empty:
+                    mp.to_excel(writer, sheet_name=mold_name, index=False)
 
         # Format
         wb = load_workbook(excel_path)
@@ -173,7 +205,29 @@ class TPShrinkTubeCalculator:
         wb.save(excel_path)
         wb.close()
 
-        # ZIP
+        # ── 3. Generate line_points.csv (mirrors old output_gen_3d) ───────────
+        if profile_data:
+            profile_df = pd.DataFrame(profile_data)
+            if not profile_df.empty and 'X' in profile_df.columns and 'Y' in profile_df.columns:
+                # Process points like the old program: reverse if needed
+                points = profile_df[['X', 'Y']].values.tolist()
+                if len(points) >= 2:
+                    point0, pointn = points[0], points[-1]
+                    if point0[1] > pointn[1] and point0[0] > pointn[0]:
+                        T_D = point0[1] * 2
+                        T_d = pointn[1] * 2
+                        T_L = int(abs(point0[0] - pointn[0])) + 1
+                        rev = points[::-1][:-1]
+                        rev.append([T_L + 9, T_D / 2])
+                        points = rev[::-1]
+                csv_path = os.path.join(output_dir, 'line_points.csv')
+                with open(csv_path, 'w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['X', 'Y'])
+                    for pt in points:
+                        writer.writerow(pt)
+
+        # ── 4. Bundle into ZIP ────────────────────────────────────────────────
         zip_path = os.path.join(EXPORTS_DIR, f'{vehicle}.zip')
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(output_dir):

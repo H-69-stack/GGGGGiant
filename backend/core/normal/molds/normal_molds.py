@@ -1,6 +1,7 @@
 """
 Normal Module - Mold classes for DC0124, DC0121, DC0125 machines.
 """
+import math
 from datetime import date
 from .base_mold import BaseMoldClass
 
@@ -23,7 +24,14 @@ def lookup_d2(d_value):
 
 
 class ADIE(BaseMoldClass):
-    """缩管模 - Shrink Tube Mold (shared by all machines)."""
+    """缩管模 - Shrink Tube Mold (shared by all machines).
+
+    Template has:
+      %%CD (label) + %%Cd (value slot below) -> D + offset
+      %%Cd1 (label) + <value> -> lookup_d2(D + offset)
+      %%Cd2 (label) + <value> -> lookup_d2(D + offset) [same value]
+    The %%Cd label name in the template is misleading — it's the value for %%CD.
+    """
 
     def __init__(self):
         super().__init__()
@@ -33,14 +41,15 @@ class ADIE(BaseMoldClass):
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
         offset = 0.3 if normal_add else 0
+        d_mold = D + offset  # 缩管放大模具直径
 
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D + offset, 2))
-        self.parameters['%%Cd'] = str(round(D + 5.55 + offset, 2))
-        self.parameters['%%Cd1'] = str(round(D + 11.25 + offset, 2))
-        self.parameters['%%Cd2'] = lookup_d2(D + offset)
+        self.parameters['%%CD'] = str(round(d_mold, 2))
+        self.parameters['%%Cd'] = str(round(d_mold + 5.55, 2))
+        self.parameters['%%Cd1'] = str(lookup_d2(d_mold))
+        self.parameters['%%Cd2'] = str(lookup_d2(d_mold))
         self.parameters['件数'] = external_params['件数']
         self.parameters['成品直径'] = '实抽' + str(D)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -59,14 +68,16 @@ class DIEO(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        # Forming mold never adds 0.3
+        # Forming mold never adds 0.3 offset
+        d_mold = D
+
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D, 2))
-        self.parameters['%%Cd'] = str(round(D + 5.55, 2))
-        self.parameters['%%Cd1'] = str(round(D + 11.25, 2))
-        self.parameters['%%Cd2'] = lookup_d2(D)
+        self.parameters['%%CD'] = str(round(d_mold, 2))
+        self.parameters['%%Cd'] = str(round(d_mold + 5.55, 2))
+        self.parameters['%%Cd1'] = str(lookup_d2(d_mold))
+        self.parameters['%%Cd2'] = str(lookup_d2(d_mold))
         self.parameters['件数'] = external_params['件数']
         self.parameters['成品直径'] = '实抽' + str(D)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -76,7 +87,15 @@ class DIEO(BaseMoldClass):
 
 
 class ADBT(BaseMoldClass):
-    """抽管芯轴 - Shrink Tube Mandrel (shared by all machines)."""
+    """抽管芯轴 - Shrink Tube Mandrel (shared by all machines).
+
+    Parameters mirror the old ``ShrinkTubeMandrel`` class exactly:
+      %%Cd1/2/3 = D - 2*T1/2/3
+      %%Cd4 = D - 2*T3 - 0.5
+      L1 = Lx['L1'] + 5,  L3 = Lx['L3'],  L4 = L
+      M螺纹 from max diameter
+      LT = 1060 or ceil((total+320)/5)*5
+    """
 
     def __init__(self):
         super().__init__()
@@ -85,14 +104,53 @@ class ADBT(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        T_max = max(Tx.values()) if Tx else 0
+        num_T = len(Tx)
         offset = 0.3 if normal_add else 0
 
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        # Mandrel diameter = D - 2*T + offset
-        self.parameters['%%CD'] = str(round(D - 2 * T_max + offset, 2))
+
+        # %%Cd1/2/3 = D - 2*T[n];  num_T decides which are set vs '/'
+        for i in range(1, 4):
+            t_key = f'T{i}'
+            if t_key in Tx:
+                self.parameters[f'%%Cd{i}'] = str(round(D - 2 * Tx[t_key] + offset, 1))
+            else:
+                self.parameters[f'%%Cd{i}'] = '/'
+        self.parameters['%%Cd4'] = str(round(D - 2 * Tx.get('T3', 0) - 0.5 + offset, 2))
+
+        # L1/2/3/4 from Lx dict (L1=+5, L3=Lx['L3'], L4=L)
+        l1 = Lx.get('L1', 0)
+        l2 = Lx.get('L2', 0)
+        l3 = Lx.get('L3', 0)
+        self.parameters['L1'] = str(round(l1 + 5, 2))
+        self.parameters['L2'] = str(round(l2, 2))
+        self.parameters['L3'] = str(round(l3, 2))
+        self.parameters['L4'] = str(round(L, 2))
+
+        # M螺纹 from max diameter
+        d4_val = D - 2 * Tx.get('T3', 0) - 0.5 + offset
+        self.parameters['M螺纹'] = 'M36' if d4_val > 36 else 'M20'
+
+        # LT
+        total_len = (l1 + 5) + l2 + l3 + L
+        self.parameters['LT'] = '1060' if total_len + 320 < 1060 else str(
+            math.ceil((total_len + 320) / 5) * 5
+        )
+
+        # 缩管模直径
+        self.parameters['缩管模直径'] = str(round(D + offset, 2))
+
+        # 抽管尺寸: '%%CD-T1-T2-T3' string
+        tube_str = f'%%C{round(D + offset, 1)}'
+        for i in range(1, num_T + 1):
+            tube_str += f'-{Tx.get(f"T{i}", 0)}'
+        self.parameters['抽管尺寸'] = tube_str
+
+        # T (芯轴厚度)
+        self.parameters['T'] = str(int(0.75 * D)) if D <= 66 else '50'
+
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -157,10 +215,12 @@ class DC0124_AD01(BaseMoldClass):
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
         offset = 0.3 if normal_add else 0
+        dx = [D - 2 * Tx.get(f'T{i+1}', 0) + offset for i in range(len(Tx))]
+        A_val = max(dx) + 0.2 if dx else D + offset + 0.2
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D + offset, 2))
+        self.parameters['A'] = str(round(A_val, 1))
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -190,7 +250,7 @@ class DC0124_AD02(BaseMoldClass):
 
 
 class DC0124_SS01(BaseMoldClass):
-    """DC0124 成型芯轴 - Forming Mandrel."""
+    """DC0124 成型芯轴 - Forming Mandrel. Only calculated when normal_add=True."""
 
     def __init__(self):
         super().__init__()
@@ -199,11 +259,99 @@ class DC0124_SS01(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        T_max = max(Tx.values()) if Tx else 0
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max, 2))
+
+        if not normal_add:
+            self.change = False
+            return
+
+        T_max = max(Tx.values()) if Tx else 0
+        d_cd = D - 2 * T_max - 0.3
+        self.parameters['%%CD'] = str(round(d_cd, 1))
+        self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
+        self.parameters['%%CA'] = '/'
+        self.parameters['L'] = '/'
+        # LT
+        if L + 320 < 1060:
+            self.parameters['LT'] = '1060'
+        else:
+            self.parameters['LT'] = '1140'
+        self.parameters['BXB'] = '35X35'
+        self.parameters['件数'] = external_params['件数']
+        self.parameters['车种规格'] = external_params['车种规格']
+        self.parameters['设计者'] = external_params['设计者']
+        self.parameters['日期'] = str(date.today())
+        self.change = True
+
+
+class DC0121_SS01(BaseMoldClass):
+    """DC0121 成型芯轴 - Forming Mandrel. Only calculated when normal_add=True."""
+
+    def __init__(self):
+        super().__init__()
+        self.English_name = 'FormingMandrel'
+        self.Chinese_name = '成型芯轴'
+
+    def set_params(self, tube_df_params, external_params, normal_add=False):
+        L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
+        self.parameters['模具名称'] = self.Chinese_name
+        self.machine_type = external_params['图号'].split('-')[0]
+        self.parameters['图号'] = external_params['图号']
+
+        if not normal_add:
+            self.change = False
+            return
+
+        T_max = max(Tx.values()) if Tx else 0
+        d_cd = D - 2 * T_max - 0.3
+        self.parameters['%%CD'] = str(round(d_cd, 1))
+        self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
+        self.parameters['%%CA'] = '/'
+        self.parameters['L'] = '/'
+        if L + 320 < 1060:
+            self.parameters['LT'] = '1060'
+        else:
+            self.parameters['LT'] = '1140'
+        self.parameters['BXB'] = '25X25'
+        self.parameters['件数'] = external_params['件数']
+        self.parameters['车种规格'] = external_params['车种规格']
+        self.parameters['设计者'] = external_params['设计者']
+        self.parameters['日期'] = str(date.today())
+        self.change = True
+
+
+class DC0125_SS01(BaseMoldClass):
+    """DC0125 成型芯轴 - Forming Mandrel. Only calculated when normal_add=True."""
+
+    def __init__(self):
+        super().__init__()
+        self.English_name = 'FormingMandrel'
+        self.Chinese_name = '成型芯轴'
+
+    def set_params(self, tube_df_params, external_params, normal_add=False):
+        L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
+        self.parameters['模具名称'] = self.Chinese_name
+        self.machine_type = external_params['图号'].split('-')[0]
+        self.parameters['图号'] = external_params['图号']
+
+        if not normal_add:
+            self.change = False
+            return
+
+        T_max = max(Tx.values()) if Tx else 0
+        d_cd = D - 2 * T_max - 0.3
+        self.parameters['%%CD'] = str(round(d_cd, 1))
+        self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
+        self.parameters['%%CA'] = '/'
+        self.parameters['L'] = '/'
+        if L + 320 < 1060:
+            self.parameters['LT'] = '1060'
+        else:
+            self.parameters['LT'] = '1140'
+        self.parameters['BXB'] = '25X25'
+        self.parameters['L1'] = str(round(L + 10, 2))
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -268,10 +416,13 @@ class DC0121_AD01(BaseMoldClass):
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
         offset = 0.3 if normal_add else 0
+        dx = [D - 2 * Tx.get(f'T{i+1}', 0) + offset for i in range(len(Tx))]
+        d_cd = max(dx) + 0.2 if dx else D + offset + 0.2
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D + offset, 2))
+        self.parameters['%%CD'] = str(round(d_cd, 1))
+        self.parameters['A'] = '35'
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -300,29 +451,7 @@ class DC0121_AD02(BaseMoldClass):
         self.change = True
 
 
-class DC0121_SS01(BaseMoldClass):
-    """DC0121 成型芯轴."""
-
-    def __init__(self):
-        super().__init__()
-        self.English_name = 'FormingMandrel'
-        self.Chinese_name = '成型芯轴'
-
-    def set_params(self, tube_df_params, external_params, normal_add=False):
-        L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        T_max = max(Tx.values()) if Tx else 0
-        self.parameters['模具名称'] = self.Chinese_name
-        self.machine_type = external_params['图号'].split('-')[0]
-        self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max, 2))
-        self.parameters['件数'] = external_params['件数']
-        self.parameters['车种规格'] = external_params['车种规格']
-        self.parameters['设计者'] = external_params['设计者']
-        self.parameters['日期'] = str(date.today())
-        self.change = True
-
-
-# === DC0125 Specific Molds ===
+# === DC0121 Specific Molds ===
 
 class DC0125_AD07(BaseMoldClass):
     """DC0125 裁剪夹模."""
@@ -355,11 +484,15 @@ class DC0125_AD06_F(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
+        offset = 0.3 if normal_add else 0
+        dx = [D - 2 * Tx.get(f'T{i+1}', 0) + offset for i in range(len(Tx))]
+        d_cd = max(dx) + 0.2 if dx else D + offset + 0.2
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D, 2))
+        self.parameters['%%CD'] = str(round(d_cd, 1))
         self.parameters['件数'] = external_params['件数']
+        self.parameters['成品直径'] = str(D)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
         self.parameters['日期'] = str(date.today())
@@ -377,11 +510,14 @@ class DC0125_AD06_S(BaseMoldClass):
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
         offset = 0.3 if normal_add else 0
+        dx = [D - 2 * Tx.get(f'T{i+1}', 0) + offset for i in range(len(Tx))]
+        d_cd = max(dx) + 0.2 if dx else D + offset + 0.2
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D + offset, 2))
+        self.parameters['%%CD'] = str(round(d_cd, 1))
         self.parameters['件数'] = external_params['件数']
+        self.parameters['成品直径'] = str(D)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
         self.parameters['日期'] = str(date.today())
@@ -389,7 +525,7 @@ class DC0125_AD06_S(BaseMoldClass):
 
 
 class DC0125_SS01(BaseMoldClass):
-    """DC0125 成型芯轴."""
+    """DC0125 成型芯轴 - Forming Mandrel. Only calculated when normal_add=True."""
 
     def __init__(self):
         super().__init__()
@@ -398,11 +534,26 @@ class DC0125_SS01(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        T_max = max(Tx.values()) if Tx else 0
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max, 2))
+
+        if not normal_add:
+            self.change = False
+            return
+
+        T_max = max(Tx.values()) if Tx else 0
+        d_cd = D - 2 * T_max - 0.3
+        self.parameters['%%CD'] = str(round(d_cd, 1))
+        self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
+        self.parameters['%%CA'] = '/'
+        self.parameters['L'] = '/'
+        if L + 320 < 1060:
+            self.parameters['LT'] = '1060'
+        else:
+            self.parameters['LT'] = '1140'
+        self.parameters['BXB'] = '25X25'
+        self.parameters['L1'] = str(round(L + 10, 2))
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']

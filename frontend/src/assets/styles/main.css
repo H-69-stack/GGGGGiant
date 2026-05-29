@@ -48,9 +48,15 @@ body {
 
 .main-content {
   flex: 1;
+  min-height: 0;
   padding: 24px;
   background: var(--bg-color);
+  overflow-x: hidden;
   overflow-y: auto;
+}
+
+.page-container {
+  box-sizing: border-box;
 }
 
 /* Cards */

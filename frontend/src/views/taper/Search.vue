@@ -35,7 +35,12 @@
             show-overflow-tooltip
           />
         </el-table>
-        <div class="table-footer">共 {{ tableData.length }} 条记录</div>
+        <div class="table-footer">
+          共 {{ tableData.length }} 条记录
+          <el-button type="success" size="small" style="margin-left: 16px;" @click="downloadCsv">
+            下载CSV
+          </el-button>
+        </div>
       </div>
 
       <el-empty v-else-if="searched" description="未找到数据" />
@@ -79,10 +84,30 @@ async function handleSearch() {
   } catch (e) { ElMessage.error('查询失败') }
   finally { loading.value = false }
 }
+
+function downloadCsv() {
+  if (!tableData.value.length) return
+  const headers = Object.keys(tableData.value[0])
+  const rows = tableData.value.map(row => headers.map(h => {
+    const val = String(row[h] ?? '')
+    return val.includes(',') || val.includes('"') ? `"${val.replace(/"/g, '""')}"` : val
+  }))
+  const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n')
+  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.setAttribute('download', `${searchForm.machineType}_${searchForm.moldType}_data.csv`)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
 </script>
 
 <style scoped>
 .search-form { margin-bottom: 20px; }
+.search-form :deep(.el-select) { min-width: 130px; }
 .result-section { margin-top: 16px; }
 .table-footer { margin-top: 12px; color: #666; font-size: 13px; }
 </style>

@@ -3,6 +3,7 @@ Taper Calculator - Main business logic for Taper module.
 """
 import os
 import json
+import shutil
 import zipfile
 import pandas as pd
 from openpyxl import load_workbook
@@ -28,6 +29,9 @@ DRAWING_NUMBERS = {
     '后定位模': 'E000', '内定位模': 'I000', '拉杆模': 'H000',
 }
 
+PARAM_DESC_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'static', 'param_configs', 'taper', 'Parameter_Description.json')
+PARAM_CALC_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'static', 'param_configs', 'taper', 'Parameter_Calculate_Method.json')
+
 
 class TaperCalculator:
     """Taper mold parameter calculator."""
@@ -36,6 +40,14 @@ class TaperCalculator:
         self.tube_df_params = None
         self.mold_objects = {}
         self.db = MoldDB('taper')
+        self.param_description = {}
+        self.param_calc_method = {}
+        if os.path.exists(PARAM_DESC_PATH):
+            with open(PARAM_DESC_PATH, 'r', encoding='utf-8') as f:
+                self.param_description = json.load(f)
+        if os.path.exists(PARAM_CALC_PATH):
+            with open(PARAM_CALC_PATH, 'r', encoding='utf-8') as f:
+                self.param_calc_method = json.load(f)
 
     def load_tube_from_params(self, df_params):
         """Load tube parameters from DataFrame."""
@@ -131,29 +143,60 @@ class TaperCalculator:
         return result
 
     def save_all(self):
-        """Save all to database."""
-        all_params = self.get_all_params()
-        for key, params in all_params.items():
-            if key != '管件参数' and isinstance(params, dict):
-                graph_number = params.get('图号', '')
-                if graph_number:
-                    base = graph_number.split('-')[-1][:-4] if '-' in graph_number else graph_number[:-4]
-                    machine = graph_number.split('-')[0] if '-' in graph_number else 'EC0120'
-                    self.db.insert_data(machine, base, params)
+        """Save all to database.
+
+        Extracts machine from graph number prefix and table name from suffix.
+        """
+        for mold_name, mold in self.mold_objects.items():
+            params = mold.get_params()
+            if params is None or params.empty:
+                continue
+            params_dict = {}
+            for _, row in params.iterrows():
+                params_dict[row.iloc[0]] = row.iloc[1]
+            graph_number = params_dict.get('图号', '')
+            if not graph_number:
+                continue
+            # 'EC0120-B0000001' -> machine='EC0120', table='B000'
+            parts = graph_number.split('-')
+            machine = parts[0] if parts else 'EC0120'
+            table_name = parts[1][:-4] if len(parts) > 1 else graph_number[:-4]
+            self.db.insert_data(machine, table_name, params_dict)
 
     def export_zip(self):
-        """Export results as ZIP."""
+        """Export DXF files and Excel summary as ZIP.
+
+        Mirrors the old ``output_zip_from_cache`` workflow.
+        """
         tube_params = self.get_tube_params()
         vehicle = tube_params.get('车种规格', 'taper_output')
         output_dir = os.path.join(EXPORTS_DIR, vehicle)
-        ensure_dir(output_dir)
 
+        # Clean & recreate
+        if os.path.exists(output_dir):
+            shutil.rmtree(output_dir, ignore_errors=True)
+        os.makedirs(output_dir, exist_ok=True)
+
+        # ── 1. Generate DXF files ────────────────────────────────────────────
+        for mold_name, mold in self.mold_objects.items():
+            mold_params = mold.get_params()
+            mold_params_dict = {}
+            if mold_params is not None and not mold_params.empty:
+                for _, row in mold_params.iterrows():
+                    mold_params_dict[row.iloc[0]] = row.iloc[1]
+            graph_no = mold_params_dict.get('图号', mold_name)
+            mold.modify_dxf()
+            mold.save_dxf(output_dir, graph_no)
+
+        # ── 2. Generate Excel summary ─────────────────────────────────────────
         excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')
         with pd.ExcelWriter(excel_path, engine='openpyxl', mode='w') as writer:
-            if self.tube_df_params is not None:
+            if self.tube_df_params is not None and not self.tube_df_params.empty:
                 self.tube_df_params.to_excel(writer, sheet_name='管件参数', index=False)
             for mold_name, mold in self.mold_objects.items():
-                mold.get_params().to_excel(writer, sheet_name=mold_name, index=False)
+                mp = mold.get_params()
+                if mp is not None and not mp.empty:
+                    mp.to_excel(writer, sheet_name=mold_name, index=False)
 
         wb = load_workbook(excel_path)
         for ws in wb.worksheets:
@@ -165,6 +208,7 @@ class TaperCalculator:
         wb.save(excel_path)
         wb.close()
 
+        # ── 3. Bundle into ZIP ────────────────────────────────────────────────
         zip_path = os.path.join(EXPORTS_DIR, f'{vehicle}_taper.zip')
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(output_dir):

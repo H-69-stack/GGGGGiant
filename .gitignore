@@ -57,3 +57,6 @@ backend/**/cache/
 *.swo
 .DS_Store
 Thumbs.db
+
+# ─── Local runtime logs ───────────────────────────────────
+.run/

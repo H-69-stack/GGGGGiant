@@ -307,6 +307,49 @@ def _build_centerline_from_centroids(
     return centroids, raw_sections
 
 
+def _polygon_area(points) -> float:
+    """Signed-shoelace polygon area (in 2D), always returns >= 0."""
+    if not points or len(points) < 3:
+        return 0.0
+    pts = np.asarray(points, dtype=float)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    return float(abs(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) * 0.5)
+
+
+def _estimate_wall_volume(
+    cum_lengths: np.ndarray,
+    outer_polys: List[Optional[List[List[float]]]],
+    inner_polys: List[Optional[List[List[float]]]],
+    perim_arr: np.ndarray,
+    wt_vals: np.ndarray,
+) -> float:
+    """Estimate the wall-material volume by integrating ring area along arc length.
+
+    For each station compute outer ring area minus inner ring area; if inner
+    is unavailable, fall back to ``perimeter * wall_thickness`` (thin-wall).
+    Volume is the trapezoidal integral of that ring area over cumulative length.
+    """
+    n = len(cum_lengths)
+    if n < 2:
+        return 0.0
+    ring_area = np.zeros(n, dtype=float)
+    for i in range(n):
+        outer = outer_polys[i] if i < len(outer_polys) else None
+        inner = inner_polys[i] if i < len(inner_polys) else None
+        a_out = _polygon_area(outer) if outer else 0.0
+        a_in = _polygon_area(inner) if inner else 0.0
+        if a_out > 0 and a_in > 0 and a_out > a_in:
+            ring_area[i] = a_out - a_in
+        else:
+            per = float(perim_arr[i]) if np.isfinite(perim_arr[i]) else 0.0
+            wt = float(wt_vals[i]) if np.isfinite(wt_vals[i]) else 0.0
+            ring_area[i] = max(0.0, per * wt)
+    avg_area = (ring_area[:-1] + ring_area[1:]) * 0.5
+    dz = np.diff(cum_lengths)
+    return float(np.sum(avg_area * dz))
+
+
 def _format_output(
     *,
     centerline_world: np.ndarray,
@@ -316,6 +359,7 @@ def _format_output(
     sparse_step_mm: float,
     inverse_rotation: Optional[np.ndarray] = None,
     inverse_translation: Optional[np.ndarray] = None,
+    mesh_volume: Optional[float] = None,
 ) -> dict:
     """Build the output schema expected by api/pp.py and the front-end.
 
@@ -495,13 +539,29 @@ def _format_output(
             "count": int(len(arr)),
         }
 
+    # ----- wall-material volume (mm^3) -----
+    # Prefer the watertight-mesh volume when caller passed it in; otherwise
+    # estimate by integrating ring area along the centerline.
+    if mesh_volume is not None and mesh_volume > 0:
+        volume_mm3 = float(mesh_volume)
+    else:
+        volume_mm3 = _estimate_wall_volume(
+            cum_lengths=cum,
+            outer_polys=outer_2d_per_idx,
+            inner_polys=inner_2d_per_idx,
+            perim_arr=perim_arr,
+            wt_vals=wt_vals,
+        )
+
     return {
         "sections": sections,
         "sections_full": sections_full,
         "center_line_points": centerline_world.tolist(),
         "center_line_length": round(float(cum[-1]) if len(cum) > 0 else 0.0, 2),
+        "actual_z_length": round(float(cum[-1]) if len(cum) > 0 else 0.0, 2),
         "wall_thickness_stats": wt_stats,
         "bounding_box": bounding_box_world,
+        "volume": round(float(volume_mm3), 2),
     }
 
 
@@ -591,6 +651,19 @@ def analyze_stl_tube(
             float(bbox[1][0]), float(bbox[1][1]), float(bbox[1][2]),
         ]
 
+        # If the STL/STP describes a closed wall solid, ``mesh.volume`` gives
+        # the wall material volume directly. Open-shell meshes return 0 or
+        # a negative number — in that case we fall back to section integration
+        # inside _format_output.
+        mesh_volume: Optional[float] = None
+        try:
+            if getattr(mesh, "is_watertight", False):
+                v = float(mesh.volume)
+                if np.isfinite(v) and v > 0:
+                    mesh_volume = v
+        except Exception:
+            mesh_volume = None
+
         out = _format_output(
             centerline_world=centerline_world,
             secondary=secondary,
@@ -599,6 +672,7 @@ def analyze_stl_tube(
             sparse_step_mm=sparse_step_mm,
             inverse_rotation=inverse_rotation,
             inverse_translation=inverse_translation,
+            mesh_volume=mesh_volume,
         )
         out["algorithm"] = algorithm.upper()
         _progress(progress_callback, 95, "分析完成")

@@ -239,25 +239,98 @@ class ShrinkTubeCalculator:
         return result
 
     def save_all(self):
-        """Save all parameters to database."""
-        self.db.insert_data(
-            self.mold_objects[list(self.mold_objects.keys())[0]].machine_type,
-            'ALL', self.get_all_params()
-        )
+        """Save all mold parameters to database.
+
+        Mirrors the old program: each mold type goes into its own table
+        (e.g. 'ADBT', 'ADIE', 'DC0124_AD03') under the machine DB.
+        """
+        machine_type = self.mold_objects[list(self.mold_objects.keys())[0]].machine_type
+
+        # Table name for each mold: map Chinese name → table suffix
+        TABLE_MAP = {
+            '裁剪夹模': 'AD03', '裁剪夹模_': 'AD03',
+            '成型模': 'DIEO',
+            '缩管模': 'ADIE',
+            '抽管芯轴': 'ADBT',
+            '抽管退料模': 'AD01',
+            '成型退料模': 'AD02',
+            '成型芯轴': 'SS01',
+        }
+        # DC0125 uses different table names
+        if machine_type == 'DC0125':
+            TABLE_MAP = {
+                '裁剪夹模': 'AD07',
+                '成型退料模': 'AD06_F',
+                '抽管退料模': 'AD06_S',
+                '成型模': 'DIEO',
+                '缩管模': 'ADIE',
+                '抽管芯轴': 'ADBT',
+                '成型芯轴': 'SS01',
+            }
+        if machine_type == 'DC0121':
+            TABLE_MAP = {
+                '裁剪夹模1': 'AD03', '裁剪夹模2': 'AD04',
+                '成型模': 'DIEO',
+                '缩管模': 'ADIE',
+                '抽管芯轴': 'ADBT',
+                '抽管退料模': 'AD01',
+                '成型退料模': 'AD02',
+                '成型芯轴': 'SS01',
+            }
+
+        for mold_name, mold in self.mold_objects.items():
+            params = mold.get_params()
+            if params is None or params.empty:
+                continue
+            # Convert DataFrame rows to flat dict
+            params_dict = {}
+            for _, row in params.iterrows():
+                params_dict[row.iloc[0]] = row.iloc[1]
+
+            table_name = TABLE_MAP.get(mold_name, mold_name)
+            self.db.insert_data(machine_type, table_name, params_dict)
 
     def export_zip(self):
-        """Export DXF files and Excel summary as ZIP."""
+        """Export DXF files and Excel summary as ZIP.
+
+        Mirrors the old ``output_zip_from_cache`` workflow:
+          1. Call ``mold.modify_dxf()`` to read the template and substitute values.
+          2. Call ``mold.save_dxf()`` to write each modified DXF to the output dir.
+          3. Generate a formatted Excel summary.
+          4. Bundle everything into a ZIP.
+        """
         tube_params = self.get_tube_params()
         vehicle = tube_params.get('车种规格', 'output')
         output_dir = os.path.join(EXPORTS_DIR, vehicle)
-        ensure_dir(output_dir)
 
-        # Generate Excel summary
+        # Clean & recreate output directory
+        if os.path.exists(output_dir):
+            shutil.rmtree(output_dir, ignore_errors=True)
+        os.makedirs(output_dir, exist_ok=True)
+
+        # ── 1. Generate DXF files ────────────────────────────────────────────
+        for mold_name, mold in self.mold_objects.items():
+            mold_params = mold.get_params()
+            mold_params_dict = {}
+            if mold_params is not None and not mold_params.empty:
+                # get_params() returns Parameter/Value columns
+                for _, row in mold_params.iterrows():
+                    mold_params_dict[row.iloc[0]] = row.iloc[1]
+
+            graph_no = mold_params_dict.get('图号', mold_name)
+            mold.modify_dxf()
+            mold.save_dxf(output_dir, graph_no)
+
+        # ── 2. Generate Excel summary ─────────────────────────────────────────
         excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')
         with pd.ExcelWriter(excel_path, engine='openpyxl', mode='w') as writer:
-            self.tube_df_params.to_excel(writer, sheet_name='管件参数', index=False)
+            # Tube params — keep whatever columns the df has
+            if self.tube_df_params is not None and not self.tube_df_params.empty:
+                self.tube_df_params.to_excel(writer, sheet_name='管件参数', index=False)
             for mold_name, mold in self.mold_objects.items():
-                mold.get_params().to_excel(writer, sheet_name=mold_name, index=False)
+                mp = mold.get_params()
+                if mp is not None and not mp.empty:
+                    mp.to_excel(writer, sheet_name=mold_name, index=False)
 
         # Format Excel
         wb = load_workbook(excel_path)
@@ -271,7 +344,7 @@ class ShrinkTubeCalculator:
         wb.save(excel_path)
         wb.close()
 
-        # Create ZIP
+        # ── 3. Bundle into ZIP ────────────────────────────────────────────────
         zip_path = os.path.join(EXPORTS_DIR, f'{vehicle}.zip')
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(output_dir):

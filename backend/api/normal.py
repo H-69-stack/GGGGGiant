@@ -7,6 +7,8 @@ import pandas as pd
 from core.normal.shrink_tube import ShrinkTubeCalculator, MOLDS
 from core.common.db import MoldDB
 from core.common.license_check import require_license
+from core.common.display_params import normalize_params_table, format_mold_summary
+from core.pp.design_db import list_designs, get_design
 
 normal_bp = Blueprint('normal', __name__)
 
@@ -14,10 +16,81 @@ normal_bp = Blueprint('normal', __name__)
 _normal_sessions = {}
 
 
+def _format_calc_response(calc: ShrinkTubeCalculator) -> dict:
+    summary = calc.get_molds_params_summary()
+    return format_mold_summary(
+        summary,
+        calc.param_description,
+        calc.param_calc_method,
+    )
+
+
+def _normal_params_from_design(design: dict) -> list[dict]:
+    """Map 工艺设计参数 -> 普通抽模块 tube_params."""
+    params = design.get('params') or {}
+
+    def f(key: str, default: float = 0.0) -> float:
+        try:
+            return float(params.get(key) or default)
+        except Exception:
+            return default
+
+    vehicle = str(params.get('车种规格') or design.get('vehicle_spec') or '/')
+    mapped = [
+        {'参数': 'T1', '值': f('T1')},
+        {'参数': 'T2', '值': f('T2')},
+        {'参数': 'T3', '值': f('T3')},
+        {'参数': 'L1', '值': f('TL1')},
+        {'参数': 'L2', '值': f('TL2')},
+        {'参数': 'L3', '值': f('TL3')},
+        {'参数': 'M1', '值': f('TLM1')},
+        {'参数': 'M2', '值': f('TLM2')},
+        {'参数': 'L', '值': f('LL')},
+        {'参数': 'D', '值': f('D1')},
+        {'参数': '车种规格', '值': vehicle},
+    ]
+    return mapped
+
+
 @normal_bp.route('/mold-options', methods=['GET'])
 def get_mold_options():
     """Get available mold configurations."""
     return jsonify({'success': True, 'molds': MOLDS})
+
+
+@normal_bp.route('/design-options', methods=['GET'])
+def design_options():
+    """List usable 工艺设计 records for Normal."""
+    rows = list_designs()
+    usable = [r for r in rows if '普通抽' in str(r.get('pp_method', ''))]
+    return jsonify({'success': True, 'designs': usable})
+
+
+@normal_bp.route('/load-design', methods=['POST'])
+def load_design():
+    """Load tube params from 工艺设计数据库."""
+    data = request.get_json(silent=True) or {}
+    design_id = data.get('design_id')
+    if not design_id:
+        return jsonify({'success': False, 'message': '缺少design_id'}), 400
+    design = get_design(int(design_id))
+    if not design:
+        return jsonify({'success': False, 'message': '设计不存在'}), 404
+
+    params_table = _normal_params_from_design(design)
+    params = {row['参数']: row['值'] for row in params_table}
+    return jsonify({
+        'success': True,
+        'design': {
+            'id': design.get('id'),
+            'display_name': design.get('display_name'),
+            'pp_method': design.get('pp_method'),
+            'vehicle_spec': design.get('vehicle_spec'),
+            'tube_number': design.get('tube_number'),
+        },
+        'params': params,
+        'params_table': params_table,
+    })
 
 
 @normal_bp.route('/load', methods=['POST'])
@@ -38,12 +111,13 @@ def load_tube():
     try:
         calc = ShrinkTubeCalculator()
         calc.load_tube_from_file(tmp_path)
-        params = calc.get_tube_params()
         params_df = calc.get_tube_params_df()
         return jsonify({
             'success': True,
-            'params': params,
-            'params_table': params_df.to_dict(orient='records') if not params_df.empty else []
+            'params': calc.get_tube_params(),
+            'params_table': normalize_params_table(
+                params_df.to_dict(orient='records') if not params_df.empty else []
+            ),
         })
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -71,7 +145,7 @@ def calculate():
         calc = ShrinkTubeCalculator()
         calc.load_tube_from_params(df)
         calc.calculate(user_name, normal_add, mold_list, machine_type)
-        summary = calc.get_molds_params_summary()
+        summary = _format_calc_response(calc)
 
         # Store session
         if not session_id:
@@ -100,7 +174,7 @@ def modify_parameter():
     try:
         calc = _normal_sessions[session_id]
         calc.modify_parameter(mold_name, key, value)
-        summary = calc.get_molds_params_summary()
+        summary = _format_calc_response(calc)
         return jsonify({'success': True, 'molds': summary, 'message': '参数已修改'})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500

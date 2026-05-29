@@ -26,6 +26,8 @@ LICENSE_JSON_PATH = os.path.join(STATIC_DIR, 'license.json')
 # Process Planning (PP)
 PP_DB_DIR = os.path.join(DATABASE_DIR, 'pp')
 PP_TUBE_DB = os.path.join(PP_DB_DIR, 'tube_analysis.db')
+# 工艺设计数据库：保存优化后的工艺参数设计，供下游模块（普通抽/TP抽/Taper/硬模成型）使用。
+PP_DESIGN_DB = os.path.join(PP_DB_DIR, 'pp_design.db')
 PP_UPLOADS_DIR = os.path.join(UPLOADS_DIR, 'pp')
 PP_MESH_CACHE_DIR = os.path.join(CACHE_DIR, 'pp', 'mesh')
 # Permanent storage for source files referenced by saved DB records.

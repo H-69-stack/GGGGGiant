@@ -1,0 +1,132 @@
+"""Compute TP/Taper profile lines from centerline-perimeter data (ported from old program)."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+def _normalize_centerline_df(centerline_perimeter_data) -> pd.DataFrame:
+    if centerline_perimeter_data is None:
+        return pd.DataFrame()
+    if isinstance(centerline_perimeter_data, list):
+        data = pd.DataFrame(centerline_perimeter_data)
+    else:
+        data = centerline_perimeter_data.copy()
+
+    if data.empty:
+        return data
+
+    if '中心线位置(mm)' in data.columns and '中心线长度(mm)' not in data.columns:
+        data = data.rename(columns={'中心线位置(mm)': '中心线长度(mm)'})
+    if '截面周长(mm)' in data.columns and '外径周长(mm)' not in data.columns:
+        data = data.rename(columns={'截面周长(mm)': '外径周长(mm)'})
+    return data
+
+
+def _param_value(tube_params, key: str, default: float = 0.0) -> float:
+    if isinstance(tube_params, list):
+        for row in tube_params:
+            name = row.get('参数') or row.get('Parameter')
+            if name == key:
+                try:
+                    return float(row.get('值') if row.get('值') is not None else row.get('Value') or default)
+                except (TypeError, ValueError):
+                    return default
+    elif isinstance(tube_params, dict):
+        try:
+            return float(tube_params.get(key) or default)
+        except (TypeError, ValueError):
+            return default
+    return default
+
+
+def _find_closest_length(perimeter: float, data: pd.DataFrame) -> float:
+    distances = np.abs(data['外径周长(mm)'] - perimeter)
+    closest_index = int(np.argmin(distances))
+    return float(data.iloc[closest_index]['中心线长度(mm)'])
+
+
+def compute_tp_profile(centerline_perimeter_data, tube_params):
+    """Return TP profile points and endpoint lengths."""
+    data = _normalize_centerline_df(centerline_perimeter_data)
+    if data.empty or '中心线长度(mm)' not in data.columns or '外径周长(mm)' not in data.columns:
+        return {'success': False, 'message': '中心线周长数据无效'}
+
+    try:
+        t_d = _param_value(tube_params, 'T_D')
+        d = _param_value(tube_params, 'D')
+        t_d_perimeter = t_d * np.pi
+        d_perimeter = d * np.pi
+
+        t_d_length = _find_closest_length(t_d_perimeter, data)
+        d_length = _find_closest_length(d_perimeter, data)
+
+        filtered = data[
+            (data['外径周长(mm)'] >= min(t_d_perimeter, d_perimeter))
+            & (data['外径周长(mm)'] <= max(t_d_perimeter, d_perimeter))
+        ].copy()
+        filtered.loc[:, '直径(mm)'] = filtered.loc[:, '外径周长(mm)'] / np.pi
+
+        result_data = pd.DataFrame({
+            '中心线长度(mm)': [t_d_length, d_length],
+            '直径(mm)': [t_d, d],
+        }, index=['T_D', 'D'])
+        result_data = pd.concat(
+            [result_data, filtered[['中心线长度(mm)', '直径(mm)']]],
+            ignore_index=True,
+        )
+        result_data = result_data.sort_values(by='直径(mm)', ascending=True).reset_index(drop=True)
+
+        min_center_length = result_data['中心线长度(mm)'].min()
+        result_data['中心线长度(mm)'] = result_data['中心线长度(mm)'] - min_center_length + 9
+        result_data['直径(mm)'] = result_data['直径(mm)'][::-1].values
+        result_data['中心线长度(mm)'] = result_data['中心线长度(mm)'][::-1].values
+        result_data = result_data.rename(columns={'中心线长度(mm)': 'X', '直径(mm)': 'Y'})
+
+        return {
+            'success': True,
+            'profile_data': result_data.to_dict(orient='records'),
+            'T_D_length': t_d_length,
+            'D_length': d_length,
+        }
+    except Exception as exc:
+        return {'success': False, 'message': str(exc)}
+
+
+def compute_taper_profile(centerline_perimeter_data, tube_params):
+    """Return Taper line_data (X/Y) and endpoint lengths."""
+    data = _normalize_centerline_df(centerline_perimeter_data)
+    if data.empty or '中心线长度(mm)' not in data.columns or '外径周长(mm)' not in data.columns:
+        return {'success': False, 'message': '中心线周长数据无效'}
+
+    try:
+        b_d = _param_value(tube_params, 'B_D')
+        m_d = _param_value(tube_params, 'm_D')
+        b_d_perimeter = b_d * np.pi
+        m_d_perimeter = m_d * np.pi
+
+        b_d_length = _find_closest_length(b_d_perimeter, data)
+        m_d_length = _find_closest_length(m_d_perimeter, data)
+
+        filtered = data[
+            (data['外径周长(mm)'] >= min(b_d_perimeter, m_d_perimeter))
+            & (data['外径周长(mm)'] <= max(b_d_perimeter, m_d_perimeter))
+        ].copy()
+        filtered.loc[:, '直径(mm)'] = filtered.loc[:, '外径周长(mm)'] / np.pi
+
+        taper_result = filtered[['中心线长度(mm)', '直径(mm)']].copy()
+        taper_result = taper_result.sort_values(by='中心线长度(mm)').reset_index(drop=True)
+        min_length = taper_result['中心线长度(mm)'].min()
+        taper_result['中心线长度(mm)'] = taper_result['中心线长度(mm)'] - min_length
+        taper_result = taper_result.drop_duplicates(subset=['直径(mm)'], keep='first')
+        taper_result = taper_result.rename(columns={'中心线长度(mm)': 'X', '直径(mm)': 'Y'})
+        taper_result = taper_result.round({'X': 2, 'Y': 3}).sort_values(by='X').reset_index(drop=True)
+
+        return {
+            'success': True,
+            'line_data': taper_result.to_dict(orient='records'),
+            'm_D_length': m_d_length,
+            'B_D_length': b_d_length,
+        }
+    except Exception as exc:
+        return {'success': False, 'message': str(exc)}

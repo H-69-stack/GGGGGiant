@@ -29,6 +29,8 @@ const appStore = useAppStore()
   flex: 1;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
   margin-left: 240px;
   transition: margin-left 0.3s ease;
@@ -40,7 +42,10 @@ const appStore = useAppStore()
 
 .main-content {
   flex: 1;
-  overflow: hidden;
+  height: calc(100vh - 64px);
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   position: relative;
   background-color: #f5f7fa;
 }
