@@ -4,7 +4,7 @@
     <el-card class="route-card">
       <h2 class="page-title">工艺路线选择</h2>
 
-      <!-- 自动推荐区域 -->
+      <!-- 自动推荐信息 -->
       <div v-if="recommendInfo" class="recommend-banner">
         <div class="recommend-icon">
           <el-icon size="20"><InfoFilled /></el-icon>
@@ -16,56 +16,107 @@
             <span>外径变化率：{{ recommendInfo.D_change }}%</span>
           </div>
         </div>
-        <el-button
-          v-if="recommendedMethod && recommendedMethod !== confirmedMethod"
-          type="primary"
-          size="small"
-          @click="applyRecommend"
-        >
-          应用推荐
-        </el-button>
       </div>
 
-      <div class="route-section">
-        <h3 class="section-subtitle">可选工艺步骤：</h3>
-        <div class="step-buttons">
-          <button
-            v-for="step in PROCESS_STEPS"
-            :key="step.key"
-            class="step-button"
-            :class="{ active: draftSteps.includes(step.key) }"
-            type="button"
-            @click="toggleStep(step.key)"
+      <!-- GA 算法工艺组 -->
+      <div class="method-group">
+        <div class="group-header">
+          <span class="group-tag ga">GA 遗传算法</span>
+          <span class="group-desc">适合复杂长管，搜索全局最优解</span>
+        </div>
+        <div class="method-grid">
+          <div
+            v-for="m in gaMethods"
+            :key="m.key"
+            class="method-card"
+            :class="{
+              selected: confirmedMethod === m.key,
+              recommended: recommendInfo?.recommended === m.key,
+              infeasible: !isMethodFeasible(m.key)
+            }"
+            @click="selectMethod(m.key)"
           >
-            {{ step.label }}
-          </button>
-        </div>
-
-        <div class="route-actions">
-          <el-button @click="confirmRoute">确定选择</el-button>
-          <el-button @click="resetRoute">重置选择</el-button>
-          <el-button @click="showHistory = !showHistory">查看历史工艺路线</el-button>
-        </div>
-
-        <div v-if="confirmedMethod" class="route-banner">
-          当前工艺路线：{{ confirmedRouteLabel }}
-        </div>
-        <div v-else-if="confirmedSteps.length" class="route-banner warn">
-          当前组合暂不支持，请重新选择
-        </div>
-
-        <div v-if="showHistory" class="history-box">
-          <div v-if="!history.length" class="history-empty">暂无历史工艺路线</div>
-          <div v-else>
-            <div
-              v-for="(h, i) in history"
-              :key="i"
-              class="history-item"
-              @click="loadHistory(h)"
-            >
-              {{ i + 1 }}. {{ h.label }}
-              <span class="history-time">{{ h.time }}</span>
+            <div class="card-header">
+              <span class="card-title">{{ m.label }}</span>
+              <span v-if="recommendInfo?.recommended === m.key" class="rec-badge">推荐</span>
             </div>
+            <div class="card-steps">
+              <span v-for="(step, si) in m.steps" :key="si" class="step-tag">{{ step }}</span>
+            </div>
+            <div class="card-meta">
+              <span v-if="isMethodFeasible(m.key)" class="feasible-tag">✓ 可行</span>
+              <span v-else class="infeasible-tag">⚠ 不可行</span>
+              <span class="card-condition">{{ m.condition }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 暴力枚举工艺组 -->
+      <div class="method-group">
+        <div class="group-header">
+          <span class="group-tag brute">暴力枚举</span>
+          <span class="group-desc">适合简单短管，精确遍历求解</span>
+        </div>
+        <div class="method-grid">
+          <div
+            v-for="m in bruteMethods"
+            :key="m.key"
+            class="method-card"
+            :class="{
+              selected: confirmedMethod === m.key,
+              recommended: recommendInfo?.recommended === m.key,
+              infeasible: !isMethodFeasible(m.key)
+            }"
+            @click="selectMethod(m.key)"
+          >
+            <div class="card-header">
+              <span class="card-title">{{ m.label }}</span>
+              <span v-if="recommendInfo?.recommended === m.key" class="rec-badge">推荐</span>
+            </div>
+            <div class="card-steps">
+              <span v-for="(step, si) in m.steps" :key="si" class="step-tag">{{ step }}</span>
+            </div>
+            <div class="card-meta">
+              <span v-if="isMethodFeasible(m.key)" class="feasible-tag">✓ 可行</span>
+              <span v-else class="infeasible-tag">⚠ 不可行</span>
+              <span class="card-condition">{{ m.condition }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 当前已选工艺 + 操作 -->
+      <div class="selection-bar">
+        <div v-if="confirmedMethod" class="confirmed-display">
+          已选择：
+          <span class="confirmed-label">{{ confirmedRouteLabel }}</span>
+          <span class="algo-tag" :class="methodMeta.ga ? 'ga' : 'brute'">
+            {{ methodMeta.ga ? 'GA 遗传算法' : '暴力枚举' }}
+          </span>
+        </div>
+        <div v-else class="selection-hint">请从上方选择工艺方法</div>
+        <div class="selection-actions">
+          <el-button @click="resetRoute">重置</el-button>
+          <el-button @click="showHistory = !showHistory">查看历史</el-button>
+        </div>
+      </div>
+
+      <!-- 历史记录 -->
+      <div v-if="showHistory" class="history-box">
+        <div v-if="!history.length" class="history-empty">暂无历史工艺路线</div>
+        <div v-else>
+          <div
+            v-for="(h, i) in history"
+            :key="i"
+            class="history-item"
+            @click="loadHistory(h)"
+          >
+            {{ i + 1 }}. {{ h.label }}
+            <span class="history-algo" :class="getHistoryAlgoClass(h)">
+              {{ getHistoryAlgoLabel(h) }}
+            </span>
+            <span class="history-time">{{ h.time }}</span>
           </div>
         </div>
       </div>
@@ -134,11 +185,11 @@
       <div class="fallback-buttons" v-if="showFallbackButtons">
         <el-button
           v-if="showFallback1"
-          @click="startOptimization('普通抽+TP抽+Taper+扩口')"
+          @click="startOptimization('normal+tp+taper+flaring')"
         >选择补充方案</el-button>
         <el-button
           v-if="showFallback2"
-          @click="startOptimization('加长Taper+TP抽+扩口')"
+          @click="startOptimization('tp+taper+flaring-extended')"
         >选择补充方案2</el-button>
       </div>
     </el-card>
@@ -335,24 +386,85 @@ const props = defineProps({
   sessionId: { type: String, default: '' },
 })
 
-const PROCESS_STEPS = [
-  { key: 'normal', label: '普通抽' },
-  { key: 'tp', label: 'TP抽' },
-  { key: 'taper', label: 'Taper' },
-  { key: 'flaring', label: '扩口' },
+// 工艺方法定义（按算法分组，与后端 _PP_METHODS 对应）
+const ALL_METHODS = [
+  // ---- GA 遗传算法组 ----
+  {
+    key: 'tp+taper+flaring',
+    label: 'Taper+TP抽+扩口',
+    algo: 'ga',
+    steps: ['扩口', 'TP抽', 'Taper'],
+    condition: '形线长度 ≥ 300mm',
+  },
+  {
+    key: 'normal+tp+taper+flaring',
+    label: '普通抽+TP抽+Taper+扩口',
+    algo: 'ga',
+    steps: ['普通抽', 'TP抽', 'Taper', '扩口'],
+    condition: '通用兜底方案',
+  },
+  {
+    key: 'tp+taper+flaring',   // 加长Taper 与基本型 key 相同但参数不同，这里合并展示
+    label: '加长Taper+TP抽+扩口',
+    algo: 'ga',
+    steps: ['扩口', 'TP抽', 'Taper'],
+    condition: 'Taper 段加长（可调）',
+  },
+  // ---- 暴力枚举组 ----
+  {
+    key: 'tp',
+    label: '仅TP抽',
+    algo: 'brute',
+    steps: ['TP抽'],
+    condition: '形线 < 150mm，变化率 < 30%',
+  },
+  {
+    key: 'normal+tp',
+    label: '普通抽+TP抽',
+    algo: 'brute',
+    steps: ['普通抽', 'TP抽'],
+    condition: '形线 < 150mm，变化率 < 30%',
+  },
+  {
+    key: 'normal+flaring',
+    label: '普通抽+扩口',
+    algo: 'brute',
+    steps: ['普通抽', '扩口'],
+    condition: '形线 < 150mm，变化率 ≥ 30%',
+  },
+  {
+    key: 'tp+flaring',
+    label: 'TP抽+扩口',
+    algo: 'brute',
+    steps: ['TP抽', '扩口'],
+    condition: '150mm ≤ 形线 < 300mm',
+  },
+  {
+    key: 'normal+taper+flaring',
+    label: '普通抽+Taper+扩口',
+    algo: 'brute',
+    steps: ['普通抽', 'Taper', '扩口'],
+    condition: '150mm ≤ 形线 < 300mm',
+  },
+  {
+    key: 'normal+taper',
+    label: '普通抽+Taper',
+    algo: 'brute',
+    steps: ['普通抽', 'Taper'],
+    condition: '特殊定制',
+  },
 ]
-const PROCESS_ORDER = ['normal', 'tp', 'taper', 'flaring']
 
+// 工艺方法元数据
 const METHOD_META = {
-  'Taper+TP抽+扩口': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2'] },
-  '普通抽+TP抽+Taper+扩口': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2'] },
-  '加长Taper+TP抽+扩口': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2', 'D20'] },
-  '仅TP抽': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
-  '普通抽+TP抽': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
-  '普通抽+扩口': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
-  'TP抽+扩口': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
-  '普通抽+Taper+扩口': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
-  '普通抽+Taper': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
+  'tp+taper+flaring': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2'] },
+  'normal+tp+taper+flaring': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2'] },
+  'tp': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
+  'normal+tp': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
+  'normal+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
+  'tp+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
+  'normal+taper+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
+  'normal+taper': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
 }
 
 const PROCESS_KEY_TO_METHOD = {
@@ -367,23 +479,88 @@ const PROCESS_KEY_TO_METHOD = {
 }
 
 const METHOD_TO_PROCESS = {
-  '仅TP抽': ['tp'],
-  '普通抽+TP抽': ['normal', 'tp'],
-  '普通抽+扩口': ['normal', 'flaring'],
-  'TP抽+扩口': ['tp', 'flaring'],
-  '普通抽+Taper': ['normal', 'taper'],
-  '普通抽+Taper+扩口': ['normal', 'taper', 'flaring'],
-  'Taper+TP抽+扩口': ['tp', 'taper', 'flaring'],
-  '普通抽+TP抽+Taper+扩口': ['normal', 'tp', 'taper', 'flaring'],
-  '加长Taper+TP抽+扩口': ['tp', 'taper', 'flaring'],
+  'tp': ['tp'],
+  'normal+tp': ['normal', 'tp'],
+  'normal+flaring': ['normal', 'flaring'],
+  'tp+flaring': ['tp', 'flaring'],
+  'normal+taper': ['normal', 'taper'],
+  'normal+taper+flaring': ['normal', 'taper', 'flaring'],
+  'tp+taper+flaring': ['tp', 'taper', 'flaring'],
+  'normal+tp+taper+flaring': ['normal', 'tp', 'taper', 'flaring'],
 }
 
-// 路线选择状态
-const draftSteps = ref([])           // 用户点选但未确认
-const confirmedSteps = ref([])       // 已确认的步骤
-const confirmedMethod = ref('')      // 已确认对应的工艺链路
+// 后端期望中文标签，前端统一用英文 key 存储
+const ENGLISH_TO_CHINESE = {
+  'tp': '仅TP抽',
+  'normal+tp': '普通抽+TP抽',
+  'normal+flaring': '普通抽+扩口',
+  'tp+flaring': 'TP抽+扩口',
+  'normal+taper': '普通抽+Taper',
+  'normal+taper+flaring': '普通抽+Taper+扩口',
+  'tp+taper+flaring': 'Taper+TP抽+扩口',
+  'normal+tp+taper+flaring': '普通抽+TP抽+Taper+扩口',
+}
+function toBackendMethod(key) {
+  return ENGLISH_TO_CHINESE[key] || key
+}
+
+// 去重（加长Taper 与基本型合并）
+const METHOD_MAP = {}
+for (const m of ALL_METHODS) {
+  if (!METHOD_MAP[m.key]) {
+    METHOD_MAP[m.key] = { ...m }
+  }
+}
+const GA_METHOD_KEYS = new Set(['tp+taper+flaring', 'normal+tp+taper+flaring'])
+const gaMethods = computed(() =>
+  Object.values(METHOD_MAP).filter(m => m.algo === 'ga')
+)
+const bruteMethods = computed(() =>
+  Object.values(METHOD_MAP).filter(m => m.algo === 'brute')
+)
+
+// 判断某方法是否可行（来自推荐接口的 feasible 标记）
+function isMethodFeasible(key) {
+  const opts = recommendInfo.value?.all_options || []
+  const found = opts.find(o => o.method === key)
+  return found ? found.feasible !== false : true
+}
+
+// 选中工艺方法
+function selectMethod(key) {
+  console.log('[selectMethod] ENTER key=', key)
+  console.log('[selectMethod] METHOD_META keys=', Object.keys(METHOD_META))
+  const meta = METHOD_META[key]
+  console.log('[selectMethod] meta=', meta)
+  if (!meta) {
+    console.error('[selectMethod] 未找到 METHOD_META[key]:', key)
+    ElMessage.warning(`未支持的工艺方法：${key}`)
+    return
+  }
+  confirmedMethod.value = key
+  confirmedSteps.value = METHOD_TO_PROCESS[key] || []
+  resetOptimizationState()
+  pushHistory({ key, label: PROCESS_KEY_TO_METHOD[key] || key })
+  console.log('[selectMethod] confirmedMethod set to:', confirmedMethod.value)
+  ElMessage.success(`已选择：${PROCESS_KEY_TO_METHOD[key] || key}`)
+}
+
+// 路线选择状态（draftSteps 仅保留，不再作为主要选择方式）
+const draftSteps = ref([])
+const confirmedSteps = ref([])
+const confirmedMethod = ref('')
 const showHistory = ref(false)
 const history = ref([])
+
+// 历史记录工具函数
+function getHistoryAlgoLabel(h) {
+  const meta = METHOD_META[h.key || h.label]
+  return meta?.ga ? 'GA' : '枚举'
+}
+function getHistoryAlgoClass(h) {
+  const meta = METHOD_META[h.key || h.label]
+  return meta?.ga ? 'ga' : 'brute'
+}
 
 // 优化相关状态
 const optimizing = ref(false)
@@ -441,7 +618,10 @@ function evalType(level) {
 const methodMeta = computed(() => (
   METHOD_META[confirmedMethod.value] || { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 0.74, editable: [] }
 ))
-const confirmedRouteLabel = computed(() => confirmedMethod.value || '-')
+const confirmedRouteLabel = computed(() => {
+  if (!confirmedMethod.value) return '-'
+  return PROCESS_KEY_TO_METHOD[confirmedMethod.value] || confirmedMethod.value
+})
 const feasibleThreshold = computed(() => Number(methodMeta.value.threshold || 0.74))
 const displayIsFeasible = computed(() => solutions.value.some(s => Number(s?.fitness || 0) >= feasibleThreshold.value - 1e-6))
 const editableKeys = computed(() => methodMeta.value.editable || [])
@@ -452,10 +632,10 @@ const selectedSolution = computed(() => {
 })
 
 const showFallback1 = computed(() => (
-  confirmedMethod.value === 'Taper+TP抽+扩口' && solutions.value.length > 0 && !displayIsFeasible.value
+  confirmedMethod.value === 'tp+taper+flaring' && solutions.value.length > 0 && !displayIsFeasible.value
 ))
 const showFallback2 = computed(() => (
-  confirmedMethod.value === '普通抽+TP抽+Taper+扩口' && solutions.value.length > 0 && !displayIsFeasible.value
+  confirmedMethod.value === 'normal+tp+taper+flaring' && solutions.value.length > 0 && !displayIsFeasible.value
 ))
 const showFallbackButtons = computed(() => showFallback1.value || showFallback2.value)
 
@@ -478,38 +658,6 @@ const fitnessChart = computed(() => {
   }
 })
 
-function toggleStep(key) {
-  const idx = draftSteps.value.indexOf(key)
-  if (idx >= 0) draftSteps.value.splice(idx, 1)
-  else draftSteps.value.push(key)
-}
-
-function normalizeProcessKey(steps) {
-  return PROCESS_ORDER.filter(k => (steps || []).includes(k)).join('+')
-}
-
-function confirmRoute() {
-  if (!draftSteps.value.length) {
-    ElMessage.warning('请先选择至少一个工艺步骤')
-    return
-  }
-  const key = normalizeProcessKey(draftSteps.value)
-  const method = PROCESS_KEY_TO_METHOD[key] || ''
-  confirmedSteps.value = [...draftSteps.value].sort(
-    (a, b) => PROCESS_ORDER.indexOf(a) - PROCESS_ORDER.indexOf(b)
-  )
-  confirmedMethod.value = method
-  if (!method) {
-    ElMessage.warning('当前组合暂不支持，请重新选择')
-    return
-  }
-  // 清空之前的优化结果
-  resetOptimizationState()
-  // 记录到历史
-  pushHistory(method)
-  ElMessage.success(`已确认工艺路线：${method}`)
-}
-
 function resetRoute() {
   draftSteps.value = []
   confirmedSteps.value = []
@@ -520,15 +668,16 @@ function resetRoute() {
 function pushHistory(method) {
   const now = new Date()
   const time = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}`
-  const item = { label: method, steps: METHOD_TO_PROCESS[method] || [], time }
-  // 去重：相同 label 提到最前
-  history.value = [item, ...history.value.filter(h => h.label !== method)].slice(0, 10)
+  const key = typeof method === 'string' ? method : method.key
+  const label = typeof method === 'string' ? (PROCESS_KEY_TO_METHOD[method] || method) : method.label
+  const item = { key, label, steps: METHOD_TO_PROCESS[key] || [], time }
+  history.value = [item, ...history.value.filter(h => h.key !== key)].slice(0, 10)
 }
 
 function loadHistory(h) {
-  draftSteps.value = [...h.steps]
-  confirmedSteps.value = [...h.steps]
-  confirmedMethod.value = h.label
+  confirmedMethod.value = h.key || h.label
+  confirmedSteps.value = [...(h.steps || [])]
+  resetOptimizationState()
   showHistory.value = false
 }
 
@@ -552,19 +701,44 @@ async function loadRecommend() {
     if (res.data.success) {
       recommendInfo.value = res.data
       recommendedMethod.value = res.data.recommended || ''
+    } else {
+      console.warn('[推荐] 接口返回失败:', res.data.message)
+      recommendInfo.value = null
     }
-  } catch {}
+  } catch (e) {
+    console.error('[推荐] 请求失败:', e)
+    recommendInfo.value = null
+  }
 }
 
+// 保留旧函数兼容性（历史记录可能还在用）
+function toggleStep(key) {
+  const idx = draftSteps.value.indexOf(key)
+  if (idx >= 0) draftSteps.value.splice(idx, 1)
+  else draftSteps.value.push(key)
+}
+function normalizeProcessKey(steps) {
+  const PROCESS_ORDER = ['normal', 'tp', 'taper', 'flaring']
+  return PROCESS_ORDER.filter(k => (steps || []).includes(k)).join('+')
+}
+function confirmRoute() {
+  const key = normalizeProcessKey(draftSteps.value)
+  const label = PROCESS_KEY_TO_METHOD[key] || ''
+  if (!label) {
+    ElMessage.warning('当前组合暂不支持，请重新选择')
+    return
+  }
+  confirmedSteps.value = [...draftSteps.value].sort(
+    (a, b) => normalizeProcessKey([a, b]) ? 0 : 0
+  )
+  confirmedMethod.value = key
+  resetOptimizationState()
+  pushHistory({ key, label })
+  ElMessage.success(`已确认工艺路线：${label}`)
+}
 function applyRecommend() {
   if (!recommendedMethod.value) return
-  const steps = METHOD_TO_PROCESS[recommendedMethod.value] || []
-  draftSteps.value = [...steps]
-  confirmedSteps.value = [...steps]
-  confirmedMethod.value = recommendedMethod.value
-  resetOptimizationState()
-  pushHistory(recommendedMethod.value)
-  ElMessage.success(`已应用推荐工艺：${recommendedMethod.value}`)
+  selectMethod(recommendedMethod.value)
 }
 
 function hasKey(obj, key) {
@@ -623,6 +797,7 @@ async function startOptimization(forceMethod = '') {
     ElMessage.warning('请先确认工艺路线')
     return
   }
+  const activeMethod = forceMethod || confirmedMethod.value
   if (forceMethod && forceMethod !== confirmedMethod.value) {
     confirmedMethod.value = forceMethod
     confirmedSteps.value = METHOD_TO_PROCESS[forceMethod] || confirmedSteps.value
@@ -635,7 +810,7 @@ async function startOptimization(forceMethod = '') {
   try {
     const res = await ppApi.optimize({
       session_id: props.sessionId,
-      pp_method: method,
+      pp_method: toBackendMethod(activeMethod),
       population_size: 300,
       generations: 200,
       repetitions: 1,
@@ -712,7 +887,7 @@ async function applyRecalc() {
   try {
     const res = await ppApi.optimizeRecalc({
       session_id: props.sessionId,
-      pp_method: confirmedMethod.value,
+      pp_method: toBackendMethod(confirmedMethod.value),
       params: { ...editModel },
       d_precision: configForm.dPrecision,
       t_precision: configForm.tPrecision,
@@ -755,7 +930,7 @@ async function refreshPreview() {
     if (editing.value) Object.assign(merged, editModel)
     const res = await ppApi.designPreview({
       session_id: props.sessionId,
-      pp_method: confirmedMethod.value,
+      pp_method: toBackendMethod(confirmedMethod.value),
       taper_thick: taperThick.value,
       solution: merged,
     })
@@ -806,7 +981,7 @@ async function confirmSaveDesign() {
   try {
     const res = await ppApi.saveDesign({
       session_id: props.sessionId,
-      pp_method: confirmedMethod.value,
+      pp_method: toBackendMethod(confirmedMethod.value),
       display_name: displayName,
       vehicle_spec: vehicleSpec,
       tube_number: tubeNumber,
@@ -834,6 +1009,10 @@ watch(selectedSolutionIdx, () => {
 
 watch(() => solutions.value.length, (n) => {
   if (n > 0) refreshPreview()
+})
+
+onMounted(() => {
+  if (props.sessionId) loadRecommend()
 })
 
 watch(() => props.sessionId, (sid) => {
@@ -879,83 +1058,211 @@ watch(() => props.sessionId, (sid) => {
   color: #1f2329;
 }
 
-.step-buttons {
-  display: flex;
-  gap: 16px;
-  margin-bottom: 14px;
-  flex-wrap: wrap;
+/* 工艺方法选择 - 卡片式 */
+.method-group {
+  margin-bottom: 20px;
 }
-.step-button {
-  min-width: 150px;
-  padding: 12px 28px;
-  border: 1px solid #dcdfe6;
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.group-tag {
+  font-size: 13px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 4px;
+  letter-spacing: 0.5px;
+}
+.group-tag.ga {
+  background: #e6f0ff;
+  color: #1d5fd4;
+}
+.group-tag.brute {
+  background: #fff3e0;
+  color: #b35a00;
+}
+.group-desc {
+  font-size: 13px;
+  color: #909399;
+}
+
+.method-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.method-card {
+  border: 1.5px solid #e4e7ed;
   border-radius: 8px;
-  background: #fff;
-  color: #303133;
-  font-size: 15px;
+  padding: 12px 14px;
   cursor: pointer;
   transition: all 0.15s ease;
-  outline: none;
+  background: #fff;
 }
-.step-button:hover {
+.method-card:hover {
   border-color: #409EFF;
-  color: #409EFF;
+  box-shadow: 0 2px 8px rgba(64,158,255,0.12);
 }
-.step-button.active {
-  background: #409EFF;
+.method-card.selected {
   border-color: #409EFF;
+  background: #f0f7ff;
+  box-shadow: 0 2px 8px rgba(64,158,255,0.2);
+}
+.method-card.recommended .card-title {
+  color: #1d5fd4;
+}
+.method-card.infeasible {
+  opacity: 0.5;
+  cursor: default;
+}
+.method-card.infeasible:hover {
+  border-color: #e4e7ed;
+  box-shadow: none;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+}
+.rec-badge {
+  font-size: 11px;
+  background: #ff6b35;
   color: #fff;
-  box-shadow: 0 2px 6px rgba(64, 158, 255, 0.25);
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-weight: 700;
+}
+
+.card-steps {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.step-tag {
+  font-size: 12px;
+  background: #f0f2f5;
+  color: #606266;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.feasible-tag {
+  font-size: 12px;
+  color: #67c23a;
+  font-weight: 600;
+}
+.infeasible-tag {
+  font-size: 12px;
+  color: #909399;
+}
+.card-condition {
+  font-size: 11px;
+  color: #c0c4cc;
+}
+
+/* 选中栏 */
+.selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: #f5f7fa;
+  border-radius: 6px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.confirmed-display {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+}
+.confirmed-label {
+  font-weight: 700;
+  color: #303133;
+}
+.algo-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+.algo-tag.ga {
+  background: #e6f0ff;
+  color: #1d5fd4;
+}
+.algo-tag.brute {
+  background: #fff3e0;
+  color: #b35a00;
+}
+.selection-hint {
+  color: #909399;
+  font-size: 14px;
+}
+.selection-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.history-algo {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+.history-algo.ga {
+  background: #e6f0ff;
+  color: #1d5fd4;
+}
+.history-algo.brute {
+  background: #fff3e0;
+  color: #b35a00;
 }
 
 .route-actions {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 14px;
-  flex-wrap: wrap;
+  display: none;  /* 旧版按钮隐藏，改为卡片直接选择 */
 }
 
+.step-buttons {
+  display: none;  /* 旧版按钮隐藏 */
+}
+.step-button {
+  display: none;
+}
 .route-banner {
-  display: inline-block;
-  padding: 10px 14px;
-  background: #f0f9eb;
-  border: 1px solid #e1f3d8;
-  color: #67c23a;
-  border-radius: 6px;
-  margin-top: 4px;
+  display: none;
 }
-.route-banner.warn {
-  background: #fdf6ec;
-  border-color: #faecd8;
-  color: #e6a23c;
+.route-section {
+  margin: 0;
+}
+.section-subtitle {
+  display: none;
 }
 
-.history-box {
-  margin-top: 12px;
-  padding: 10px 14px;
-  background: #fafafa;
-  border: 1px dashed #dcdfe6;
-  border-radius: 6px;
-}
-.history-empty {
-  color: #909399;
-  font-size: 13px;
-}
-.history-item {
-  padding: 6px 0;
-  cursor: pointer;
-  color: #303133;
-}
-.history-item:hover {
-  color: #409EFF;
-}
-.history-time {
-  color: #909399;
-  font-size: 12px;
-  margin-left: 8px;
-}
-
-/* Recommend banner */
 .recommend-banner {
   display: flex;
   align-items: flex-start;
