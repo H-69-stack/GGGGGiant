@@ -99,16 +99,6 @@
           </el-table>
         </div>
 
-        <div v-if="profileReady" class="section">
-          <h4>3D模型预览</h4>
-          <div v-if="viz3dHtml" class="viz3d-container">
-            <iframe :srcdoc="viz3dHtml" class="viz3d-frame" sandbox="allow-scripts allow-same-origin" />
-          </div>
-          <el-button v-else type="info" size="small" :loading="loadingViz3d" @click="loadViz3d">
-            加载3D预览
-          </el-button>
-        </div>
-
         <div v-if="tubeParams.length > 0 && profileReady" class="section">
           <h4>参数设定</h4>
           <el-form-item label="TP过渡形线长度(mm)">
@@ -196,8 +186,6 @@ const loadingProfile = ref(false)
 const loadingCalc = ref(false)
 const loadingSave = ref(false)
 const loadingExport = ref(false)
-const viz3dHtml = ref('')
-const loadingViz3d = ref(false)
 
 function applyProfileResponse(data) {
   if (data.profile_ready && (data.line_data || []).length) {
@@ -211,7 +199,6 @@ function applyProfileResponse(data) {
       form.tpLength = Number(data.tp_length_suggested) || 25
     }
     if (data.session_id) sessionId.value = data.session_id
-    viz3dHtml.value = ''
     return true
   }
   profileReady.value = false
@@ -221,23 +208,6 @@ function applyProfileResponse(data) {
     ElMessage.warning(data.profile_error)
   }
   return false
-}
-
-async function loadViz3d() {
-  if (!sessionId.value) return
-  loadingViz3d.value = true
-  try {
-    const res = await axios.get(`/api/taper/viz-3d?session_id=${encodeURIComponent(sessionId.value)}`)
-    if (res.data.success) {
-      viz3dHtml.value = res.data.html
-    } else {
-      ElMessage.warning(res.data.message || '加载3D预览失败')
-    }
-  } catch (e) {
-    ElMessage.error('加载3D预览失败')
-  } finally {
-    loadingViz3d.value = false
-  }
 }
 
 onMounted(async () => {
@@ -271,7 +241,6 @@ function handleFileRemove() {
   tubeParams.value = []
   profileReady.value = false
   lineData.value = []
-  viz3dHtml.value = ''
 }
 
 async function handleStlChange(file) {
@@ -325,7 +294,6 @@ async function handleLoad() {
       } else {
         profileReady.value = false
         lineData.value = []
-        viz3dHtml.value = ''
       }
       ElMessage.success('管件参数加载成功')
     } else {
@@ -431,16 +399,4 @@ async function handleExport() {
 .section { margin: 20px 0; }
 .section h4 { margin-bottom: 12px; color: var(--primary-color); }
 .card-header { display: flex; justify-content: space-between; align-items: center; }
-.viz3d-container {
-  border: 1px solid var(--el-border-color);
-  border-radius: 4px;
-  overflow: hidden;
-  background: #fafafa;
-}
-.viz3d-frame {
-  width: 100%;
-  height: 400px;
-  border: none;
-  display: block;
-}
 </style>

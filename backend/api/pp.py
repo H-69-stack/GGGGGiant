@@ -331,11 +331,15 @@ def upload():
             sections_full = session_results.get('sections_full', [])
             wt_data = []
             for sf in sections_full:
-                wt_data.append({
+                entry = {
                     '中心线长度(mm)': sf.get('cumulative_length', 0),
                     '外径周长(mm)': sf.get('perimeter', 0),
                     '壁厚(mm)': sf.get('wall_thickness'),
-                })
+                }
+                if sf.get('x_length') is not None:
+                    entry['x_length'] = sf['x_length']
+                    entry['y_length'] = sf['y_length']
+                wt_data.append(entry)
             session_results['wall_thickness_data'] = wt_data
             session_results['centerline_perimeter_data'] = wt_data
 
@@ -1242,6 +1246,27 @@ def run_optimize():
     t_precision = data.get('t_precision', 1)
     l_precision = data.get('l_precision', 0)
 
+    # Coerce numeric params: handle Vue3 reactive proxy objects, nested dicts, etc.
+    def _num(val, default):
+        if isinstance(val, (int, float)):
+            return val
+        if isinstance(val, dict):
+            return default
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+    population_size = _num(population_size, 300)
+    generations = _num(generations, 200)
+    repetitions = _num(repetitions, 1)
+    add1 = _num(add1, 10)
+    add2 = _num(add2, 10)
+    add3 = _num(add3, 0)
+    d_precision = _num(d_precision, 1)   # default 1 (小数点后1位)
+    t_precision = _num(t_precision, 1)
+    l_precision = _num(l_precision, 0)
+
     if not session_id:
         return jsonify({'success': False, 'message': '缺少session_id'}), 400
 
@@ -1341,7 +1366,25 @@ def optimize_status():
         task = _opt_tasks.get(task_id)
     if not task:
         return jsonify({'success': False, 'message': '任务不存在'}), 404
-    return jsonify({'success': True, 'progress': task['progress']})
+    return jsonify({'success': True, 'progress': _sanitize_for_json(task['progress'])})
+
+
+def _sanitize_for_json(obj):
+    """递归将所有 numpy 类型转换为 Python 原生类型，避免 jsonify 序列化失败。"""
+    import numpy as np
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return [_sanitize_for_json(x) for x in obj.tolist()]
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(x) for x in obj]
+    return obj
 
 
 @pp_bp.route('/optimize-result', methods=['GET'])
@@ -1357,7 +1400,7 @@ def optimize_result():
     if not task.get('result'):
         return jsonify({'success': False, 'message': '优化尚未完成'}), 400
 
-    result = task['result']
+    result = _sanitize_for_json(task['result'])
     return jsonify({'success': True, 'result': result})
 
 
@@ -1401,16 +1444,30 @@ def optimize_recalc():
         ),
         'volume': volume,
     }
+    def _n(val, default):
+        if isinstance(val, (int, float)):
+            return int(val)
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+    d_precision = _n(data.get('d_precision'), 1)
+    t_precision = _n(data.get('t_precision'), 1)
+    l_precision = _n(data.get('l_precision'), 0)
+    add1_val = _n(data.get('add1'), 10)
+    add2_val = _n(data.get('add2'), 10)
+    add3_val = _n(data.get('add3'), 0)
     recalc = recalc_solution_by_method(
         analysis_input,
         pp_method=pp_method,
         params=params,
-        d_precision=int(data.get('d_precision', 0) or 0),
-        t_precision=int(data.get('t_precision', 1) or 1),
-        l_precision=int(data.get('l_precision', 0) or 0),
-        add1=float(data.get('add1', 10) or 10),
-        add2=float(data.get('add2', 10) or 10),
-        add3=float(data.get('add3', 0) or 0),
+        d_precision=d_precision,
+        t_precision=t_precision,
+        l_precision=l_precision,
+        add1=float(add1_val),
+        add2=float(add2_val),
+        add3=float(add3_val),
     )
     if not recalc.get('success'):
         return jsonify({'success': False, 'message': recalc.get('error', '重算失败')}), 400

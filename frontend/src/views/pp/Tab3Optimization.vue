@@ -86,6 +86,35 @@
         </div>
       </div>
 
+      <!-- 自由组合工艺组 -->
+      <div class="method-group">
+        <div class="group-header">
+          <span class="group-tag custom">自由组合</span>
+          <span class="group-desc">手动选择工艺步骤，组合任意工艺路线</span>
+        </div>
+        <div class="custom-steps-grid">
+          <div class="custom-steps-row">
+            <span class="step-option" :class="{ active: freeSteps.includes('normal') }" @click="toggleFreeStep('normal')">普通抽</span>
+            <span class="step-connector" v-if="freeSteps.length > 0">&rarr;</span>
+            <span class="step-option" :class="{ active: freeSteps.includes('tp') }" @click="toggleFreeStep('tp')">TP抽</span>
+            <span class="step-connector" v-if="freeSteps.length > 0">&rarr;</span>
+            <span class="step-option" :class="{ active: freeSteps.includes('taper') }" @click="toggleFreeStep('taper')">Taper</span>
+            <span class="step-connector" v-if="freeSteps.length > 0">&rarr;</span>
+            <span class="step-option" :class="{ active: freeSteps.includes('flaring') }" @click="toggleFreeStep('flaring')">扩口</span>
+          </div>
+          <div class="custom-preview" v-if="freeSteps.length > 0">
+            当前组合预览：<span class="preview-text">{{ freeStepsLabel }}</span>
+            <span class="algo-tag" :class="freeStepsAlgoClass">{{ freeStepsAlgoLabel }}</span>
+          </div>
+          <div class="custom-actions">
+            <el-button type="primary" size="small" @click="confirmFreeRoute" :disabled="freeSteps.length === 0">
+              确认此组合
+            </el-button>
+            <el-button size="small" @click="freeSteps = []">重置</el-button>
+          </div>
+        </div>
+      </div>
+
       <!-- 当前已选工艺 + 操作 -->
       <div class="selection-bar">
         <div v-if="confirmedMethod" class="confirmed-display">
@@ -546,6 +575,7 @@ function selectMethod(key) {
 }
 
 // 路线选择状态（draftSteps 仅保留，不再作为主要选择方式）
+const freeSteps = ref([])
 const draftSteps = ref([])
 const confirmedSteps = ref([])
 const confirmedMethod = ref('')
@@ -578,7 +608,7 @@ const editing = ref(false)
 const editModel = reactive({})
 
 const configForm = reactive({
-  dPrecision: 0,
+  dPrecision: 1,
   tPrecision: 1,
   lPrecision: 0,
   add1: 10,
@@ -638,6 +668,55 @@ const showFallback2 = computed(() => (
   confirmedMethod.value === 'normal+tp+taper+flaring' && solutions.value.length > 0 && !displayIsFeasible.value
 ))
 const showFallbackButtons = computed(() => showFallback1.value || showFallback2.value)
+
+// 自由组合相关
+const PROCESS_ORDER = ['normal', 'tp', 'taper', 'flaring']
+const PROCESS_NAMES = { normal: '普通抽', tp: 'TP抽', taper: 'Taper', flaring: '扩口' }
+
+const freeStepsLabel = computed(() => {
+  return freeSteps.value.map(k => PROCESS_NAMES[k] || k).join(' + ')
+})
+const freeStepsKey = computed(() => freeSteps.value.join('+'))
+const freeStepsAlgoLabel = computed(() => {
+  const key = freeStepsKey.value
+  const meta = METHOD_META[key]
+  return meta?.ga ? 'GA 遗传算法' : '暴力枚举'
+})
+const freeStepsAlgoClass = computed(() => {
+  const key = freeStepsKey.value
+  const meta = METHOD_META[key]
+  return meta?.ga ? 'ga' : 'brute'
+})
+
+function toggleFreeStep(key) {
+  const idx = freeSteps.value.indexOf(key)
+  if (idx >= 0) {
+    freeSteps.value.splice(idx, 1)
+  } else {
+    // 按标准顺序插入
+    const order = PROCESS_ORDER.indexOf(key)
+    let insertBefore = freeSteps.value.find(k => PROCESS_ORDER.indexOf(k) > order)
+    if (insertBefore) {
+      freeSteps.value.splice(freeSteps.value.indexOf(insertBefore), 0, key)
+    } else {
+      freeSteps.value.push(key)
+    }
+  }
+}
+
+function confirmFreeRoute() {
+  const key = freeStepsKey.value
+  const meta = METHOD_META[key]
+  if (!meta) {
+    ElMessage.warning('当前工艺组合暂不支持')
+    return
+  }
+  confirmedMethod.value = key
+  confirmedSteps.value = [...freeSteps.value]
+  resetOptimizationState()
+  pushHistory({ key, label: PROCESS_KEY_TO_METHOD[key] || freeStepsLabel.value })
+  ElMessage.success(`已确认工艺路线：${freeStepsLabel.value}`)
+}
 
 const fitnessChart = computed(() => {
   const best = fitnessHistory.value.best || []
@@ -814,12 +893,12 @@ async function startOptimization(forceMethod = '') {
       population_size: 300,
       generations: 200,
       repetitions: 1,
-      d_precision: configForm.dPrecision,
-      t_precision: configForm.tPrecision,
-      l_precision: configForm.lPrecision,
-      add1: configForm.add1,
-      add2: configForm.add2,
-      add3: configForm.add3,
+      d_precision: Number(configForm.dPrecision),
+      t_precision: Number(configForm.tPrecision),
+      l_precision: Number(configForm.lPrecision),
+      add1: Number(configForm.add1),
+      add2: Number(configForm.add2),
+      add3: Number(configForm.add3),
     })
     if (!res.data.success) {
       ElMessage.error(res.data.message || '优化启动失败')
@@ -836,7 +915,7 @@ async function startOptimization(forceMethod = '') {
 
 async function pollOptimizeStatus() {
   if (!taskId.value) return
-  const poll = async () => {
+  const poll = async (retryLeft = 2) => {
     try {
       const res = await ppApi.optimizeStatus(taskId.value)
       if (!res.data.success) return
@@ -872,13 +951,21 @@ async function pollOptimizeStatus() {
         }
         return
       }
-      setTimeout(poll, 1000)
+      setTimeout(() => poll(2), 1000)
     } catch (e) {
+      // 常见：后端线程刚创建任务/短暂卡顿/网络抖动导致 status 404/timeout。
+      // 给少量重试，并把真实错误信息展示出来，避免“偶发且无法定位”。
+      const status = e?.response?.status
+      const msg = e?.response?.data?.message || e?.message || '轮询优化状态失败'
+      if (retryLeft > 0) {
+        setTimeout(() => poll(retryLeft - 1), 800)
+        return
+      }
       optimizing.value = false
-      ElMessage.error('轮询优化状态失败')
+      ElMessage.error(status ? `轮询优化状态失败(${status})：${msg}` : `轮询优化状态失败：${msg}`)
     }
   }
-  setTimeout(poll, 1000)
+  setTimeout(() => poll(2), 1000)
 }
 
 async function applyRecalc() {
@@ -889,12 +976,12 @@ async function applyRecalc() {
       session_id: props.sessionId,
       pp_method: toBackendMethod(confirmedMethod.value),
       params: { ...editModel },
-      d_precision: configForm.dPrecision,
-      t_precision: configForm.tPrecision,
-      l_precision: configForm.lPrecision,
-      add1: configForm.add1,
-      add2: configForm.add2,
-      add3: configForm.add3,
+      d_precision: Number(configForm.dPrecision),
+      t_precision: Number(configForm.tPrecision),
+      l_precision: Number(configForm.lPrecision),
+      add1: Number(configForm.add1),
+      add2: Number(configForm.add2),
+      add3: Number(configForm.add3),
     })
     if (!res.data.success) {
       ElMessage.error(res.data.message || '重算失败')
@@ -1082,6 +1169,10 @@ watch(() => props.sessionId, (sid) => {
 .group-tag.brute {
   background: #fff3e0;
   color: #b35a00;
+}
+.group-tag.custom {
+  background: #f0f9e8;
+  color: #3d6b1e;
 }
 .group-desc {
   font-size: 13px;
@@ -1444,5 +1535,68 @@ watch(() => props.sessionId, (sid) => {
   gap: 12px;
   align-items: center;
   justify-content: flex-end;
+}
+
+/* 自由组合 */
+.custom-steps-grid {
+  background: #f5f9ff;
+  border: 1px dashed #bfd9f8;
+  border-radius: 8px;
+  padding: 16px 20px;
+}
+.custom-steps-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.step-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 72px;
+  padding: 6px 14px;
+  border: 2px solid #d9d9d9;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: #606266;
+  background: #fff;
+  transition: all 0.15s;
+  user-select: none;
+}
+.step-option:hover {
+  border-color: #409EFF;
+  color: #409EFF;
+  background: #ecf5ff;
+}
+.step-option.active {
+  border-color: #409EFF;
+  color: #fff;
+  background: #409EFF;
+  font-weight: 600;
+}
+.step-connector {
+  color: #c0c4cc;
+  font-size: 16px;
+  user-select: none;
+}
+.custom-preview {
+  font-size: 13px;
+  color: #606266;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.preview-text {
+  font-weight: 600;
+  color: #303133;
+}
+.custom-actions {
+  display: flex;
+  gap: 8px;
 }
 </style>

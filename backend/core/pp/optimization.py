@@ -132,17 +132,21 @@ class GeneticAlgorithm:
             top_solutions.append(top_solutions[0].copy() if top_solutions else {})
 
         # Ensure diversity — same as old code
-        if len(top_solutions) >= 2 and self._are_similar(top_solutions[0], top_solutions[1]):
-            top_solutions[1] = self._create_variant(top_solutions[0], 0.1)
-            top_solutions[1]['fitness'] = self.fitness_func(top_solutions[1])
+        if len(top_solutions) >= 2 and self._are_similar(top_solutions[0].get('individual', top_solutions[0]),
+                                                           top_solutions[1].get('individual', top_solutions[1])):
+            raw_ind = top_solutions[0].get('individual', top_solutions[0])
+            varied_ind = self._create_variant(raw_ind, 0.1)
+            varied_ind['fitness'] = self.fitness_func(varied_ind)
+            top_solutions[1] = varied_ind
 
+        # numpy 类型全部转成 Python 原生类型，避免 JSON 序列化失败
         result = {
             'best_solution': self.best_solution,
-            'best_fitness': self.best_fitness,
+            'best_fitness': float(self.best_fitness) if self.best_fitness is not None else 0.0,
             'all_solutions': top_solutions,
-            'best_fitnesses': his_best_fitness,
-            'avg_fitnesses': his_avg_fitness,
-            'computation_time': round(time.time() - start_time, 2)
+            'best_fitnesses': [float(x) for x in his_best_fitness],
+            'avg_fitnesses': [float(x) for x in his_avg_fitness],
+            'computation_time': round(time.time() - start_time, 2),
         }
 
         if progress_callback:
@@ -168,13 +172,17 @@ class GeneticAlgorithm:
         alpha = random.random()
         c1, c2 = {}, {}
         keys = [k for k in p1.keys() if k in p2]
-        if random.random() < 0.5:
-            for key in keys:
-                c1[key] = alpha * p1[key] + (1 - alpha) * p2[key]
-                c2[key] = (1 - alpha) * p1[key] + alpha * p2[key]
-        else:
-            c1 = p1.copy()
-            c2 = p2.copy()
+        for key in keys:
+            v1, v2 = p1[key], p2[key]
+            # 防御：跳过非数值字段，避免交叉时把 dict 类型的字段（如 area_change_rate）混入
+            if not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+                continue
+            if random.random() < 0.5:
+                c1[key] = alpha * v1 + (1 - alpha) * v2
+                c2[key] = (1 - alpha) * v1 + alpha * v2
+            else:
+                c1[key] = v1
+                c2[key] = v2
         return c1, c2
 
     def _mutation(self, individual):
@@ -182,15 +190,23 @@ class GeneticAlgorithm:
         if random.random() < self.mutation_rate:
             keys = list(new_ind.keys())
             for key in keys:
+                val = new_ind[key]
+                # 防御：只对数值字段做变异
+                if not isinstance(val, (int, float)):
+                    continue
                 if random.random() < self.mutation_rate:
-                    new_ind[key] *= random.uniform(0.9, 1.1)
+                    new_ind[key] = val * random.uniform(0.9, 1.1)
         return new_ind
 
     def _are_similar(self, ind1, ind2, threshold=0.05):
         for key in ind1:
             if key in ind2:
-                denom = max(abs(ind1[key]), abs(ind2[key])) + 1e-6
-                if abs(ind1[key] - ind2[key]) / denom > threshold:
+                v1, v2 = ind1[key], ind2[key]
+                # 防御：跳过非数值字段
+                if not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+                    continue
+                denom = max(abs(v1), abs(v2)) + 1e-6
+                if abs(v1 - v2) / denom > threshold:
                     return False
         return True
 
@@ -199,8 +215,12 @@ class GeneticAlgorithm:
             return self.create_variant_func(individual, factor)
         variant = individual.copy()
         for key in variant:
+            val = variant[key]
+            # 防御：只对数值字段做扰动
+            if not isinstance(val, (int, float)):
+                continue
             if random.random() < 0.8:
-                variant[key] += random.uniform(-factor, factor) * individual[key]
+                variant[key] = val + random.uniform(-factor, factor) * val
         return variant
 
 
@@ -263,7 +283,7 @@ class ProcessOptimizer:
     """管件成型工艺参数优化器 — GA-based optimizer for tube forming parameters."""
 
     def __init__(self, analysis_results: Dict[str, Any],
-                 d_precision=0, t_precision=1, l_precision=0, add1=10, add2=10):
+                 d_precision=1, t_precision=1, l_precision=0, add1=10, add2=10):
         self.analysis_results = analysis_results
 
         wt_data = analysis_results.get('wall_thickness_data', [])
@@ -374,8 +394,12 @@ class ProcessOptimizer:
         return float(L0)
 
     def _calculate_fitness(self, individual):
-        D0 = round(individual['D0'], self.d_precision)
-        D2 = individual['D2']
+        # 防御：确保所有参与运算的字段都是数值，避免 abs(dict) / '-' 等运行时错误。
+        try:
+            D0 = round(float(individual.get('D0', 0)), self.d_precision)
+            D2 = float(individual.get('D2', 0))
+        except (TypeError, ValueError):
+            return -10
         T0 = 0
         L4 = self.L4
 
@@ -526,9 +550,9 @@ class ProcessOptimizer:
             return {
                 'status': 'warning',
                 'solutions': [self._format_solution(default, f, 1)],
-                'best_fitness': f,
-                'fitness_history': {'best': [f], 'average': [f]},
-                'computation_time': 0,
+                'best_fitness': float(f),
+                'fitness_history': {'best': [float(f)], 'average': [float(f)]},
+                'computation_time': 0.0,
                 'is_feasible': False,
             }
 
@@ -545,16 +569,28 @@ class ProcessOptimizer:
             f = self._calculate_fitness(default)
             solutions = [self._format_solution(default, f, 1)]
 
+        # 把 fitness_history 里的 numpy float / bool 全部转成原生 Python 类型
+        best_hist = ga_result.get('best_fitnesses', [])
+        avg_hist = ga_result.get('avg_fitnesses', [])
+        try:
+            best_hist = [float(x) for x in best_hist]
+        except Exception:
+            best_hist = []
+        try:
+            avg_hist = [float(x) for x in avg_hist]
+        except Exception:
+            avg_hist = []
+
         return {
             'status': 'success',
             'solutions': solutions,
-            'best_fitness': ga_result.get('best_fitness', 0),
+            'best_fitness': float(ga_result.get('best_fitness', 0)),
             'fitness_history': {
-                'best': ga_result.get('best_fitnesses', []),
-                'average': ga_result.get('avg_fitnesses', []),
+                'best': best_hist,
+                'average': avg_hist,
             },
-            'computation_time': ga_result.get('computation_time', 0),
-            'is_feasible': ga_result.get('is_feasible', False),
+            'computation_time': float(ga_result.get('computation_time', 0)),
+            'is_feasible': bool(ga_result.get('is_feasible', False)),
         }
 
 
@@ -566,7 +602,7 @@ def optimize_process_parameters(analysis_results: Dict[str, Any],
                                 progress_callback=None,
                                 population_size=300, generations=200,
                                 repetitions=1,
-                                d_precision=0, t_precision=1, l_precision=0,
+                                d_precision=1, t_precision=1, l_precision=0,
                                 add1=10, add2=10) -> Dict[str, Any]:
     try:
         optimizer = ProcessOptimizer(
@@ -744,7 +780,7 @@ def _run_ga_method(
     population_size=300,
     generations=200,
     repetitions=1,
-    d_precision=0,
+    d_precision=1,
     t_precision=1,
     l_precision=0,
     add1=10,
@@ -802,7 +838,7 @@ def optimize_process_parameters_by_method(
     population_size=300,
     generations=200,
     repetitions=1,
-    d_precision=0,
+    d_precision=1,
     t_precision=1,
     l_precision=0,
     add1=10,
@@ -856,7 +892,7 @@ def recalc_solution_by_method(
     *,
     pp_method: str,
     params: Dict[str, Any],
-    d_precision=0,
+    d_precision=1,
     t_precision=1,
     l_precision=0,
     add1=10,
@@ -868,14 +904,26 @@ def recalc_solution_by_method(
     try:
         if pp_method == "Taper+TP抽+扩口":
             optimizer = ProcessOptimizer(legacy_input, d_precision, t_precision, l_precision, add1, add2)
-            fit, T0, L1, L2, L3, L0, area, ext = optimizer._calculate_fitness_change(params)
+
+            safe_params = params or {}
+            if not isinstance(safe_params, dict):
+                safe_params = {}
+
+            # 前端在重算/预览时可能把 area_change_rate / extension_ratio（dict）也带回 params，
+            # 但 GA 适应度计算只需要 D0/D2 等数字。这里做一次瘦身与清洗，避免 abs(dict) 之类错误。
+            for k in ("area_change_rate", "extension_ratio", "outer_extension_ratio"):
+                if k in safe_params and isinstance(safe_params.get(k), dict):
+                    safe_params.pop(k, None)
+
+            fit, T0, L1, L2, L3, L0, area, ext = optimizer._calculate_fitness_change(safe_params)
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
                 "updates": {
                     "T0": T0, "L1": L1, "L2": L2, "L3": L3, "L0": L0,
-                    "area_change_rate": {"area_change": area * 100},
-                    "extension_ratio": {"outer": ext * 100},
+                    # 与 optimize() 返回字段保持一致：直接返回 number（百分比）
+                    "area_change_rate": round(float(area) * 100, 2),
+                    "outer_extension_ratio": round(float(ext) * 100, 2),
                 },
             }
         if pp_method == "普通抽+TP抽+Taper+扩口":

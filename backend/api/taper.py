@@ -3,6 +3,7 @@ import os
 import uuid
 import json
 import tempfile
+import numpy as np
 from flask import Blueprint, request, jsonify, send_file
 import pandas as pd
 from core.taper.taper import TaperCalculator, TAPER_MOLDS
@@ -17,7 +18,6 @@ taper_bp = Blueprint('taper', __name__)
 
 # Session-based calculator storage
 _taper_sessions = {}
-_taper_stl_analyzers = {}  # session_id -> STLAnalyzer instance for 3D preview
 
 
 def _format_calc_response(calc: TaperCalculator) -> dict:
@@ -99,6 +99,7 @@ def load_design():
     params_table = _taper_params_from_design(design)
     params = {row['参数']: row['值'] for row in params_table}
     design_params = design.get('params') or {}
+
     payload = {
         'success': True,
         'design': {
@@ -204,9 +205,9 @@ def analyze_stl():
         if results.get('error'):
             return jsonify({'success': False, 'message': results['error']}), 500
 
-        # Store analyzer for 3D preview
+        # Store session for calculation
         if session_id:
-            _taper_stl_analyzers[session_id] = analyzer
+            _taper_sessions[session_id] = {'analyzer_results': results, 'tube_params': tube_params}
 
         centerline_data = results.get('centerline_perimeter_data') or []
         profile = compute_taper_profile(centerline_data, tube_params)
@@ -226,21 +227,6 @@ def analyze_stl():
         return jsonify({'success': False, 'message': str(exc)}), 500
     finally:
         os.unlink(tmp_path)
-
-
-@taper_bp.route('/viz-3d', methods=['GET'])
-def viz_3d():
-    """Return interactive 3D STL preview as HTML string (embedded iframe)."""
-    session_id = request.args.get('session_id')
-    if not session_id or session_id not in _taper_stl_analyzers:
-        return jsonify({'success': False, 'message': '无3D预览数据，请重新上传STL'}), 404
-    try:
-        analyzer = _taper_stl_analyzers[session_id]
-        fig = analyzer.create_3d_visualization(max_faces=15000)
-        html = fig.to_html(full_html=False, include_plotlyjs='cdn')
-        return jsonify({'success': True, 'html': html})
-    except Exception as exc:
-        return jsonify({'success': False, 'message': str(exc)}), 500
 
 
 @taper_bp.route('/calculate', methods=['POST'])

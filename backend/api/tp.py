@@ -5,6 +5,7 @@ import json
 import tempfile
 import io
 import base64
+import numpy as np
 from flask import Blueprint, request, jsonify, send_file
 import pandas as pd
 from core.tp.shrink_tube import TPShrinkTubeCalculator, TP_MOLDS
@@ -14,6 +15,7 @@ from core.common.license_check import require_license
 from core.common.display_params import normalize_params_table, format_mold_summary
 from core.common.profile_compute import compute_tp_profile
 from core.pp.design_db import list_designs, get_design
+from config import DATA_DIR
 
 tp_bp = Blueprint('tp', __name__)
 
@@ -42,6 +44,11 @@ def _profile_payload(centerline_data, params_table):
         'profile_data': result.get('profile_data', []),
         'T_D_length': result.get('T_D_length'),
         'D_length': result.get('D_length'),
+        'T_D_diam': result.get('T_D_diam'),
+        'D_diam': result.get('D_diam'),
+        'T_L': result.get('T_L'),
+        'TP_segment_length': result.get('TP_segment_length'),
+        'TP_segment_source': result.get('TP_segment_source'),
     }
 
 
@@ -102,6 +109,36 @@ def load_design():
 
     params_table = _tp_params_from_design(design)
     params = {row['参数']: row['值'] for row in params_table}
+
+    # Generate session_id for 3D preview
+    session_id = str(uuid.uuid4())
+
+    # Load STL analyzer from source tube for 3D preview
+    source_tube_id = design.get('source_tube_id')
+    if source_tube_id:
+        try:
+            from core.pp.thickness_db import get_full_analysis
+            tube_record = get_full_analysis(int(source_tube_id))
+            if tube_record and tube_record.get('results'):
+                results = tube_record['results']
+                mesh_data = results.get('mesh_data')
+                stl_path = tube_record.get('source_file_path', '')
+                if mesh_data and mesh_data.get('vertices'):
+                    from core.pp.verify.stl_analyzer import STLAnalyzer
+                    analyzer = STLAnalyzer(subdivision_level=2)
+                    verts = np.array(mesh_data['vertices'], dtype=np.float64).reshape(-1, 3)
+                    faces = np.array(mesh_data['faces'], dtype=np.int32).reshape(-1, 3)
+                    import trimesh
+                    analyzer.mesh = trimesh.Trimesh(vertices=verts, faces=faces)
+                    _tp_stl_analyzers[session_id] = analyzer
+                elif stl_path and os.path.exists(stl_path):
+                    from core.pp.verify.stl_analyzer import STLAnalyzer
+                    analyzer = STLAnalyzer(subdivision_level=2)
+                    analyzer.load_stl(stl_path)
+                    _tp_stl_analyzers[session_id] = analyzer
+        except Exception:
+            pass  # 3D preview is optional; don't fail the whole load
+
     payload = {
         'success': True,
         'design': {
@@ -114,6 +151,7 @@ def load_design():
         'params': params,
         'params_table': normalize_params_table(params_table),
         'centerline_perimeter_data': design.get('centerline_perimeter_data') or [],
+        'session_id': session_id,
     }
     payload.update(_profile_payload(payload['centerline_perimeter_data'], params_table))
     return jsonify(payload)
@@ -170,6 +208,11 @@ def compute_profile():
         'profile_data': result.get('profile_data', []),
         'T_D_length': result.get('T_D_length'),
         'D_length': result.get('D_length'),
+        'T_D_diam': result.get('T_D_diam'),
+        'D_diam': result.get('D_diam'),
+        'T_L': result.get('T_L'),
+        'TP_segment_length': result.get('TP_segment_length'),
+        'TP_segment_source': result.get('TP_segment_source'),
     })
 
 
@@ -219,6 +262,11 @@ def analyze_stl():
             'profile_data': profile.get('profile_data', []),
             'T_D_length': profile.get('T_D_length'),
             'D_length': profile.get('D_length'),
+            'T_D_diam': profile.get('T_D_diam'),
+            'D_diam': profile.get('D_diam'),
+            'T_L': profile.get('T_L'),
+            'TP_segment_length': profile.get('TP_segment_length'),
+            'TP_segment_source': profile.get('TP_segment_source'),
         })
     except Exception as exc:
         return jsonify({'success': False, 'message': str(exc)}), 500
@@ -358,3 +406,188 @@ def search():
     if df.empty:
         return jsonify({'success': True, 'data': [], 'message': '未找到数据'})
     return jsonify({'success': True, 'data': df.to_dict(orient='records')})
+
+# ─── 3D Mold Generation (抽套模) ─────────────────────────────────────────────
+
+_tp_mold_sessions = {}  # session_id -> dict with mesh_bytes, step_bytes, viz_html
+
+
+def _mesh_to_plotly_html(mesh) -> str:
+    """Render a trimesh mesh as interactive Plotly HTML for iframe preview."""
+    import plotly.graph_objects as go
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+
+    x = verts[:, 0]
+    y = verts[:, 1]
+    z = verts[:, 2]
+
+    fig = go.Figure()
+    fig.add_trace(go.Mesh3d(
+        x=x, y=y, z=z,
+        i=faces[:, 0], j=faces[:, 1], k=faces[:, 2],
+        color='#5B8DEE',
+        opacity=0.85,
+        flatshading=True,
+        lighting=dict(
+            ambient=0.5,
+            diffuse=0.8,
+            specular=0.3,
+        ),
+        lightposition=dict(x=0, y=0, z=10),
+    ))
+
+    # Auto-scale camera
+    fig.update_layout(
+        margin=dict(l=0, r=0, b=0, t=30),
+        scene=dict(
+            aspectmode='data',
+            camera=dict(eye=dict(x=1.5, y=1.5, z=1.5)),
+            xaxis_title='X (mm)',
+            yaxis_title='Y (mm)',
+            zaxis_title='Z (mm)',
+        ),
+        height=500,
+        title=dict(
+            text='抽套模3D预览<br><sub>拖拽旋转 · 滚轮缩放</sub>',
+            font=dict(size=14),
+        ),
+    )
+    return fig.to_html(full_html=False, include_plotlyjs='cdn')
+
+
+@tp_bp.route('/generate-mold', methods=['POST'])
+def generate_mold():
+    """
+    Generate 3D draw-mold (抽套模) mesh from profile data.
+    Returns preview HTML + STEP/STL download URLs.
+    """
+    data = request.get_json() or {}
+    session_id = data.get('session_id')
+    profile_data = data.get('profile_data', [])
+    centerline_perimeter_data = data.get('centerline_perimeter_data', [])
+    T_D_length = data.get('T_D_length')
+    D_length = data.get('D_length')
+    T_D_diam = data.get('T_D_diam')   # large-end inner diameter (mm)
+    D_diam = data.get('D_diam')       # small-end inner diameter (mm)
+
+    if not session_id:
+        session_id = str(uuid.uuid4())
+
+    try:
+        from core.tp.mold_generator import TPMoldProcessor
+
+        if centerline_perimeter_data and len(centerline_perimeter_data) > 0:
+            perimeter_data = centerline_perimeter_data
+        elif profile_data and len(profile_data) > 0:
+            perimeter_data = [
+                {'中心线长度(mm)': float(row['X']), '外径周长(mm)': float(row['Y']) * 3.14159}
+                for row in profile_data
+                if row.get('X') and row.get('Y')
+            ]
+        else:
+            return jsonify({'success': False, 'message': '无外径周长数据'}), 400
+
+        proc = TPMoldProcessor()
+        proc.set_profile_data(perimeter_data)
+
+        # Determine T_L, T_D, T_d
+        if T_D_length is not None and D_length is not None:
+            T_L = abs(float(T_D_length) - float(D_length))
+        else:
+            z_vals = [float(row['中心线长度(mm)']) for row in perimeter_data]
+            if len(z_vals) >= 2:
+                T_L = max(z_vals) - min(z_vals)
+            else:
+                return jsonify({'success': False, 'message': '无法确定TP段长度'}), 400
+
+        if T_D_diam is not None and T_D_diam > 0:
+            large_id = float(T_D_diam)
+        elif T_D_length is not None and perimeter_data:
+            import numpy as np
+            z_arr = np.array([float(r['中心线长度(mm)']) for r in perimeter_data])
+            p_arr = np.array([float(r['外径周长(mm)']) for r in perimeter_data])
+            idx = int(np.argmin(np.abs(z_arr - float(T_D_length))))
+            large_id = p_arr[idx] / np.pi
+        else:
+            return jsonify({'success': False, 'message': '无法确定大端内径'}), 400
+
+        if D_diam is not None and D_diam > 0:
+            small_id = float(D_diam)
+        elif D_length is not None and perimeter_data:
+            import numpy as np
+            z_arr = np.array([float(r['中心线长度(mm)']) for r in perimeter_data])
+            p_arr = np.array([float(r['外径周长(mm)']) for r in perimeter_data])
+            idx = int(np.argmin(np.abs(z_arr - float(D_length))))
+            small_id = p_arr[idx] / np.pi
+        else:
+            return jsonify({'success': False, 'message': '无法确定小端内径'}), 400
+
+        proc.set_tp_params(T_L=T_L, T_D=large_id, T_d=small_id)
+
+        mesh = proc.generate_model()
+
+        # Generate preview HTML
+        viz_html = _mesh_to_plotly_html(mesh)
+
+        # Generate files
+        stl_bytes = proc.get_stl_bytes()
+        step_bytes = proc.get_step_bytes()
+
+        # Save STEP to disk for download
+        out_dir = os.path.join(DATA_DIR, 'tp_mold')
+        os.makedirs(out_dir, exist_ok=True)
+        step_path = os.path.join(out_dir, f'{session_id}.step')
+        stl_path = os.path.join(out_dir, f'{session_id}.stl')
+        with open(step_path, 'wb') as f:
+            f.write(step_bytes)
+        with open(stl_path, 'wb') as f:
+            f.write(stl_bytes)
+
+        # Cache in session
+        _tp_mold_sessions[session_id] = {
+            'step_path': step_path,
+            'stl_path': stl_path,
+            'viz_html': viz_html,
+            'vertices': len(mesh.vertices),
+            'faces': len(mesh.faces),
+        }
+
+        return jsonify({
+            'success': True,
+            'session_id': session_id,
+            'vertices': len(mesh.vertices),
+            'faces': len(mesh.faces),
+            'viz_html': viz_html,
+            'step_download_url': f'/api/tp/download-mold/{session_id}',
+            'stl_download_url': f'/api/tp/download-mold/{session_id}?format=stl',
+        })
+
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return jsonify({'success': False, 'message': f'生成失败: {e}'}), 500
+
+
+@tp_bp.route('/download-mold/<session_id>', methods=['GET'])
+def download_mold(session_id):
+    """Download the generated mold STEP or STL file."""
+    fmt = request.args.get('format', 'step')
+    sess = _tp_mold_sessions.get(session_id)
+    if not sess:
+        return jsonify({'success': False, 'message': '无已生成的模具数据'}), 404
+
+    if fmt == 'stl':
+        return send_file(
+            sess['stl_path'],
+            as_attachment=True,
+            download_name=f'TPDrawMold_{session_id[:8]}.stl',
+            mimetype='application/octet-stream',
+        )
+    else:
+        return send_file(
+            sess['step_path'],
+            as_attachment=True,
+            download_name=f'TPDrawMold_{session_id[:8]}.step',
+            mimetype='application/step',
+        )

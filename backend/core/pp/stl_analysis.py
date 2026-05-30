@@ -128,6 +128,12 @@ def analyze_stl(file_path, n_sections=30, progress_callback=None):
                 d = hull_verts_2d[(i + 1) % n_hull] - hull_verts_2d[i]
                 perimeter += float(np.linalg.norm(d))
 
+            # X/Y axis lengths (for ellipse flattening)
+            x_coords = hull_verts_2d[:, 0]
+            y_coords = hull_verts_2d[:, 1]
+            x_length = float(np.max(x_coords) - np.min(x_coords))
+            y_length = float(np.max(y_coords) - np.min(y_coords))
+
             # Centroid of hull polygon (area-weighted)
             cx, cy, area_sum = 0.0, 0.0, 0.0
             for i in range(n_hull):
@@ -187,6 +193,8 @@ def analyze_stl(file_path, n_sections=30, progress_callback=None):
                 'hull_2d': hull_verts_2d.tolist(),
                 'inner_2d': inner_hull_2d.tolist() if inner_hull_2d is not None else None,
                 'hull_3d_rotated': hull_3d_rotated,
+                'x_length': x_length,
+                'y_length': y_length,
             })
 
         except Exception:
@@ -243,6 +251,9 @@ def analyze_stl(file_path, n_sections=30, progress_callback=None):
             entry['inner_2d'] = [[round(p[0], 3), round(p[1], 3)] for p in sec['inner_2d']]
         else:
             entry['inner_2d'] = None
+        if 'x_length' in sec:
+            entry['x_length'] = round(float(sec['x_length']), 2)
+            entry['y_length'] = round(float(sec['y_length']), 2)
         sections_full.append(entry)
 
     # sections (sparse, for 3D display — every ~25mm)

@@ -240,6 +240,12 @@ def _horizontal_section(shape, z: float):
     diffs = np.roll(hull_verts, -1, axis=0) - hull_verts
     perimeter = float(np.sum(np.linalg.norm(diffs, axis=1)))
 
+    # X/Y axis lengths (for ellipse flattening)
+    x_coords = hull_verts[:, 0]
+    y_coords = hull_verts[:, 1]
+    x_length = float(np.max(x_coords) - np.min(x_coords))
+    y_length = float(np.max(y_coords) - np.min(y_coords))
+
     # -- Inner envelope and wall thickness --
     wall_thickness = None
     inner_hull_verts = None
@@ -269,7 +275,7 @@ def _horizontal_section(shape, z: float):
         except Exception:
             pass
 
-    return (cx, cy, z), perimeter, wall_thickness, hull_verts, inner_hull_verts
+    return (cx, cy, z), perimeter, wall_thickness, hull_verts, inner_hull_verts, x_length, y_length
 
 
 def _perpendicular_section(shape, point: np.ndarray, normal: np.ndarray):
@@ -353,6 +359,12 @@ def _perpendicular_section(shape, point: np.ndarray, normal: np.ndarray):
         d = hull_verts_2d[(i + 1) % n] - hull_verts_2d[i]
         perimeter += float(np.linalg.norm(d))
 
+    # X/Y axis lengths (for ellipse flattening)
+    x_coords = hull_verts_2d[:, 0]
+    y_coords = hull_verts_2d[:, 1]
+    x_length = float(np.max(x_coords) - np.min(x_coords))
+    y_length = float(np.max(y_coords) - np.min(y_coords))
+
     # Centroid of outer hull (for wall thickness direction reference)
     cx, cy, area_sum = 0.0, 0.0, 0.0
     for i in range(n):
@@ -406,7 +418,7 @@ def _perpendicular_section(shape, point: np.ndarray, normal: np.ndarray):
     outer_2d = hull_verts_2d.tolist()
     inner_2d = inner_hull_2d.tolist() if inner_hull_2d is not None else None
 
-    return perimeter, wall_thickness, outer_2d, inner_2d, outline_3d
+    return perimeter, wall_thickness, outer_2d, inner_2d, outline_3d, x_length, y_length
 
 
 
@@ -1006,9 +1018,9 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
     for idx, z in enumerate(z_values):
         result = _horizontal_section(rotated_shape, float(z))
         if result is not None:
-            centroid, perimeter, wall_thickness, hull_verts, inner_hull_verts = result
+            centroid, perimeter, wall_thickness, hull_verts, inner_hull_verts, x_length, y_length = result
             if perimeter > 1e-6:
-                raw_results.append((np.array(centroid), perimeter, wall_thickness, hull_verts, inner_hull_verts))
+                raw_results.append((np.array(centroid), perimeter, wall_thickness, hull_verts, inner_hull_verts, x_length, y_length))
         if progress_callback and idx % 50 == 0:
             p = 0.05 + 0.35 * ((idx + 1) / total_cuts)
             progress_callback("cutting", p, f"一次切割 {idx + 1}/{total_cuts}")
@@ -1037,7 +1049,7 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
     if progress_callback:
         progress_callback("transform", 0.44, "坐标反变换...")
     original_results = []
-    for centroid, perimeter, wt, hull_verts, inner_hull_verts in raw_results:
+    for centroid, perimeter, wt, hull_verts, inner_hull_verts, x_length, y_length in raw_results:
         orig_centroid = _inverse_transform_point(centroid, trsf)
         # Transform hull vertices back to original coordinates
         z_val = centroid[2]
@@ -1048,7 +1060,7 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
         # Keep 2D hull points for cross-section view (in rotated XY plane)
         hull_2d = hull_verts.tolist()
         inner_2d = inner_hull_verts.tolist() if inner_hull_verts is not None else None
-        original_results.append((orig_centroid, perimeter, wt, orig_hull, hull_2d, inner_2d))
+        original_results.append((orig_centroid, perimeter, wt, orig_hull, hull_2d, inner_2d, x_length, y_length))
 
     # -- Step 6.5: Trim ends and extrapolate smoothly --
     # The first/last ~10mm may have incomplete sections causing offset.
@@ -1067,6 +1079,8 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
         all_hulls = [r[3] for r in original_results]
         all_hull_2d = [r[4] for r in original_results]
         all_inner_2d = [r[5] for r in original_results]
+        all_x_lengths = [r[6] for r in original_results]
+        all_y_lengths = [r[7] for r in original_results]
 
         # Keep the core (trimmed) section
         core_positions = all_positions[trim_count: n_total - trim_count]
@@ -1106,7 +1120,7 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
                 j = n_total - trim_count - 1
             else:
                 j = i
-            original_results.append((smoothed_positions[i], all_perimeters[j], all_wt[j], all_hulls[j], all_hull_2d[j], all_inner_2d[j]))
+            original_results.append((smoothed_positions[i], all_perimeters[j], all_wt[j], all_hulls[j], all_hull_2d[j], all_inner_2d[j], all_x_lengths[j], all_y_lengths[j]))
 
     # -- Step 7: Secondary cuts (optional — skipped by default for speed) --
     if skip_secondary:
@@ -1115,7 +1129,7 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
         # Build secondary_results directly from primary results
         secondary_results = []
         for i, r in enumerate(original_results):
-            centroid, perimeter, wt, orig_hull, hull_2d, inner_2d = r
+            centroid, perimeter, wt, orig_hull, hull_2d, inner_2d, x_length, y_length = r
             secondary_results.append({
                 "position": centroid,
                 "perimeter": perimeter,
@@ -1123,6 +1137,8 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
                 "outer_2d": hull_2d,
                 "inner_2d": inner_2d,
                 "outline": orig_hull,
+                "x_length": x_length,
+                "y_length": y_length,
             })
     else:
         if progress_callback:
@@ -1144,7 +1160,7 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
         for i in range(n_cl):
             result = _perpendicular_section(shape, centerline_pts[i], tangents[i])
             if result is not None:
-                perim, wt, outer_2d, inner_2d, outline_3d = result
+                perim, wt, outer_2d, inner_2d, outline_3d, x_length, y_length = result
                 secondary_results.append({
                     "position": centerline_pts[i],
                     "perimeter": perim,
@@ -1152,6 +1168,8 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
                     "outer_2d": outer_2d,
                     "inner_2d": inner_2d,
                     "outline": outline_3d,
+                    "x_length": x_length,
+                    "y_length": y_length,
                 })
             else:
                 secondary_results.append({
@@ -1161,6 +1179,8 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
                     "outer_2d": None,
                     "inner_2d": None,
                     "outline": None,
+                    "x_length": None,
+                    "y_length": None,
                 })
             if progress_callback and i % 50 == 0:
                 p = 0.50 + 0.40 * (i / n_cl)
@@ -1219,6 +1239,9 @@ def analyze_shape(shape, n_sections: int = 50, progress_callback=None, skip_seco
             sec["outer_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in r["outer_2d"]]
         if r["inner_2d"] is not None:
             sec["inner_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in r["inner_2d"]]
+        if r.get("x_length") is not None:
+            sec["x_length"] = round(float(r["x_length"]), 2)
+            sec["y_length"] = round(float(r["y_length"]), 2)
         sections_full.append(sec)
 
     # Cumulative lengths for full data
@@ -1454,7 +1477,7 @@ def _analyze_shape_legacy(shape, n_sections: int = 50) -> dict:
     for z in z_values:
         result = _horizontal_section(rotated_shape, z)
         if result is not None:
-            centroid, perimeter = result
+            centroid, perimeter = result[0], result[1]
             if perimeter > 1e-6:
                 raw_results.append((np.array(centroid), perimeter))
 

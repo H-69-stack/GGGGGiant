@@ -83,6 +83,14 @@
           <h4>型线参数</h4>
           <p v-if="profileMeta.D_length != null">TP抽起点长度(mm): {{ Number(profileMeta.D_length).toFixed(2) }}</p>
           <p v-if="profileMeta.T_D_length != null">TP抽终点长度(mm): {{ Number(profileMeta.T_D_length).toFixed(2) }}</p>
+          <p v-if="profileMeta.TP_segment_source" style="font-size:12px; color:#909399;">
+            TP段长度(T_L): {{ profileMeta.T_L != null ? Number(profileMeta.T_L).toFixed(1) + ' mm' : '-' }} |
+            来源: {{ profileMeta.TP_segment_source === 'auto' ? '自动检测' : profileMeta.TP_segment_source === 'full_range' ? '数据范围' : '工艺参数' }}
+          </p>
+          <p v-if="profileMeta.T_D_diam != null" style="font-size:12px; color:#909399;">
+            大端直径: {{ Number(profileMeta.T_D_diam).toFixed(3) }} mm |
+            小端直径: {{ profileMeta.D_diam != null ? Number(profileMeta.D_diam).toFixed(3) + ' mm' : '-' }}
+          </p>
           <el-table :data="profileData" border size="small" max-height="240">
             <el-table-column prop="X" label="X" />
             <el-table-column prop="Y" label="Y" />
@@ -90,13 +98,22 @@
         </div>
 
         <div v-if="profileReady" class="section">
-          <h4>3D模型预览</h4>
-          <div v-if="viz3dHtml" class="viz3d-container">
-            <iframe :srcdoc="viz3dHtml" class="viz3d-frame" sandbox="allow-scripts allow-same-origin" />
-          </div>
-          <el-button v-else type="info" size="small" :loading="loadingViz3d" @click="loadViz3d">
-            加载3D预览
+          <h4>3D套模预览</h4>
+          <p class="tip-text">基于管件外径轮廓数据生成的抽套模（旋转体），直接导出为STEP文件供CAD使用</p>
+          <el-button type="primary" :loading="loadingViz3d" @click="generateMold">
+            生成套模
           </el-button>
+          <div v-if="moldVizHtml" class="viz3d-container" style="margin-top:12px;">
+            <iframe :srcdoc="moldVizHtml" class="viz3d-frame" sandbox="allow-scripts allow-same-origin" />
+          </div>
+          <div v-if="moldSessionId" style="margin-top:8px; display:flex; gap:8px;">
+            <el-button type="success" size="small" @click="downloadMold('step')">
+              下载 STEP
+            </el-button>
+            <el-button type="info" size="small" @click="downloadMold('stl')">
+              下载 STL
+            </el-button>
+          </div>
         </div>
 
         <div v-if="tubeParams.length > 0 && profileReady" class="section">
@@ -178,6 +195,8 @@ const loadingSave = ref(false)
 const loadingExport = ref(false)
 const viz3dHtml = ref('')
 const loadingViz3d = ref(false)
+const moldVizHtml = ref('')
+const moldSessionId = ref('')
 
 function applyProfileResponse(data) {
   if (data.profile_ready) {
@@ -186,12 +205,19 @@ function applyProfileResponse(data) {
     profileMeta.value = {
       T_D_length: data.T_D_length,
       D_length: data.D_length,
+      T_D_diam: data.T_D_diam,
+      D_diam: data.D_diam,
+      T_L: data.T_L,
+      TP_segment_length: data.TP_segment_length,
+      TP_segment_source: data.TP_segment_source,
     }
     centerlineData.value = data.centerline_perimeter_data || centerlineData.value
     // Use session_id from response if available
     if (data.session_id) sessionId.value = data.session_id
     // Reset 3D preview when new profile is loaded
     viz3dHtml.value = ''
+    moldVizHtml.value = ''
+    moldSessionId.value = ''
     return true
   }
   profileReady.value = false
@@ -217,6 +243,54 @@ async function loadViz3d() {
     ElMessage.error('加载3D预览失败')
   } finally {
     loadingViz3d.value = false
+  }
+}
+
+async function generateMold() {
+  if (!profileReady.value) {
+    ElMessage.warning('请先生成形线')
+    return
+  }
+  loadingViz3d.value = true
+  try {
+    const res = await axios.post('/api/tp/generate-mold', {
+      session_id: sessionId.value || undefined,
+      profile_data: profileData.value,
+      centerline_perimeter_data: centerlineData.value,
+      T_D_length: profileMeta.value.T_D_length,
+      D_length: profileMeta.value.D_length,
+      T_D_diam: profileMeta.value.T_D_diam,
+      D_diam: profileMeta.value.D_diam,
+    })
+    if (res.data.success) {
+      moldVizHtml.value = res.data.viz_html
+      moldSessionId.value = res.data.session_id
+      ElMessage.success(`套模已生成：${res.data.vertices}顶点 ${res.data.faces}面`)
+    } else {
+      ElMessage.error(res.data.message || '套模生成失败')
+    }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '套模生成失败')
+  } finally {
+    loadingViz3d.value = false
+  }
+}
+
+async function downloadMold(format) {
+  if (!moldSessionId.value) return
+  try {
+    const url = format === 'stl'
+      ? `/api/tp/download-mold/${moldSessionId.value}?format=stl`
+      : `/api/tp/download-mold/${moldSessionId.value}`
+    const link = document.createElement('a')
+    link.href = url
+    link.download = format === 'stl' ? 'TPDrawMold.stl' : 'TPDrawMold.step'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    ElMessage.success(`已下载 ${format.toUpperCase()} 文件`)
+  } catch (e) {
+    ElMessage.error('下载失败')
   }
 }
 
@@ -307,6 +381,8 @@ async function handleLoad() {
         profileReady.value = false
         profileData.value = []
         viz3dHtml.value = ''
+        moldVizHtml.value = ''
+        moldSessionId.value = ''
       }
       ElMessage.success('管件参数加载成功')
     } else {
