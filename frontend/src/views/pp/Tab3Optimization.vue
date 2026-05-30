@@ -4,6 +4,28 @@
     <el-card class="route-card">
       <h2 class="page-title">工艺路线选择</h2>
 
+      <!-- 自动推荐区域 -->
+      <div v-if="recommendInfo" class="recommend-banner">
+        <div class="recommend-icon">
+          <el-icon size="20"><InfoFilled /></el-icon>
+        </div>
+        <div class="recommend-body">
+          <div class="recommend-reason">{{ recommendInfo.reason }}</div>
+          <div class="recommend-meta">
+            <span>形线长度：{{ recommendInfo.line_length }}mm</span>
+            <span>外径变化率：{{ recommendInfo.D_change }}%</span>
+          </div>
+        </div>
+        <el-button
+          v-if="recommendedMethod && recommendedMethod !== confirmedMethod"
+          type="primary"
+          size="small"
+          @click="applyRecommend"
+        >
+          应用推荐
+        </el-button>
+      </div>
+
       <div class="route-section">
         <h3 class="section-subtitle">可选工艺步骤：</h3>
         <div class="step-buttons">
@@ -303,10 +325,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ppApi } from '@/api/pp'
 import PlotlyChart from '@/components/PlotlyChart.vue'
+import { InfoFilled } from '@element-plus/icons-vue'
 
 const props = defineProps({
   sessionId: { type: String, default: '' },
@@ -400,6 +423,8 @@ const saveForm = reactive({
   vehicle_spec: '',
   tube_number: '',
 })
+const recommendInfo = ref(null)
+const recommendedMethod = ref('')
 
 const modifiedWtView = computed(() => {
   const start = (wtPage.value - 1) * wtPageSize.value
@@ -518,6 +543,28 @@ function resetOptimizationState() {
   status.value = ''
   taskId.value = null
   editing.value = false
+}
+
+async function loadRecommend() {
+  if (!props.sessionId) return
+  try {
+    const res = await ppApi.optimizeRecommend(props.sessionId)
+    if (res.data.success) {
+      recommendInfo.value = res.data
+      recommendedMethod.value = res.data.recommended || ''
+    }
+  } catch {}
+}
+
+function applyRecommend() {
+  if (!recommendedMethod.value) return
+  const steps = METHOD_TO_PROCESS[recommendedMethod.value] || []
+  draftSteps.value = [...steps]
+  confirmedSteps.value = [...steps]
+  confirmedMethod.value = recommendedMethod.value
+  resetOptimizationState()
+  pushHistory(recommendedMethod.value)
+  ElMessage.success(`已应用推荐工艺：${recommendedMethod.value}`)
 }
 
 function hasKey(obj, key) {
@@ -789,12 +836,15 @@ watch(() => solutions.value.length, (n) => {
   if (n > 0) refreshPreview()
 })
 
-watch(() => props.sessionId, () => {
-  if (!props.sessionId) {
+watch(() => props.sessionId, (sid) => {
+  if (!sid) {
     resetOptimizationState()
     previewSections.value = []
     modifiedWtData.value = []
     allDataRows.value = []
+    recommendInfo.value = null
+  } else {
+    loadRecommend()
   }
 })
 </script>
@@ -903,6 +953,44 @@ watch(() => props.sessionId, () => {
   color: #909399;
   font-size: 12px;
   margin-left: 8px;
+}
+
+/* Recommend banner */
+.recommend-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  background: linear-gradient(135deg, #e6f7ff 0%, #bae0ff 100%);
+  border: 1px solid #91caff;
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+.recommend-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #1890ff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  flex-shrink: 0;
+}
+.recommend-body {
+  flex: 1;
+}
+.recommend-reason {
+  font-size: 14px;
+  color: #096dd9;
+  line-height: 1.6;
+  margin-bottom: 4px;
+}
+.recommend-meta {
+  display: flex;
+  gap: 16px;
+  font-size: 12px;
+  color: #1890ff;
 }
 
 .param-block {

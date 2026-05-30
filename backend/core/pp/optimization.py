@@ -42,6 +42,8 @@ class GeneticAlgorithm:
                 pass
 
         population = self.initialize_func(self.population_size)
+        self.current_population = population
+
         his_best_fitness = []
         his_best_individual = []
         his_avg_fitness = []
@@ -52,6 +54,9 @@ class GeneticAlgorithm:
             except Exception:
                 pass
 
+        current_best = None
+        current_best_fitness = -float('inf')
+
         try:
             for generation in range(self.generations):
                 fitnesses = [self.fitness_func(ind) for ind in population]
@@ -59,14 +64,15 @@ class GeneticAlgorithm:
                 avg_fitness = sum(fitnesses) / len(fitnesses)
                 best_idx = int(np.argmax(fitnesses))
                 current_best = population[best_idx].copy()
+                current_best_fitness = fitnesses[best_idx]
 
                 his_best_fitness.append(best_fitness)
                 his_best_individual.append(current_best)
                 his_avg_fitness.append(avg_fitness)
 
-                if best_fitness > self.best_fitness:
+                if current_best_fitness > self.best_fitness:
                     self.best_solution = current_best.copy()
-                    self.best_fitness = best_fitness
+                    self.best_fitness = current_best_fitness
 
                 if progress_callback and generation % 20 == 0:
                     progress = 5 + 90 * (generation + 1) / self.generations
@@ -80,7 +86,7 @@ class GeneticAlgorithm:
                     except Exception:
                         pass
 
-                # Selection (tournament + elite)
+                # Selection (tournament + elite) — FIX: same as old code
                 selected = self._selection(population, fitnesses)
                 new_population = selected[:self.elite_size]
 
@@ -95,30 +101,45 @@ class GeneticAlgorithm:
                         new_population.append(c2)
 
                 population = new_population
+
         except Exception as e:
             print(f"GA optimization error: {e}")
+            # FIX Bug 2: error recovery (from old code)
+            if current_best is None and len(population) > 0:
+                fitnesses = [self.fitness_func(ind) for ind in population]
+                best_idx = np.argmax(fitnesses)
+                current_best = population[best_idx].copy()
+                current_best_fitness = fitnesses[best_idx]
+                if self.best_solution is None or current_best_fitness > self.best_fitness:
+                    self.best_solution = current_best.copy()
+                    self.best_fitness = current_best_fitness
+                    his_best_fitness.append(current_best_fitness)
+                    his_best_individual.append(current_best)
+                    his_avg_fitness.append(avg_fitness)
 
-        # Get top 3 diverse solutions from history
-        if his_best_fitness:
-            top_indices = np.argsort(his_best_fitness)[-3:][::-1]
-            best_individuals = [his_best_individual[idx].copy() for idx in top_indices]
-            best_fitness_values = [his_best_fitness[idx] for idx in top_indices]
+        # FIX Bug 1: collect all solutions from ALL generations (same as old code)
+        all_solutions = []
+        for ind, fit in zip(his_best_individual, his_best_fitness):
+            all_solutions.append({'individual': ind, 'fitness': fit})
 
-            # Ensure diversity
-            for i in range(1, len(best_individuals)):
-                if self._are_similar(best_individuals[0], best_individuals[i]):
-                    variant = self._create_variant(best_individuals[0], 0.1 * i)
-                    best_individuals[i] = variant
-                    best_fitness_values[i] = self.fitness_func(variant)
-        else:
-            best_individuals = [self.best_solution] if self.best_solution else self.initialize_func(1)
-            best_fitness_values = [self.best_fitness]
+        if not all_solutions:
+            all_solutions = [{'individual': self.best_solution, 'fitness': self.best_fitness}] \
+                if self.best_solution else [{'individual': self.initialize_func(1)[0], 'fitness': 0}]
+
+        all_solutions.sort(key=lambda x: x['fitness'], reverse=True)
+        top_solutions = all_solutions[:3]
+        while len(top_solutions) < 3:
+            top_solutions.append(top_solutions[0].copy() if top_solutions else {})
+
+        # Ensure diversity — same as old code
+        if len(top_solutions) >= 2 and self._are_similar(top_solutions[0], top_solutions[1]):
+            top_solutions[1] = self._create_variant(top_solutions[0], 0.1)
+            top_solutions[1]['fitness'] = self.fitness_func(top_solutions[1])
 
         result = {
             'best_solution': self.best_solution,
             'best_fitness': self.best_fitness,
-            'all_solutions': [{'individual': ind, 'fitness': fit}
-                              for ind, fit in zip(best_individuals, best_fitness_values)],
+            'all_solutions': top_solutions,
             'best_fitnesses': his_best_fitness,
             'avg_fitnesses': his_avg_fitness,
             'computation_time': round(time.time() - start_time, 2)
@@ -225,7 +246,7 @@ def run_multiple_optimizations(fitness_func, initialize_func, create_variant_fun
     all_solutions.sort(key=lambda x: x['fitness'], reverse=True)
     top_solutions = all_solutions[:3]
     while len(top_solutions) < 3:
-        top_solutions.append(top_solutions[0].copy())
+        top_solutions.append(top_solutions[0].copy() if top_solutions else {})
 
     final = best_result.copy() if best_result else {}
     final['all_solutions'] = top_solutions
@@ -245,7 +266,6 @@ class ProcessOptimizer:
                  d_precision=0, t_precision=1, l_precision=0, add1=10, add2=10):
         self.analysis_results = analysis_results
 
-        # Handle both DataFrame and list-of-dicts for wall_thickness_data
         wt_data = analysis_results.get('wall_thickness_data', [])
         if isinstance(wt_data, list):
             import pandas as pd
@@ -263,7 +283,6 @@ class ProcessOptimizer:
         self.df = self.df.sort_values(by='中心线长度(mm)').reset_index(drop=True)
         self.dD = self.df['外径周长(mm)'] / np.pi
 
-        # Known parameters
         self.D1 = 0
         self.D3 = 0
         self.L4 = 0
@@ -360,7 +379,6 @@ class ProcessOptimizer:
         T0 = 0
         L4 = self.L4
 
-        # Find L1 position where D0 >= diameter curve
         for index, length in enumerate(self.df['中心线长度(mm)']):
             if index < 5:
                 continue
@@ -369,7 +387,6 @@ class ProcessOptimizer:
                 break
         L1 = self.L1
 
-        # Find L2 position
         for index, length in enumerate(self.df['中心线长度(mm)']):
             if index < 5:
                 continue
@@ -551,25 +568,6 @@ def optimize_process_parameters(analysis_results: Dict[str, Any],
                                 repetitions=1,
                                 d_precision=0, t_precision=1, l_precision=0,
                                 add1=10, add2=10) -> Dict[str, Any]:
-    """
-    Main entry point for process parameter optimization.
-
-    Args:
-        analysis_results: dict from PP TAB1/TAB2 with keys:
-            - wall_thickness_data: list of dicts or DataFrame with columns
-              '中心线长度(mm)', '壁厚(mm)', '外径周长(mm)'
-            - segments: dict with T1..T4, TL1..TL4, D1, D3
-            - actual_z_length: float
-            - volume: float
-        progress_callback: fn(pct: float, info: dict)
-        population_size, generations, repetitions: GA hyperparams
-        d_precision, t_precision, l_precision: rounding
-        add1, add2: material length margins
-
-    Returns:
-        dict with 'status', 'solutions' list, 'best_fitness',
-        'fitness_history', 'computation_time', 'is_feasible'
-    """
     try:
         optimizer = ProcessOptimizer(
             analysis_results, d_precision, t_precision, l_precision, add1, add2
@@ -660,7 +658,6 @@ def _prepare_analysis_results_for_legacy(analysis_results: Dict[str, Any]) -> Di
         if isinstance(wt, list):
             out["wall_thickness_data"] = pd.DataFrame(wt)
     except Exception:
-        # Keep as-is; downstream will throw a meaningful error if required.
         pass
     return out
 
@@ -679,7 +676,6 @@ def _run_bruteforce_method(
     l_precision: int,
     add3: float,
 ) -> Dict[str, Any]:
-    """Run one of the old brute-force optimizers and normalize output."""
     L4 = float((analysis_results.get("segments") or {}).get("TL4", 0) or 0)
 
     if pp_method == "仅TP抽":
@@ -813,7 +809,6 @@ def optimize_process_parameters_by_method(
     add2=10,
     add3=0,
 ) -> Dict[str, Any]:
-    """Unified optimizer entry restoring old multi-method behavior."""
     if pp_method not in _PP_METHODS:
         return {
             "status": "error",
@@ -868,7 +863,6 @@ def recalc_solution_by_method(
     add2=10,
     add3=0,
 ) -> Dict[str, Any]:
-    """Recalculate fitness/details after manual parameter edits."""
     legacy_input = _prepare_analysis_results_for_legacy(analysis_results)
     L4 = float((legacy_input.get("segments") or {}).get("TL4", 0) or 0)
     try:
@@ -910,7 +904,6 @@ def recalc_solution_by_method(
                     "extension_ratio": {"outer1": outer1 * 100, "outer2": outer2 * 100},
                 },
             }
-        # brute-force families
         if pp_method in ("仅TP抽", "普通抽+TP抽"):
             mod = _import_legacy("bin.pp_bin.opt.opt_tp")
             optimizer = mod.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4)
@@ -944,3 +937,111 @@ def recalc_solution_by_method(
         return {"success": False, "error": f"不支持的模式: {pp_method}"}
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Automatic process route recommendation (from old program)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def recommend_pp_method(
+    centerline_length: float,
+    max_diameter: float,
+    min_diameter: float,
+    L4: float = 0,
+) -> Dict[str, Any]:
+    """
+    根据管件几何参数自动推荐最佳工艺路线。
+    移植自老程序 pages/11_process_planning.py 的推荐逻辑。
+
+    Args:
+        centerline_length: 形线总长度 (mm)
+        max_diameter: 最大外径 (mm)
+        min_diameter: 最小外径 (mm)
+        L4: 直线段长度 (mm)，默认0
+
+    Returns:
+        {
+            'recommended': '推荐工艺方法名',
+            'reason': '推荐原因',
+            'all_options': [{'method': ..., 'label': ..., 'feasible': bool}, ...]
+        }
+    """
+    line_length = max(0, centerline_length - (L4 or 0))
+
+    if max_diameter > 0 and min_diameter > 0:
+        D_change = (max_diameter - min_diameter) / min_diameter * 100
+    else:
+        D_change = 0
+
+    options = []
+
+    # 判断各工艺是否可行
+    def feasible_by_length(ll, dc, threshold=30):
+        return ll < 150 and dc < threshold
+
+    def feasible_by_length2(ll, dc):
+        return 150 <= ll < 300
+
+    def feasible_by_length3(ll):
+        return ll >= 300
+
+    options.append({
+        'method': 'tp',
+        'label': '仅TP抽',
+        'feasible': feasible_by_length(line_length, D_change),
+    })
+    options.append({
+        'method': 'normal+tp',
+        'label': '普通抽+TP抽',
+        'feasible': feasible_by_length(line_length, D_change),
+    })
+    options.append({
+        'method': 'normal+flaring',
+        'label': '普通抽+扩口',
+        'feasible': feasible_by_length(line_length, D_change),
+    })
+    options.append({
+        'method': 'tp+flaring',
+        'label': 'TP抽+扩口',
+        'feasible': feasible_by_length2(line_length, D_change),
+    })
+    options.append({
+        'method': 'normal+taper+flaring',
+        'label': '普通抽+Taper+扩口',
+        'feasible': feasible_by_length2(line_length, D_change),
+    })
+    options.append({
+        'method': 'tp+taper+flaring',
+        'label': 'Taper+TP抽+扩口',
+        'feasible': feasible_by_length3(line_length),
+    })
+    options.append({
+        'method': 'normal+tp+taper+flaring',
+        'label': '普通抽+TP抽+Taper+扩口',
+        'feasible': True,
+    })
+
+    # 推荐逻辑（与老程序一致）
+    recommended_key = None
+    reason = ""
+
+    if line_length < 150 and D_change < 30:
+        recommended_key = 'tp'
+        reason = f"形线长度 {line_length:.0f}mm < 150mm 且外径变化率 {D_change:.1f}% < 30%，推荐采用 [TP抽] 工艺优化模式"
+    elif line_length < 150 and D_change >= 30:
+        recommended_key = 'normal+flaring'
+        reason = f"形线长度 {line_length:.0f}mm < 150mm 且外径变化率 {D_change:.1f}% ≥ 30%，推荐采用 [普通抽+扩口] 工艺优化模式"
+    elif 150 <= line_length < 300:
+        recommended_key = 'tp+flaring'
+        reason = f"形线长度 {line_length:.0f}mm 在 150~300mm 之间，推荐采用 [TP抽+扩口] 工艺优化模式"
+    else:
+        recommended_key = 'tp+taper+flaring'
+        reason = f"形线长度 {line_length:.0f}mm ≥ 300mm，推荐采用 [Taper+TP抽+扩口] 工艺优化模式（基本型）"
+
+    return {
+        'recommended': recommended_key,
+        'reason': reason,
+        'line_length': round(line_length, 1),
+        'D_change': round(D_change, 2),
+        'all_options': options,
+    }

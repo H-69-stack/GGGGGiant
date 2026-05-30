@@ -39,6 +39,7 @@ from core.pp.optimization import (
     optimize_process_parameters_by_method,
     recalc_solution_by_method,
     available_pp_methods,
+    recommend_pp_method,
 )
 
 logger = logging.getLogger(__name__)
@@ -1197,6 +1198,28 @@ def apply_to_tab3():
 
 
 # ─────────────────────────── TAB3: Optimization ───────────────────────────
+
+@pp_bp.route('/optimize/recommend', methods=['GET'])
+def optimize_recommend():
+    """根据已加载管件的几何参数，自动推荐最佳工艺路线。"""
+    session_id = request.args.get('session_id')
+    if not session_id:
+        return jsonify({'success': False, 'message': '缺少session_id'}), 400
+    with _session_lock:
+        sess = _pp_sessions.get(session_id)
+    if not sess or not sess.get('results'):
+        return jsonify({'success': False, 'message': '会话不存在或分析尚未完成'}), 400
+    results = sess['results']
+
+    cl = float(results.get('actual_z_length') or results.get('centerline_length') or 0)
+    wt = results.get('wall_thickness_data') or []
+    perimeters = [float(r.get('外径周长(mm)', 0)) for r in wt if float(r.get('外径周长(mm)', 0)) > 0]
+    max_d = max(perimeters) / np.pi if perimeters else 0
+    min_d = min(perimeters) / np.pi if perimeters else 0
+    L4 = float(results.get('L4') or 0)
+
+    rec = recommend_pp_method(cl, max_d, min_d, L4)
+    return jsonify({'success': True, **rec})
 
 # In-memory optimization task tracking
 _opt_tasks = {}

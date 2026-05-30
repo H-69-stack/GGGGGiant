@@ -86,6 +86,9 @@ export const ppApi = {
   optimizeResult(taskId) {
     return api.get(`/api/pp/optimize-result?task_id=${encodeURIComponent(taskId)}`)
   },
+  optimizeRecommend(sessionId) {
+    return api.get(`/api/pp/optimize/recommend?session_id=${encodeURIComponent(sessionId)}`)
+  },
   // 工艺设计数据库
   designParamMeta() {
     return api.get('/api/pp/design/param-meta')
