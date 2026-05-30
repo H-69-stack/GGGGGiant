@@ -32,7 +32,6 @@
             :class="{
               selected: confirmedMethod === m.key,
               recommended: recommendInfo?.recommended === m.key,
-              infeasible: !isMethodFeasible(m.key)
             }"
             @click="selectMethod(m.key)"
           >
@@ -44,8 +43,6 @@
               <span v-for="(step, si) in m.steps" :key="si" class="step-tag">{{ step }}</span>
             </div>
             <div class="card-meta">
-              <span v-if="isMethodFeasible(m.key)" class="feasible-tag">✓ 可行</span>
-              <span v-else class="infeasible-tag">⚠ 不可行</span>
               <span class="card-condition">{{ m.condition }}</span>
             </div>
           </div>
@@ -66,7 +63,6 @@
             :class="{
               selected: confirmedMethod === m.key,
               recommended: recommendInfo?.recommended === m.key,
-              infeasible: !isMethodFeasible(m.key)
             }"
             @click="selectMethod(m.key)"
           >
@@ -78,8 +74,6 @@
               <span v-for="(step, si) in m.steps" :key="si" class="step-tag">{{ step }}</span>
             </div>
             <div class="card-meta">
-              <span v-if="isMethodFeasible(m.key)" class="feasible-tag">✓ 可行</span>
-              <span v-else class="infeasible-tag">⚠ 不可行</span>
               <span class="card-condition">{{ m.condition }}</span>
             </div>
           </div>
@@ -547,13 +541,6 @@ const gaMethods = computed(() =>
 const bruteMethods = computed(() =>
   Object.values(METHOD_MAP).filter(m => m.algo === 'brute')
 )
-
-// 判断某方法是否可行（来自推荐接口的 feasible 标记）
-function isMethodFeasible(key) {
-  const opts = recommendInfo.value?.all_options || []
-  const found = opts.find(o => o.method === key)
-  return found ? found.feasible !== false : true
-}
 
 // 选中工艺方法
 function selectMethod(key) {
@@ -1206,14 +1193,6 @@ watch(() => props.sessionId, (sid) => {
 .method-card.recommended .card-title {
   color: #1d5fd4;
 }
-.method-card.infeasible {
-  opacity: 0.5;
-  cursor: default;
-}
-.method-card.infeasible:hover {
-  border-color: #e4e7ed;
-  box-shadow: none;
-}
 
 .card-header {
   display: flex;
@@ -1254,15 +1233,6 @@ watch(() => props.sessionId, (sid) => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.feasible-tag {
-  font-size: 12px;
-  color: #67c23a;
-  font-weight: 600;
-}
-.infeasible-tag {
-  font-size: 12px;
-  color: #909399;
 }
 .card-condition {
   font-size: 11px;
