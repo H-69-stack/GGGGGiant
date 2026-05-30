@@ -1,29 +1,30 @@
 """
 TP Shrink Tube Mold (抽套模) mesh generator.
 
-Geometry (matches old FreeCAD TypeShrinkTubeMold.py):
-  The mold is a HOLLOW SOLID constructed via CSG boolean difference:
-    outer_shell_solid - inner_cavity_solid = hollow mold
+Matches old FreeCAD TypeShrinkTubeMold.py geometry.
 
-  Outer shell (two-stage cylinder):
-    - Small-end cylinder: r=47.5mm (95mm OD), length=5mm
-    - Transition zone: r=47.5→62.5mm step, length=27mm
-    - Large-end cylinder: r=62.5mm (125mm OD), length=T_L+19mm
-    - Small-end bottom: solid disc r=47.5mm
-    - Large-end face: annular ring r=T_D/2→62.5mm
+The mold is a HOLLOW SURFACE OF REVOLUTION:
+  - Draw a closed 2D half-profile polygon (Z=axial mm, R=radius mm)
+  - Revolve 360° around the Z axis
+  - Because the axis is outside the polygon boundary (cavity wall passes
+    through the axis at z=0), the revolution naturally creates a hollow bore
 
-  Inner cavity (型线):
-    - Profile curve defines the hollow bore from small-end to large-end
-    - Top/bottom closed with end caps
+FreeCAD half-profile polygon:
+  Outer wall (small end → large end):
+    (0,0) → (0,47.5) → (5,47.5) → (T_L-27,47.5) → (T_L-27,62.5)
+    → (T_L+19,62.5) → (T_L+19,T_D/2) → (T_L+9,T_D/2)
+  Inner cavity (型线, reversed: large end → small end):
+    (T_L+9,T_D/2) ← ... ← profile_points ← (9,T_d/2) ← (5,T_d/2) ← (0,T_d/2) ← (0,0)
 
-  Z-axis revolution of the cavity profile naturally creates the hollow because
-  the profile passes through the axis (r=0) at the ends.
+The closed polygon is achieved by the cavity returning to the origin (0,0),
+which matches the outer wall's starting point.
 """
 import os
 import io
 import numpy as np
 import trimesh
 from config import DATA_DIR
+
 
 # ─── Fixed outer-dimension constants (from old FreeCAD program) ─────────────────
 _SMALL_END_OUTER_R = 47.5   # 95mm OD small-end cylinder
@@ -33,145 +34,125 @@ _LARGE_END_X0_OFFSET = 27.0  # large-end platform starts at T_L-27
 _LARGE_END_X1_OFFSET = 19.0  # large-end inner→outer step: T_L+19
 
 
-# ─── Boolean mesh assembly ──────────────────────────────────────────────────────
+# ─── Surface of Revolution ─────────────────────────────────────────────────────
 
-def _union_all(meshes, engine='manifold'):
+def _build_revolution_mesh(z_arr, r_arr, n_segments=96):
     """
-    Boolean union of a list of meshes.
-    Returns a single watertight mesh (or None on failure).
+    Build a surface of revolution by rotating a 2D polygon (z_arr, r_arr)
+    around the Z axis.  The polygon forms a CLOSED loop.
+
+    The revolution naturally creates a hollow surface when the polygon
+    boundary passes through (or near) the axis at its ends.
+
+    Args:
+        z_arr: (N,) array of axial positions (mm).
+        r_arr: (N,) array of radii (mm) at each z — may include r=0 points.
+        n_segments: circumferential resolution.
+
+    Returns:
+        trimesh.Trimesh  (hollow tubular surface, open at seam)
     """
-    if not meshes:
-        return None
-    result = meshes[0]
-    for m in meshes[1:]:
-        try:
-            result = result.union(m, engine=engine)
-        except Exception:
-            return None
-    return result
+    z_arr = np.asarray(z_arr, dtype=float)
+    r_arr = np.asarray(r_arr, dtype=float)
+
+    if z_arr.shape != r_arr.shape:
+        raise ValueError("z_arr and r_arr must have same length")
+    if len(z_arr) < 2:
+        raise ValueError("Profile must have at least 2 points")
+
+    n_pts = len(z_arr)
+    theta = np.linspace(0, 2 * np.pi, n_segments, endpoint=False)
+    cos_t, sin_t = np.cos(theta), np.sin(theta)
+
+    vertices, faces = [], []
+    ring_starts = []
+
+    for zi, ri in zip(z_arr, r_arr):
+        ri = max(abs(ri), 0.01)
+        ring_starts.append(len(vertices))
+        for ct, st in zip(cos_t, sin_t):
+            vertices.append([ct * ri, st * ri, zi])
+
+    for k in range(n_pts - 1):
+        a0 = ring_starts[k]
+        b0 = ring_starts[k + 1]
+        for i in range(n_segments):
+            j = (i + 1) % n_segments
+            faces.append([a0 + i, b0 + i, a0 + j])
+            faces.append([a0 + j, b0 + i, b0 + j])
+
+    mesh = trimesh.Trimesh(
+        vertices=np.array(vertices, dtype=np.float64),
+        faces=np.array(faces, dtype=np.int32),
+        process=False,
+    )
+    mesh.merge_vertices()
+    return mesh
 
 
-# ─── Outer shell solid builder ────────────────────────────────────────────────
+# ─── Profile builder ─────────────────────────────────────────────────────────
 
-def _build_outer_shell_solid(T_L, T_D):
+def _build_mold_profile(T_L, T_d, T_D, profile_z, profile_r):
     """
-    Build a watertight solid for the outer mold shell.
-    Assembled from primitives via boolean union.
-    """
-    r_D = T_D / 2.0
-    transition_z1 = max(T_L - _LARGE_END_X0_OFFSET, _SMALL_END_X1 + 0.01)
+    Build the full half-profile polygon arrays (Z and R) for the mold.
 
-    parts = [
-        # Small-end cylinder (r=47.5, height=5)
-        _translate(trimesh.creation.cylinder(
-            radius=_SMALL_END_OUTER_R, height=_SMALL_END_X1, sections=96),
-            z=_SMALL_END_X1 / 2),
+    Polygon traces (clockwise from origin in Z-R plane):
+      1. Outer wall: origin → small-end outer → large-end outer
+      2. Inner cavity: large-end inner → reversed profile → small-end inner → origin
 
-        # Transition section: r=47.5 constant from z=5 to z=T_L-27
-        _translate(trimesh.creation.cylinder(
-            radius=_SMALL_END_OUTER_R,
-            height=max(transition_z1 - _SMALL_END_X1, 0.0),
-            sections=96),
-            z=_SMALL_END_X1 + (transition_z1 - _SMALL_END_X1) / 2),
+    The cavity wall goes from r=T_D/2 at z=T_L+9 down to r=T_d/2 at z=0,
+    passing through the axis at z=0.  Revolving around the Z axis at r=0
+    creates a hollow bore through the mold.
 
-        # Taper step: annular ring r=47.5→62.5
-        _translate(trimesh.creation.annulus(
-            r_min=_SMALL_END_OUTER_R, r_max=_LARGE_END_OUTER_R,
-            height=0.1, sections=96),
-            z=transition_z1 - 0.05),
-
-        # Large-end outer cylinder (r=62.5, from z=T_L-27 to z=T_L+19)
-        _translate(trimesh.creation.cylinder(
-            radius=_LARGE_END_OUTER_R,
-            height=max(T_L + _LARGE_END_X1_OFFSET - transition_z1, 0.0),
-            sections=96),
-            z=transition_z1 + (T_L + _LARGE_END_X1_OFFSET - transition_z1) / 2),
-
-        # Large-end annular face cap: annular ring r=r_D→62.5 at z=T_L+19
-        _translate(trimesh.creation.annulus(
-            r_min=r_D, r_max=_LARGE_END_OUTER_R,
-            height=0.1, sections=96),
-            z=T_L + _LARGE_END_X1_OFFSET - 0.05),
-
-        # Small-end bottom cap: solid disc r=47.5 at z=0
-        _translate(trimesh.creation.annulus(
-            r_min=0.0, r_max=_SMALL_END_OUTER_R,
-            height=0.1, sections=96),
-            z=-0.05),
-    ]
-
-    return _union_all(parts)
-
-
-# ─── Inner cavity solid builder ────────────────────────────────────────────────
-
-def _build_inner_cavity_solid(T_L, T_d, T_D, profile_pts):
-    """
-    Build a watertight solid for the inner cavity bore.
-    Uses a main tapered cylinder approximated from profile data + end caps.
+    Returns:
+        z_arr: (N,) array of Z coordinates
+        r_arr: (N,) array of R coordinates
     """
     r_d = T_d / 2.0
     r_D = T_D / 2.0
-    parts = []
 
-    # Build z and r arrays from profile data
-    if profile_pts:
-        seg_z = [0.0]
-        seg_r = [r_d]
-        for (z, r) in profile_pts:
-            cx = T_L + 9.0 - z
-            cx = max(cx, 0.0)
-            seg_z.append(cx)
-            seg_r.append(max(r, 0.05))
-        seg_z.extend([9.0, 5.0, 0.0])
-        seg_r.extend([r_d, r_d, r_d])
+    # ── 1. Outer wall (small end → large end) ──────────────────────────────
+    outer_z = [
+        0.0,                               # origin (small end, axis)
+        0.0,                               # (0, 47.5)  — small end bottom
+        float(_SMALL_END_X1),             # (5, 47.5)  — small end platform
+        float(max(T_L - _LARGE_END_X0_OFFSET, _SMALL_END_X1 + 0.01)),  # (T_L-27, 47.5)
+        float(max(T_L - _LARGE_END_X0_OFFSET, _SMALL_END_X1 + 0.01)),  # (T_L-27, 62.5) — step
+        float(T_L + _LARGE_END_X1_OFFSET),  # (T_L+19, 62.5)
+        float(T_L + _LARGE_END_X1_OFFSET),  # (T_L+19, T_D/2)
+        float(T_L + 9.0),                  # (T_L+9, T_D/2)  — large end
+    ]
+    outer_r = [
+        0.0,                   # (0, 0)
+        float(_SMALL_END_OUTER_R),  # (0, 47.5)
+        float(_SMALL_END_OUTER_R),  # (5, 47.5)
+        float(_SMALL_END_OUTER_R),  # (T_L-27, 47.5)
+        float(_LARGE_END_OUTER_R),  # (T_L-27, 62.5)
+        float(_LARGE_END_OUTER_R),  # (T_L+19, 62.5)
+        float(r_D),            # (T_L+19, T_D/2)
+        float(r_D),           # (T_L+9, T_D/2)
+    ]
 
-        # Merge consecutive duplicates
-        merged_z, merged_r = [seg_z[0]], [seg_r[0]]
-        for z, r in zip(seg_z[1:], seg_r[1:]):
-            if abs(z - merged_z[-1]) > 0.05:
-                merged_z.append(z)
-                merged_r.append(r)
-            else:
-                merged_r[-1] = r
+    # ── 2. Inner cavity (型线, reversed: large end → small end → origin) ─
+    # FreeCAD: points = points[::-1] — profile goes from large end back to small end
+    # cx = T_L + 9 - z: reverse the profile direction
+    m = len(profile_z)
+    cavity_z = [float(T_L + 9.0)]   # large end cavity entrance
+    cavity_r = [float(r_D)]
+    for i in range(m - 1, -1, -1):
+        cx = T_L + 9.0 - float(profile_z[i])
+        cx = max(cx, 0.0)
+        cavity_z.append(cx)
+        cavity_r.append(max(float(profile_r[i]), 0.01))
+    # Small end: tube exits the mold
+    cavity_z.extend([9.0, float(_SMALL_END_X1), 0.0, 0.0])
+    cavity_r.extend([float(r_d), float(r_d), float(r_d), 0.0])
 
-        # Build cylindrical segments
-        for i in range(len(merged_z) - 1):
-            z0, z1 = merged_z[i], merged_z[i + 1]
-            r0, r1 = merged_r[i], merged_r[i + 1]
-            dz = z1 - z0
-            if dz < 0.05:
-                continue
-            avg_r = (r0 + r1) / 2.0
-            cyl = trimesh.creation.cylinder(radius=avg_r, height=dz, sections=96)
-            cyl = _translate(cyl, z=z0 + dz / 2)
-            parts.append(cyl)
-    else:
-        # Fallback: simple tapered tube
-        main_height = T_L + 9.0
-        avg_r = (r_d + r_D) / 2.0
-        cyl = trimesh.creation.cylinder(radius=avg_r, height=main_height, sections=96)
-        cyl = _translate(cyl, z=main_height / 2)
-        parts.append(cyl)
+    # ── 3. Combine: outer (origin→large end) + reversed cavity (large end→origin)
+    all_z = outer_z + cavity_z[:-1]   # drop last (0,0) — duplicates outer start
+    all_r = outer_r + cavity_r[:-1]
 
-    # Bottom cap: solid disc r=r_d at z=0
-    parts.append(_translate(
-        trimesh.creation.annulus(r_min=0.0, r_max=r_d, height=0.1, sections=96),
-        z=-0.05))
-
-    # Top cap: solid disc r=r_D at z=T_L+9
-    parts.append(_translate(
-        trimesh.creation.annulus(r_min=0.0, r_max=r_D, height=0.1, sections=96),
-        z=T_L + 9.0 - 0.05))
-
-    return _union_all(parts)
-
-
-def _translate(mesh, x=0.0, y=0.0, z=0.0):
-    """Translate mesh by (x, y, z)."""
-    m = mesh.copy()
-    m.apply_translation([x, y, z])
-    return m
+    return np.array(all_z, dtype=float), np.array(all_r, dtype=float)
 
 
 # ─── STEP Export (AP214, pure Python) ─────────────────────────────────────────
@@ -180,7 +161,7 @@ def _write_step_header(f):
     f.write("ISO-10303-21;\n")
     f.write("HEADER;\n")
     f.write("FILE_DESCRIPTION(('Generated by TubeApp TP Mold Generator'),'2;1');\n")
-    f.write("FILE_NAME('TPDrawMold.step','2026-05-30T12:00:00',('TubeApp'),(''),'','','');\n")
+    f.write("FILE_NAME('TPDrawMold.step','2026-05-31T00:00:00',('TubeApp'),(''),'','','');\n")
     f.write("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n")
     f.write("ENDSEC;\n")
     f.write("DATA;\n")
@@ -197,7 +178,10 @@ def _next_entity_id(counter):
 
 
 def mesh_to_step(mesh: trimesh.Trimesh, f):
-    """Write a trimesh mesh to a STEP file (AP214 automotive schema)."""
+    """
+    Write a trimesh mesh to a STEP file (AP214 automotive schema).
+    Writes as MANIFOLD_SOLID_BREP with OPEN_SHELL.
+    """
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     faces = np.asarray(mesh.faces, dtype=np.int32)
     counter = [0]
@@ -209,15 +193,18 @@ def mesh_to_step(mesh: trimesh.Trimesh, f):
             f"'TPDrawMold','TPDrawMold','Generated by TubeApp TP Mold',"
             f"#{_next_entity_id(counter)});\n")
 
+    n_verts = len(verts)
+    n_faces = len(faces)
+
     vert_ids = []
-    for i in range(len(verts)):
+    for i in range(n_verts):
         eid = _next_entity_id(counter)
         vert_ids.append(eid)
         v = verts[i]
         f.write(f"#{eid}=CARTESIAN_POINT('',({v[0]:.6f},{v[1]:.6f},{v[2]:.6f}));\n")
 
     face_ids = []
-    for i in range(len(faces)):
+    for i in range(n_faces):
         eid = _next_entity_id(counter)
         face_ids.append(eid)
         tri = faces[i]
@@ -225,7 +212,7 @@ def mesh_to_step(mesh: trimesh.Trimesh, f):
         f.write(f"#{eid}=POLYLOOP(({vert_ids[v1-1]},{vert_ids[v2-1]},{vert_ids[v3-1]}));\n")
 
     bound_ids = []
-    for i in range(len(faces)):
+    for i in range(n_faces):
         eid = _next_entity_id(counter)
         bound_ids.append(eid)
         f.write(f"#{eid}=FACE_BOUND('',#{face_ids[i]},.T.);\n")
@@ -248,8 +235,12 @@ def mesh_to_step(mesh: trimesh.Trimesh, f):
 
 class TPMoldProcessor:
     """
-    Generates a hollow TP draw-mold (抽套模) via CSG boolean difference:
-      outer_shell_solid - inner_cavity_solid = hollow mold
+    Generates a TP draw-mold (抽套模) as a hollow surface of revolution.
+    Matches old FreeCAD TypeShrinkTubeMold.py exactly:
+      - Draw closed 2D half-profile polygon
+      - Revolve 360° around Z axis
+      - Hollow bore forms naturally because the cavity wall passes through
+        the axis at z=0 (small end of mold)
     """
 
     def __init__(self):
@@ -267,7 +258,7 @@ class TPMoldProcessor:
         self.T_D = float(T_D)
         self.T_d = float(T_d)
 
-    def _build_profile_pts(self):
+    def _extract_profile(self):
         """Extract (z, r) profile curve from perimeter data."""
         if not self.profile_data:
             raise ValueError("profile_data not set")
@@ -287,26 +278,20 @@ class TPMoldProcessor:
         z_grid = np.arange(z_min, z_max + 1e-9, 0.5)
         r_grid = np.interp(z_grid, df_z, df_r, left=df_r[0], right=df_r[-1])
 
-        return [(float(z), float(r)) for z, r in zip(z_grid, r_grid)]
+        return z_grid, r_grid
 
     def generate_model(self) -> trimesh.Trimesh:
-        """Generate the hollow mold via CSG boolean difference."""
+        """Generate the hollow mold as a surface of revolution."""
         if self.T_L is None or self.T_D is None or self.T_d is None:
             raise ValueError("T_L, T_D, T_d must be set")
 
-        profile_pts = self._build_profile_pts()
+        profile_z, profile_r = self._extract_profile()
 
-        # ── Outer shell solid ────────────────────────────────────────────────
-        outer_solid = _build_outer_shell_solid(self.T_L, self.T_D)
-
-        # ── Inner cavity solid ─────────────────────────────────────────────
-        inner_solid = _build_inner_cavity_solid(
-            self.T_L, self.T_d, self.T_D, profile_pts
+        z_arr, r_arr = _build_mold_profile(
+            self.T_L, self.T_d, self.T_D, profile_z, profile_r
         )
 
-        # ── CSG: outer - inner → hollow mold ────────────────────────────────
-        self.mesh = outer_solid.difference(inner_solid, engine='manifold')
-
+        self.mesh = _build_revolution_mesh(z_arr, r_arr, n_segments=96)
         return self.mesh
 
     def export_stl(self, output_path=None):
