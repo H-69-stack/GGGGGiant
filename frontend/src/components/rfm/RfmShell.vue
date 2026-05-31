@@ -77,8 +77,8 @@
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
-        <el-button type="warning" @click="handleDownload">下载STL</el-button>
-        <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载内模STL</el-button>
+        <el-button type="warning" @click="handleDownload">下载STEP</el-button>
+        <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载内模STEP</el-button>
       </div>
     </el-card>
   </div>
@@ -212,7 +212,7 @@ function handleDownload() {
 
 function handleDownloadInner() {
   if (!rfmSessionId.value) return
-  window.open(rfmApi.previewInnerUrl(rfmSessionId.value), '_blank')
+  window.open(rfmApi.downloadInnerUrl(rfmSessionId.value), '_blank')
 }
 </script>
 

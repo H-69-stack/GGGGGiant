@@ -440,28 +440,37 @@ def generate():
         if mesh is None:
             return jsonify({'success': False, 'message': '模型生成失败'}), 500
 
+        # STL for preview (frontend Plotly uses this)
         buf = io.BytesIO()
         mesh.export(file_obj=buf, file_type='stl')
         buf.seek(0)
-        mesh_bytes = buf.getvalue()
+        stl_bytes = buf.getvalue()
+
+        # STEP for download
+        step_bytes = processor.get_step_bytes()
 
         # Store in session
         import base64
-        sess['mesh_bytes_b64'] = base64.b64encode(mesh_bytes).decode()
+        sess['mesh_bytes_b64'] = base64.b64encode(stl_bytes).decode()
+        sess['step_bytes_b64'] = base64.b64encode(step_bytes).decode()
         sess['generated'] = True
         _save_sess(session_id, sess)
 
-        # Also save to disk
+        # Save to disk
         op = sess['operation']
         out_dir = os.path.join(DATA_DIR, f'rfm_{op}')
         os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, f'{session_id}.stl')
-        with open(out_path, 'wb') as f:
-            f.write(mesh_bytes)
+        stl_path = os.path.join(out_dir, f'{session_id}.stl')
+        step_path = os.path.join(out_dir, f'{session_id}.step')
+        with open(stl_path, 'wb') as f:
+            f.write(stl_bytes)
+        with open(step_path, 'wb') as f:
+            f.write(step_bytes)
 
         return jsonify({
             'success': True,
-            'stl_path': out_path,
+            'stl_path': stl_path,
+            'step_path': step_path,
             'vertices': len(mesh.vertices),
             'faces': len(mesh.faces),
         })
@@ -490,21 +499,28 @@ def generate_inner():
         buf = io.BytesIO()
         inner_mesh.export(file_obj=buf, file_type='stl')
         buf.seek(0)
-        inner_bytes = buf.getvalue()
+        inner_stl_bytes = buf.getvalue()
+        inner_step_bytes = processor.get_inner_step_bytes()
 
         import base64
-        sess['inner_mesh_bytes_b64'] = base64.b64encode(inner_bytes).decode()
+        sess['inner_mesh_bytes_b64'] = base64.b64encode(inner_stl_bytes).decode()
+        sess['inner_step_bytes_b64'] = base64.b64encode(inner_step_bytes).decode()
         sess['inner_generated'] = True
         _save_sess(session_id, sess)
 
-        out_path = os.path.join(DATA_DIR, 'rfm_shaping', f'{session_id}_inner.stl')
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        with open(out_path, 'wb') as f:
-            f.write(inner_bytes)
+        out_dir = os.path.join(DATA_DIR, 'rfm_shaping')
+        os.makedirs(out_dir, exist_ok=True)
+        stl_path = os.path.join(out_dir, f'{session_id}_inner.stl')
+        step_path = os.path.join(out_dir, f'{session_id}_inner.step')
+        with open(stl_path, 'wb') as f:
+            f.write(inner_stl_bytes)
+        with open(step_path, 'wb') as f:
+            f.write(inner_step_bytes)
 
         return jsonify({
             'success': True,
-            'stl_path': out_path,
+            'stl_path': stl_path,
+            'step_path': step_path,
             'vertices': len(inner_mesh.vertices),
             'faces': len(inner_mesh.faces),
         })
@@ -535,14 +551,26 @@ def preview_stl(session_id):
 
 
 @rfm_bp.route('/download/<session_id>', methods=['GET'])
-def download_stl(session_id):
-    """Alias for preview_stl."""
-    return preview_stl(session_id)
+def download_step(session_id):
+    """Download the generated model as STEP."""
+    sess = _load_sess(session_id)
+    if sess is None:
+        return jsonify({'success': False, 'message': '会话不存在'}), 404
+    if not sess.get('generated'):
+        return jsonify({'success': False, 'message': '请先生成模型'}), 400
+
+    import base64
+    step_bytes = base64.b64decode(sess['step_bytes_b64'])
+    buf = io.BytesIO(step_bytes)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True,
+                     download_name=f'{session_id}.step',
+                     mimetype='application/step')
 
 
 @rfm_bp.route('/preview-inner/<session_id>', methods=['GET'])
 def preview_inner_stl(session_id):
-    """Download the inner mold STL."""
+    """Download the inner mold STL for preview."""
     sess = _load_sess(session_id)
     if sess is None:
         return jsonify({'success': False, 'message': '会话不存在'}), 404
@@ -556,6 +584,24 @@ def preview_inner_stl(session_id):
     return send_file(buf, as_attachment=True,
                      download_name=f'{session_id}_inner.stl',
                      mimetype='application/octet-stream')
+
+
+@rfm_bp.route('/download-inner/<session_id>', methods=['GET'])
+def download_inner_step(session_id):
+    """Download the inner mold as STEP."""
+    sess = _load_sess(session_id)
+    if sess is None:
+        return jsonify({'success': False, 'message': '会话不存在'}), 404
+    if not sess.get('inner_generated'):
+        return jsonify({'success': False, 'message': '请先生成内模'}), 400
+
+    import base64
+    step_bytes = base64.b64decode(sess['inner_step_bytes_b64'])
+    buf = io.BytesIO(step_bytes)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True,
+                     download_name=f'{session_id}_inner.step',
+                     mimetype='application/step')
 
 
 # ─── Save to database ────────────────────────────────────────────────────────

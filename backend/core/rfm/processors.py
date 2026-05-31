@@ -7,9 +7,11 @@ All four algorithms are ported from the old Streamlit program:
   16_rfm_shaping.py   – 成型模具（外壁形腔+实心内壁）
 """
 import os
+import io
 import numpy as np
 import trimesh
 from config import DATA_DIR
+from core.common.mesh_utils import mesh_to_step_bytes
 
 
 # ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -241,6 +243,12 @@ class BellingProcessor:
         self.mesh.export(output_path)
         return output_path
 
+    def get_step_bytes(self) -> bytes:
+        """Return the model as STEP file bytes."""
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        return mesh_to_step_bytes(self.mesh)
+
 
 # ─── Bending ─────────────────────────────────────────────────────────────────
 
@@ -344,6 +352,11 @@ class BendingProcessor:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         self.mesh.export(output_path)
         return output_path
+
+    def get_step_bytes(self) -> bytes:
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        return mesh_to_step_bytes(self.mesh)
 
 
 # ─── Flattening ───────────────────────────────────────────────────────────────
@@ -491,6 +504,11 @@ class FlatteningProcessor:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         self.mesh.export(output_path)
         return output_path
+
+    def get_step_bytes(self) -> bytes:
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        return mesh_to_step_bytes(self.mesh)
 
 
 # ─── Shaping ─────────────────────────────────────────────────────────────────
@@ -718,6 +736,12 @@ class ShapingProcessor:
         self.mesh.export(output_path)
         return output_path
 
+    def get_step_bytes(self) -> bytes:
+        """Return outer mold as STEP bytes."""
+        if self.mesh is None:
+            raise ValueError("No mesh generated")
+        return mesh_to_step_bytes(self.mesh)
+
     def export_inner_stl(self, output_path=None):
         if self.inner_mesh is None:
             raise ValueError("No inner mold generated")
@@ -726,6 +750,12 @@ class ShapingProcessor:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         self.inner_mesh.export(output_path)
         return output_path
+
+    def get_inner_step_bytes(self) -> bytes:
+        """Return inner mold as STEP bytes."""
+        if self.inner_mesh is None:
+            raise ValueError("No inner mold generated")
+        return mesh_to_step_bytes(self.inner_mesh)
 
 
 # ─── Factory ──────────────────────────────────────────────────────────────────

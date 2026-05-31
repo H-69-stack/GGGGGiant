@@ -31,12 +31,17 @@ export const rfmApi = {
     return api.post('/api/rfm/save', { session_id: sessionId })
   },
 
-  /** Download generated STL */
+  /** Download generated model as STEP */
   downloadUrl(sessionId) {
     return `/api/rfm/download/${sessionId}`
   },
 
-  /** Preview generated STL */
+  /** Download inner mold as STEP (shaping only) */
+  downloadInnerUrl(sessionId) {
+    return `/api/rfm/download-inner/${sessionId}`
+  },
+
+  /** Preview generated STL (for iframe / quick view) */
   previewUrl(sessionId) {
     return `/api/rfm/preview/${sessionId}`
   },
