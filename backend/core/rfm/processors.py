@@ -465,7 +465,7 @@ class FlatteningProcessor:
             if z_pos <= fl:
                 # Flattened segment
                 if has_xy:
-                    short_axis = max(x_sampled[i], y_sampled[i]) - fa
+                    short_axis = min(x_sampled[i], y_sampled[i]) - fa
                     a, b = ellipse_params_from_perimeter(perimeter, short_axis)
                 else:
                     a, b = ellipse_params_from_perimeter(perimeter, None)
@@ -474,7 +474,7 @@ class FlatteningProcessor:
                 # Transition segment
                 t = (z_pos - fl) / tl
                 if has_xy:
-                    short_axis = max(x_sampled[i], y_sampled[i]) - fa
+                    short_axis = min(x_sampled[i], y_sampled[i]) - fa
                     a_end, b_end = ellipse_params_from_perimeter(perimeter, short_axis)
                 else:
                     a_end, b_end = ellipse_params_from_perimeter(perimeter, None)
