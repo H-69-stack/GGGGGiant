@@ -5,19 +5,23 @@ Matches old FreeCAD TypeShrinkTubeMold.py geometry.
 
 The mold is a HOLLOW SURFACE OF REVOLUTION:
   - Draw a closed 2D half-profile polygon (Z=axial mm, R=radius mm)
+    that FULLY ENCLOSES the Z axis WITHOUT passing through it
   - Revolve 360° around the Z axis
-  - Because the axis is outside the polygon boundary (cavity wall passes
-    through the axis at z=0), the revolution naturally creates a hollow bore
+  - Because the polygon surrounds the axis (axis is strictly OUTSIDE the polygon),
+    the revolution naturally creates a hollow bore
 
-FreeCAD half-profile polygon:
-  Outer wall (small end → large end):
-    (0,0) → (0,47.5) → (5,47.5) → (T_L-27,47.5) → (T_L-27,62.5)
-    → (T_L+19,62.5) → (T_L+19,T_D/2) → (T_L+9,T_D/2)
-  Inner cavity (型线, reversed: large end → small end):
-    (T_L+9,T_D/2) ← ... ← profile_points ← (9,T_d/2) ← (5,T_d/2) ← (0,T_d/2) ← (0,0)
-
-The closed polygon is achieved by the cavity returning to the origin (0,0),
-which matches the outer wall's starting point.
+FreeCAD half-profile polygon (clockwise from inner wall at small end):
+  1. Inner cavity wall (small end inner edge):
+       (9, T_d/2) → ...profile... → (T_L+9, T_D/2)
+  2. Horizontal jump to outer wall at large end:
+       (T_L+9, T_D/2) → (T_L+19, T_D/2) → (T_L+19, LARGE_R)
+  3. Outer wall (large end → small end):
+       (T_L+19, LARGE_R) → (T_L+27, LARGE_R) → (T_L+27, SMALL_R)
+       → (5, SMALL_R) → (0, SMALL_R)
+  4. Horizontal jump to inner wall at small end:
+       (0, SMALL_R) → (0, T_d/2) → (5, T_d/2)
+  5. Inner wall (small end → large end, reversed profile):
+       (5, T_d/2) → (9, T_d/2)  ← closes back to start
 """
 import os
 import io
@@ -29,7 +33,7 @@ from config import DATA_DIR
 # ─── Fixed outer-dimension constants (from old FreeCAD program) ─────────────────
 _SMALL_END_OUTER_R = 47.5   # 95mm OD small-end cylinder
 _LARGE_END_OUTER_R = 62.5   # 125mm OD large-end cylinder
-_SMALL_END_X1 = 5.0          # small-end platform length
+_SMALL_END_X1 = 5.0          # small-end platform end
 _LARGE_END_X0_OFFSET = 27.0  # large-end platform starts at T_L-27
 _LARGE_END_X1_OFFSET = 19.0  # large-end inner→outer step: T_L+19
 
@@ -39,18 +43,15 @@ _LARGE_END_X1_OFFSET = 19.0  # large-end inner→outer step: T_L+19
 def _build_revolution_mesh(z_arr, r_arr, n_segments=96):
     """
     Build a surface of revolution by rotating a 2D polygon (z_arr, r_arr)
-    around the Z axis.  The polygon forms a CLOSED loop.
-
-    The revolution naturally creates a hollow surface when the polygon
-    boundary passes through (or near) the axis at its ends.
+    around the Z axis.  The polygon is a CLOSED loop that fully encloses the axis.
 
     Args:
         z_arr: (N,) array of axial positions (mm).
-        r_arr: (N,) array of radii (mm) at each z — may include r=0 points.
+        r_arr: (N,) array of radii (mm) at each z — all > 0 (no r=0 points).
         n_segments: circumferential resolution.
 
     Returns:
-        trimesh.Trimesh  (hollow tubular surface, open at seam)
+        trimesh.Trimesh
     """
     z_arr = np.asarray(z_arr, dtype=float)
     r_arr = np.asarray(r_arr, dtype=float)
@@ -90,67 +91,74 @@ def _build_revolution_mesh(z_arr, r_arr, n_segments=96):
     return mesh
 
 
-# ─── Profile builder ─────────────────────────────────────────────────────────
+# ─── Polygon builder ─────────────────────────────────────────────────────────
 
-def _build_mold_profile(T_L, T_d, T_D, profile_z, profile_r):
+def _build_mold_polygon(T_L, T_d, T_D, profile_z, profile_r):
     """
-    Build the full half-profile polygon arrays (Z and R) for the mold.
+    Build the closed half-profile polygon (Z, R) that fully encloses the Z axis.
 
-    Polygon traces (clockwise from origin in Z-R plane):
-      1. Outer wall: origin → small-end outer → large-end outer
-      2. Inner cavity: large-end inner → reversed profile → small-end inner → origin
+    Polygon trace (clockwise):
+      1. Inner wall: (9, T_d/2) → ... profile reversed ... → (T_L+9, T_D/2)
+      2. Jump to outer wall at large end:
+           (T_L+9, T_D/2) → (T_L+19, T_D/2) → (T_L+19, LARGE_R)
+      3. Outer wall (large end → small end):
+           (T_L+19, LARGE_R) → (T_L+27, LARGE_R)
+           → (T_L+27, SMALL_R) → (5, SMALL_R) → (0, SMALL_R)
+      4. Jump to inner wall at small end:
+           (0, SMALL_R) → (0, T_d/2) → (5, T_d/2)
+      5. Inner wall back to start:
+           (5, T_d/2) → (9, T_d/2)  ← closes polygon
 
-    The cavity wall goes from r=T_D/2 at z=T_L+9 down to r=T_d/2 at z=0,
-    passing through the axis at z=0.  Revolving around the Z axis at r=0
-    creates a hollow bore through the mold.
-
-    Returns:
-        z_arr: (N,) array of Z coordinates
-        r_arr: (N,) array of R coordinates
+    All radii are strictly > 0. The polygon encloses the axis (r=0) entirely.
     """
     r_d = T_d / 2.0
     r_D = T_D / 2.0
 
-    # ── 1. Outer wall (small end → large end) ──────────────────────────────
-    outer_z = [
-        0.0,                               # origin (small end, axis)
-        0.0,                               # (0, 47.5)  — small end bottom
-        float(_SMALL_END_X1),             # (5, 47.5)  — small end platform
-        float(max(T_L - _LARGE_END_X0_OFFSET, _SMALL_END_X1 + 0.01)),  # (T_L-27, 47.5)
-        float(max(T_L - _LARGE_END_X0_OFFSET, _SMALL_END_X1 + 0.01)),  # (T_L-27, 62.5) — step
-        float(T_L + _LARGE_END_X1_OFFSET),  # (T_L+19, 62.5)
-        float(T_L + _LARGE_END_X1_OFFSET),  # (T_L+19, T_D/2)
-        float(T_L + 9.0),                  # (T_L+9, T_D/2)  — large end
-    ]
-    outer_r = [
-        0.0,                   # (0, 0)
-        float(_SMALL_END_OUTER_R),  # (0, 47.5)
-        float(_SMALL_END_OUTER_R),  # (5, 47.5)
-        float(_SMALL_END_OUTER_R),  # (T_L-27, 47.5)
-        float(_LARGE_END_OUTER_R),  # (T_L-27, 62.5)
-        float(_LARGE_END_OUTER_R),  # (T_L+19, 62.5)
-        float(r_D),            # (T_L+19, T_D/2)
-        float(r_D),           # (T_L+9, T_D/2)
-    ]
-
-    # ── 2. Inner cavity (型线, reversed: large end → small end → origin) ─
-    # FreeCAD: points = points[::-1] — profile goes from large end back to small end
-    # cx = T_L + 9 - z: reverse the profile direction
+    # ── 1. Inner wall: start at small end, follow profile to large end ────────
+    # Profile goes from z=0 (small end of TP segment) to z=T_L (large end).
+    # We reverse it (large→small) and offset by +9 to get cavity wall coordinates.
     m = len(profile_z)
-    cavity_z = [float(T_L + 9.0)]   # large end cavity entrance
-    cavity_r = [float(r_D)]
+    inner_z = [float(T_L + 9.0)]   # large end cavity entrance
+    inner_r = [float(r_D)]
     for i in range(m - 1, -1, -1):
         cx = T_L + 9.0 - float(profile_z[i])
         cx = max(cx, 0.0)
-        cavity_z.append(cx)
-        cavity_r.append(max(float(profile_r[i]), 0.01))
-    # Small end: tube exits the mold
-    cavity_z.extend([9.0, float(_SMALL_END_X1), 0.0, 0.0])
-    cavity_r.extend([float(r_d), float(r_d), float(r_d), 0.0])
+        inner_z.append(cx)
+        inner_r.append(max(float(profile_r[i]), 0.01))
 
-    # ── 3. Combine: outer (origin→large end) + reversed cavity (large end→origin)
-    all_z = outer_z + cavity_z[:-1]   # drop last (0,0) — duplicates outer start
-    all_r = outer_r + cavity_r[:-1]
+    # ── 2. Jump to outer wall at large end ────────────────────────────────────
+    jump_z = [
+        float(T_L + _LARGE_END_X1_OFFSET),   # (T_L+19, T_D/2)
+        float(T_L + _LARGE_END_X1_OFFSET),   # (T_L+19, LARGE_R)
+    ]
+    jump_r = [float(r_D), float(_LARGE_END_OUTER_R)]
+
+    # ── 3. Outer wall: large end → small end ─────────────────────────────────
+    outer_z = [
+        float(T_L + _LARGE_END_X0_OFFSET),   # (T_L+27, LARGE_R)
+        float(T_L + _LARGE_END_X0_OFFSET),   # (T_L+27, SMALL_R)
+        float(_SMALL_END_X1),                # (5, SMALL_R)
+        0.0,                                  # (0, SMALL_R)
+    ]
+    outer_r = [
+        float(_LARGE_END_OUTER_R),
+        float(_SMALL_END_OUTER_R),
+        float(_SMALL_END_OUTER_R),
+        float(_SMALL_END_OUTER_R),
+    ]
+
+    # ── 4. Jump to inner wall at small end ────────────────────────────────────
+    jump_back_z = [0.0, 0.0, float(_SMALL_END_X1)]   # (0, SMALL_R)→(0,T_d/2)→(5,T_d/2)
+    jump_back_r = [float(_SMALL_END_OUTER_R), float(r_d), float(r_d)]
+
+    # ── 5. Inner wall: small end back to start ───────────────────────────────
+    # From (5, T_d/2) back to (9, T_d/2) — the inner wall at small end
+    inner_return_z = [float(_SMALL_END_X1), 9.0]   # (5, T_d/2) → (9, T_d/2)
+    inner_return_r = [float(r_d), float(r_d)]
+
+    # ── Combine all segments ───────────────────────────────────────────────────
+    all_z = (inner_z + jump_z + outer_z + jump_back_z + inner_return_z)
+    all_r = (inner_r + jump_r + outer_r + jump_back_r + inner_return_r)
 
     return np.array(all_z, dtype=float), np.array(all_r, dtype=float)
 
@@ -178,10 +186,7 @@ def _next_entity_id(counter):
 
 
 def mesh_to_step(mesh: trimesh.Trimesh, f):
-    """
-    Write a trimesh mesh to a STEP file (AP214 automotive schema).
-    Writes as MANIFOLD_SOLID_BREP with OPEN_SHELL.
-    """
+    """Write a trimesh mesh to a STEP file (AP214 automotive schema)."""
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     faces = np.asarray(mesh.faces, dtype=np.int32)
     counter = [0]
@@ -236,11 +241,11 @@ def mesh_to_step(mesh: trimesh.Trimesh, f):
 class TPMoldProcessor:
     """
     Generates a TP draw-mold (抽套模) as a hollow surface of revolution.
-    Matches old FreeCAD TypeShrinkTubeMold.py exactly:
-      - Draw closed 2D half-profile polygon
-      - Revolve 360° around Z axis
-      - Hollow bore forms naturally because the cavity wall passes through
-        the axis at z=0 (small end of mold)
+    Matches old FreeCAD TypeShrinkTubeMold.py exactly.
+
+    Key difference from old implementation:
+      The polygon does NOT pass through the axis (r=0).
+      Instead it fully encloses the axis, so revolving naturally creates a hollow bore.
     """
 
     def __init__(self):
@@ -287,7 +292,7 @@ class TPMoldProcessor:
 
         profile_z, profile_r = self._extract_profile()
 
-        z_arr, r_arr = _build_mold_profile(
+        z_arr, r_arr = _build_mold_polygon(
             self.T_L, self.T_d, self.T_D, profile_z, profile_r
         )
 
