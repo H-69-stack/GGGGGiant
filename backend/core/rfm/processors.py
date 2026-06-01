@@ -144,12 +144,14 @@ class BellingProcessor:
         self.wall_thickness = 2.0      # mm
         self.length_allowance = 0.0    # mm
         self.mesh = None
+        self.cavity_mesh = None
 
     def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
         self.centerline = centerline
         self.perimeter_data = perimeter_data
 
-    def generate_model(self) -> trimesh.Trimesh:
+    def _build_revolved_mesh(self, radius_offset: float = 0.0, full_length: bool = False) -> trimesh.Trimesh:
+        """Build a circular-section revolved mesh from centerline length/perimeter data."""
         df_z = [row['中心线长度(mm)'] for row in self.perimeter_data]
         df_p = [row['外径周长(mm)'] for row in self.perimeter_data]
         z_arr = np.array(df_z, dtype=float)
@@ -165,24 +167,36 @@ class BellingProcessor:
         z_arr = z_arr[np.sort(uidx)]
         p_arr = p_arr[np.sort(uidx)]
 
-        # Slice to [0, belling_length]
-        target = self.belling_length
-        mask = (z_arr >= 0) & (z_arr <= target)
-        z_s = z_arr[mask]
-        p_s = p_arr[mask]
-        if len(z_s) < 2:
-            # Fallback: constant radius tube
-            r0 = p_s[0] / (2 * np.pi) if len(p_s) > 0 else 10.0
-            z_s = np.array([0.0, target])
-            p_s = np.array([r0 * 2 * np.pi, r0 * 2 * np.pi])
+        if full_length:
+            # 扩口腔体使用完整“中心线长度-外径周长”数据，不按扩口段长度裁剪。
+            z0 = float(z_arr[0]) if len(z_arr) else 0.0
+            z_s = z_arr - z0
+            p_s = p_arr
+            target = float(z_s[-1]) if len(z_s) else 0.0
+            if len(z_s) < 2 or target <= 1e-9:
+                r0 = p_s[0] / (2 * np.pi) if len(p_s) > 0 else 10.0
+                target = max(float(self.belling_length), 1.0)
+                z_s = np.array([0.0, target])
+                p_s = np.array([r0 * 2 * np.pi, r0 * 2 * np.pi])
+        else:
+            # 扩口芯轴仍只生成扩口段。
+            target = self.belling_length
+            mask = (z_arr >= 0) & (z_arr <= target)
+            z_s = z_arr[mask]
+            p_s = p_arr[mask]
+            if len(z_s) < 2:
+                # Fallback: constant radius tube
+                r0 = p_s[0] / (2 * np.pi) if len(p_s) > 0 else 10.0
+                z_s = np.array([0.0, target])
+                p_s = np.array([r0 * 2 * np.pi, r0 * 2 * np.pi])
 
-        # Ensure endpoints
-        if z_s[0] > 0:
-            z_s = np.concatenate([[0.0], z_s])
-            p_s = np.concatenate([[p_s[0]], p_s])
-        if z_s[-1] < target:
-            z_s = np.concatenate([z_s, [target]])
-            p_s = np.concatenate([p_s, [p_s[-1]]])
+            # Ensure endpoints
+            if z_s[0] > 0:
+                z_s = np.concatenate([[0.0], z_s])
+                p_s = np.concatenate([[p_s[0]], p_s])
+            if z_s[-1] < target:
+                z_s = np.concatenate([z_s, [target]])
+                p_s = np.concatenate([p_s, [p_s[-1]]])
 
         # Resample
         resample_step = max(0.2, 2.0)
@@ -190,7 +204,7 @@ class BellingProcessor:
         if len(z_grid) < 2:
             z_grid = np.array([0.0, target])
         p_grid = np.interp(z_grid, z_s, p_s, left=p_s[0], right=p_s[-1])
-        r_grid = np.maximum(p_grid / (2 * np.pi), 0.05)
+        r_grid = np.maximum(p_grid / (2 * np.pi) + radius_offset, 0.05)
 
         # Build surface of revolution
         segments = 96
@@ -226,13 +240,23 @@ class BellingProcessor:
             j = (i + 1) % segments
             faces.append([tc, ring_starts[-1] + i, ring_starts[-1] + j])
 
-        self.mesh = trimesh.Trimesh(vertices=np.array(vertices), faces=np.array(faces), process=False)
-        self.mesh.merge_vertices()
-        self.mesh.remove_duplicate_faces()
-        self.mesh.remove_degenerate_faces()
-        self.mesh.remove_unreferenced_vertices()
-        self.mesh.fix_normals()
+        mesh = trimesh.Trimesh(vertices=np.array(vertices), faces=np.array(faces), process=False)
+        mesh.merge_vertices()
+        mesh.remove_duplicate_faces()
+        mesh.remove_degenerate_faces()
+        mesh.remove_unreferenced_vertices()
+        mesh.fix_normals()
+        return mesh
+
+    def generate_model(self) -> trimesh.Trimesh:
+        # 扩口芯轴按外径形状向内缩壁厚生成；扩口腔体保留原始外径轮廓。
+        self.mesh = self._build_revolved_mesh(radius_offset=-float(self.wall_thickness or 0.0))
         return self.mesh
+
+    def generate_cavity_model(self) -> trimesh.Trimesh:
+        """Generate 扩口腔体 from centerline length + outer perimeter data."""
+        self.cavity_mesh = self._build_revolved_mesh(radius_offset=0.0, full_length=True)
+        return self.cavity_mesh
 
     def export_stl(self, output_path=None):
         if self.mesh is None:
@@ -248,6 +272,12 @@ class BellingProcessor:
         if self.mesh is None:
             raise ValueError("No mesh generated")
         return mesh_to_step_bytes(self.mesh)
+
+    def get_cavity_step_bytes(self) -> bytes:
+        """Return the cavity model as STEP file bytes."""
+        if self.cavity_mesh is None:
+            raise ValueError("No cavity mesh generated")
+        return mesh_to_step_bytes(self.cavity_mesh)
 
 
 # ─── Bending ─────────────────────────────────────────────────────────────────
@@ -365,9 +395,9 @@ class FlatteningProcessor:
     """压扁 – generates an ellipse-section tube (压扁段 + 过渡段 + 圆形段).
 
     Algorithm (from 15_rfm_flattening.py `generate_complete_flattening_tube_model`):
-      1. Flattened segment (z ≤ flattening_length): ellipse with short_axis = max(x_len, y_len) - allowance
+      1. Flattened segment (z ≤ flattening_length): ellipse with short_axis = min(x_len, y_len) - allowance
       2. Transition segment (flattening_length < z ≤ flattening_length + transition_length):
-         linearly interpolate ellipse → circle
+         smoothly interpolate ellipse → circle
       3. Circular segment (z > flattening_length + transition_length): circle
       4. Each ellipse is sized from perimeter + short_axis using the exact old formula.
     """
@@ -377,7 +407,7 @@ class FlatteningProcessor:
         self.perimeter_data = []        # [{ 中心线长度(mm), 外径周长(mm), x_length, y_length }, ...]
         self.flattening_length = 200.0   # mm
         self.flattening_allowance = 0.0  # mm
-        self.transition_length = 5.0    # mm
+        self.transition_length = 150.0    # mm
         self.num_sections = 200
         self.mesh = None
 
@@ -418,8 +448,14 @@ class FlatteningProcessor:
             y_arr = y_arr[sort_idx]
 
         # Straight Z-axis centerline
-        total_len = float(z_arr[-1]) if len(z_arr) > 0 else self.flattening_length
-        n_total = int(self.num_sections)
+        fl = max(float(self.flattening_length), 0.0)
+        tl = max(float(self.transition_length), 0.0)
+        fa = self.flattening_allowance
+
+        # Extend centerline to accommodate flattening + transition length
+        # The total length is at least fl + tl, but can be longer if the tube is longer
+        total_len = max(fl + tl if tl > 0 else fl, float(z_arr[-1]) if len(z_arr) > 0 else fl)
+        n_total = max(int(self.num_sections), int(np.ceil(total_len / 5.0)) + 1)
         z_positions = np.linspace(0, total_len, n_total)
         centerline_sampled = np.column_stack([np.zeros(n_total),
                                                np.zeros(n_total),
@@ -437,21 +473,19 @@ class FlatteningProcessor:
         else:
             x_sampled = y_sampled = np.zeros(n_total) + 20.0
 
-        fl = self.flattening_length
-        tl = self.transition_length
-        fa = self.flattening_allowance
+        def flattened_axes(perimeter: float, x_len: float, y_len: float) -> tuple[float, float]:
+            """Axes of the flattened ellipse at one station."""
+            if has_xy:
+                # x_length/y_length are full section extents; ellipse_params_from_perimeter
+                # expects the full short-axis length and halves it internally.
+                short_axis = max(min(float(x_len), float(y_len)) - fa, 0.1)
+                return ellipse_params_from_perimeter(perimeter, short_axis)
+            a, b = ellipse_params_from_perimeter(perimeter, None)
+            return a, b * 0.6
 
-        # Precompute ellipse params at flattening end
-        if has_xy:
-            x_fl = float(np.interp(fl, z_positions, x_sampled, left=x_sampled[0], right=x_sampled[-1]))
-            y_fl = float(np.interp(fl, z_positions, y_sampled, left=y_sampled[0], right=y_sampled[-1]))
-            short_fl = max(x_fl, y_fl) - fa
-            a_fl, b_fl = ellipse_params_from_perimeter(p_interp(fl), short_fl)
-        else:
-            short_fl = None
-            a_fl = b_fl = p_interp(fl) / (2 * np.pi)
-
-        circ_r = p_interp(fl + tl) / (2 * np.pi)
+        def smoothstep(t: float) -> float:
+            t = min(max(float(t), 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t)
 
         sections = []
         n_pts = 32
@@ -462,25 +496,19 @@ class FlatteningProcessor:
             if perimeter <= 0 or np.isnan(perimeter):
                 perimeter = 10.0
 
-            if z_pos <= fl:
+            if z_pos <= fl or tl <= 1e-9:
                 # Flattened segment
-                if has_xy:
-                    short_axis = min(x_sampled[i], y_sampled[i]) - fa
-                    a, b = ellipse_params_from_perimeter(perimeter, short_axis)
+                if tl <= 1e-9 and z_pos > fl:
+                    a = b = perimeter / (2 * np.pi)
                 else:
-                    a, b = ellipse_params_from_perimeter(perimeter, None)
-                    a, b = a, b * 0.6   # default flattening aspect
-            elif z_pos <= fl + tl:
+                    a, b = flattened_axes(perimeter, x_sampled[i], y_sampled[i])
+            elif z_pos < fl + tl:
                 # Transition segment
-                t = (z_pos - fl) / tl
-                if has_xy:
-                    short_axis = min(x_sampled[i], y_sampled[i]) - fa
-                    a_end, b_end = ellipse_params_from_perimeter(perimeter, short_axis)
-                else:
-                    a_end, b_end = ellipse_params_from_perimeter(perimeter, None)
-                    a_end, b_end = a_end, b_end * 0.6
-                a = a_fl + (circ_r - a_fl) * t
-                b = b_fl + (circ_r - b_fl) * t
+                t = smoothstep((z_pos - fl) / tl)
+                a_flat, b_flat = flattened_axes(perimeter, x_sampled[i], y_sampled[i])
+                circ_r = perimeter / (2 * np.pi)
+                a = a_flat + (circ_r - a_flat) * t
+                b = b_flat + (circ_r - b_flat) * t
             else:
                 # Circular segment
                 a = b = perimeter / (2 * np.pi)
@@ -516,19 +544,22 @@ class FlatteningProcessor:
 class ShapingProcessor:
     """成型 – generates two mold models:
       1. Outer cavity mold  – the original tube shape
-      2. Solid inner mold  – rebuilt from inner-wall sections
-
-    Algorithm (from 16_rfm_shaping.py):
-      1. Extract sections at delta=5mm.
-      2. Separate inner/outer wall points per section (convex-hull centroid method).
-      3. Build solid mesh from inner-wall sections.
-      4. Outer cavity = original mesh.
+      2. Solid inner-diameter mold – outer cavity contours offset inward by wall thickness
     """
 
     def __init__(self):
         self.mesh = None          # original mesh (outer cavity)
         self.inner_mesh = None    # solid inner mold
-        self.sections = []        # raw 2D section points
+        self.sections = []        # ordered outer section contours, (N, 2)
+        self.section_positions = []
+        self.centerline = None
+        self.perimeter_data = []
+        self.inner_max_sections = 28
+        self.inner_section_points = 80
+
+    def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
+        self.centerline = centerline
+        self.perimeter_data = perimeter_data
 
     def set_mesh(self, mesh: trimesh.Trimesh):
         self.mesh = mesh.copy()
@@ -560,8 +591,58 @@ class ShapingProcessor:
             self.mesh = mesh
         self.extract_sections(delta=5.0)
 
+    @staticmethod
+    def _polygon_area(pts: np.ndarray) -> float:
+        if pts is None or len(pts) < 3:
+            return 0.0
+        x = pts[:, 0]
+        y = pts[:, 1]
+        return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+    @staticmethod
+    def _ordered_fallback(pts: np.ndarray) -> np.ndarray:
+        if pts is None or len(pts) < 3:
+            return np.zeros((0, 2))
+        pts = np.asarray(pts, dtype=float)[:, :2]
+        center = pts.mean(axis=0)
+        angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+        return pts[np.argsort(angles)]
+
+    def _outer_contour_from_section(self, section) -> np.ndarray:
+        """Return the largest closed 2D loop from a trimesh section."""
+        if section is None:
+            return np.zeros((0, 2))
+        planar = section.to_planar()
+        path2d = planar[0] if isinstance(planar, tuple) else planar
+
+        discrete = getattr(path2d, 'discrete', [])
+        if callable(discrete):
+            discrete = discrete()
+
+        loops = []
+        for loop in discrete or []:
+            arr = np.asarray(loop, dtype=float)
+            if arr.ndim != 2 or arr.shape[0] < 3:
+                continue
+            arr = arr[:, :2]
+            if np.linalg.norm(arr[0] - arr[-1]) < 1e-6:
+                arr = arr[:-1]
+            if len(arr) >= 3:
+                loops.append(arr)
+
+        if not loops and getattr(path2d, 'vertices', None) is not None:
+            fallback = self._ordered_fallback(np.asarray(path2d.vertices, dtype=float))
+            if len(fallback) >= 3:
+                loops.append(fallback)
+
+        if not loops:
+            return np.zeros((0, 2))
+
+        # The outer wall is the loop with the largest enclosed area.
+        return max(loops, key=lambda pts: abs(self._polygon_area(pts)))
+
     def extract_sections(self, delta: float = 5.0):
-        """Extract 2D section point clouds from mesh at `delta` mm intervals."""
+        """Extract ordered outer contours from mesh at `delta` mm intervals."""
         if self.mesh is None:
             raise ValueError("No mesh loaded for section extraction")
         bounds = self.mesh.bounds
@@ -571,74 +652,16 @@ class ShapingProcessor:
         z_min, z_max = bounds[0][2], bounds[1][2]
         z_positions = np.arange(z_min + delta / 2, z_max, delta)
         self.sections = []
+        self.section_positions = []
         for z in z_positions:
             try:
                 sec = self.mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
-                if sec is not None:
-                    planar = sec.to_planar()
-                    if planar and len(planar) > 0 and planar[0] is not None:
-                        pts = planar[0].vertices
-                        if len(pts) > 0:
-                            self.sections.append(pts[:, :2])  # (N, 2)
-                            continue
-                self.sections.append(np.zeros((0, 2)))
+                contour = self._outer_contour_from_section(sec)
             except Exception:
-                self.sections.append(np.zeros((0, 2)))
+                contour = np.zeros((0, 2))
+            self.sections.append(contour)
+            self.section_positions.append(float(z))
         return self.sections
-
-    def identify_inner_outer(self, shrink_ratio: float = 0.99):
-        """Separate each section into outer / inner wall points (convex-hull centroid method)."""
-        from scipy.spatial import ConvexHull
-        from scipy.interpolate import splprep, splev
-
-        outer_list, inner_list = [], []
-        for section_2d in self.sections:
-            if section_2d.ndim != 2 or section_2d.shape[1] != 2 or len(section_2d) < 4:
-                outer_list.append(np.zeros((0, 2)))
-                inner_list.append(np.zeros((0, 2)))
-                continue
-
-            try:
-                centroid = section_2d.mean(axis=0)
-                hull = ConvexHull(section_2d)
-                hull_pts = section_2d[hull.vertices]
-
-                angles = np.arctan2(hull_pts[:, 1] - centroid[1], hull_pts[:, 0] - centroid[0])
-                sorted_idx = np.argsort(angles)
-                sorted_hull = hull_pts[sorted_idx]
-                closed = np.vstack([sorted_hull, sorted_hull[0]])
-
-                tck, u = splprep([closed[:, 0], closed[:, 1]], s=0, k=3, per=True)
-                u_new = np.linspace(0, 1, 100)
-                smooth_curve = np.column_stack(splev(u_new, tck))
-
-                vectors = smooth_curve - centroid
-                shrunk = centroid + vectors * shrink_ratio
-
-                def point_in_polygon(pt, poly):
-                    x, y = pt
-                    inside = False
-                    p1x, p1y = poly[0]
-                    for i in range(len(poly)):
-                        p2x, p2y = poly[i % len(poly)]
-                        if min(p1y, p2y) < y <= max(p1y, p2y):
-                            if p1y != p2y:
-                                xi = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
-                            else:
-                                xi = p1x
-                            if x <= xi:
-                                inside = not inside
-                        p1x, p1y = p2x, p2y
-                    return inside
-
-                mask = np.array([point_in_polygon(p, shrunk) for p in section_2d])
-                outer_list.append(section_2d[~mask])
-                inner_list.append(section_2d[mask])
-            except Exception:
-                outer_list.append(np.zeros((0, 2)))
-                inner_list.append(np.zeros((0, 2)))
-
-        return outer_list, inner_list
 
     def generate_model(self) -> trimesh.Trimesh:
         """Generate outer cavity mold = original mesh."""
@@ -647,47 +670,81 @@ class ShapingProcessor:
         return self.mesh
 
     def generate_inner_mold(self) -> trimesh.Trimesh:
-        """Generate solid inner mold from inner-wall sections."""
+        """Generate solid inner-diameter mold by shrinking outer contours by wall thickness."""
         if not self.sections:
             self.extract_sections()
-        _, inner_sections = self.identify_inner_outer()
 
-        # Filter valid sections
-        valid = [s for s in inner_sections if len(s) >= 3]
-        if len(valid) < 5:
-            # Fallback: solid cylinder
-            bounds = self.mesh.bounds if self.mesh else None
-            if bounds is not None:
-                height = bounds[1][2] - bounds[0][2]
-                center_xy = bounds.mean(axis=0)[:2]
-                r = float(np.mean(np.linalg.norm(self.mesh.vertices[:, :2] - center_xy, axis=1)) * 0.75)
-                cyl = trimesh.creation.cylinder(radius=r, height=height, sections=32)
-                cyl.apply_translation([center_xy[0], center_xy[1], height / 2 + bounds[0][2]])
-                self.inner_mesh = cyl
-                return cyl
-            raise ValueError("Cannot generate inner mold: insufficient section data")
+        if self.mesh is None or self.mesh.bounds is None:
+            raise ValueError("No mesh loaded")
 
-        # Resample each section to fixed number of points
-        from scipy.interpolate import splprep, splev
+        z_data = []
+        thickness_data = []
+        for row in self.perimeter_data:
+            wt = row.get('修改后壁厚(mm)')
+            if wt is None:
+                wt = row.get('壁厚(mm)')
+            z = row.get('中心线长度(mm)')
+            if wt is None or z is None:
+                continue
+            wt = float(wt)
+            if wt > 0:
+                z_data.append(float(z))
+                thickness_data.append(wt)
+        if len(z_data) < 2:
+            raise ValueError("缺少中心线长度-壁厚数据，无法生成实心内径模型")
 
-        def resample_section(pts, n_target=250):
+        z_data = np.asarray(z_data, dtype=float)
+        thickness_data = np.asarray(thickness_data, dtype=float)
+        sort_idx = np.argsort(z_data)
+        z_data = z_data[sort_idx]
+        thickness_data = thickness_data[sort_idx]
+
+        bounds = self.mesh.bounds
+        z_min, z_max = float(bounds[0][2]), float(bounds[1][2])
+        data_len = float(z_data[-1]) if z_data[-1] > z_data[0] else max(z_max - z_min, 1.0)
+
+        def station_from_mesh_z(z: float) -> float:
+            if z_max - z_min < 1e-9:
+                return float(z)
+            return (float(z) - z_min) / (z_max - z_min) * data_len
+
+        def wall_thickness_at(z: float) -> float:
+            station = station_from_mesh_z(z)
+            return float(np.interp(station, z_data, thickness_data,
+                                   left=thickness_data[0], right=thickness_data[-1]))
+
+        def shrink_section(pts: np.ndarray, thickness: float) -> np.ndarray:
+            center = pts.mean(axis=0)
+            vectors = pts - center
+            radii = np.linalg.norm(vectors, axis=1)
+            if len(radii) == 0:
+                return np.zeros((0, 2))
+            min_radius = max(float(np.min(radii)) * 0.2, 0.05)
+            new_radii = np.maximum(radii - thickness, min_radius)
+            scale = np.divide(new_radii, radii, out=np.zeros_like(radii), where=radii > 1e-9)
+            return center + vectors * scale[:, None]
+
+        def resample_section(pts, n_target=None):
+            n_target = int(n_target or self.inner_section_points)
             if len(pts) < 3:
                 return np.zeros((n_target, 2))
-            centroid = pts.mean(axis=0)
-            angles = np.arctan2(pts[:, 1] - centroid[1], pts[:, 0] - centroid[0])
-            sorted_idx = np.argsort(angles)
-            sorted_pts = pts[sorted_idx]
-            closed = np.vstack([sorted_pts, sorted_pts[0]])
+            pts = np.asarray(pts, dtype=float)
+            closed = np.vstack([pts, pts[0]])
+            seg = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+            dist = np.concatenate([[0.0], np.cumsum(seg)])
+            if dist[-1] < 1e-9:
+                return np.repeat(pts[:1], n_target, axis=0)
             try:
-                tck, u = splprep([closed[:, 0], closed[:, 1]], s=3, k=3, per=True)
-                u_new = np.linspace(u.min(), u.max(), n_target)
-                x_new, y_new = splev(u_new, tck)
-                result = np.column_stack([x_new, y_new])
-                if not self._is_clockwise(result[:-1]):
-                    result = result[::-1]
-                return result[:-1]
+                from scipy.interpolate import splprep, splev
+                smooth = max(dist[-1] * 0.10, 1.5)
+                tck, _ = splprep([closed[:, 0], closed[:, 1]], s=smooth, k=3, per=True)
+                u_new = np.linspace(0.0, 1.0, n_target, endpoint=False)
+                return np.column_stack(splev(u_new, tck))
             except Exception:
-                return pts[:n_target] if len(pts) >= n_target else np.pad(pts, ((0, n_target - len(pts)), (0, 0)))
+                sample = np.linspace(0.0, dist[-1], n_target, endpoint=False)
+                x = np.interp(sample, dist, closed[:, 0])
+                y = np.interp(sample, dist, closed[:, 1])
+                return np.column_stack([x, y])
 
         def is_clockwise(pts):
             s = 0.0
@@ -697,9 +754,27 @@ class ShapingProcessor:
                 s += (x2 - x1) * (y2 + y1)
             return s > 0
 
-        self._is_clockwise = is_clockwise
+        valid = []
+        for z, section in zip(self.section_positions, self.sections):
+            if section.ndim != 2 or section.shape[1] != 2 or len(section) < 3:
+                continue
+            inner_section = shrink_section(section, wall_thickness_at(z))
+            if len(inner_section) >= 3:
+                valid.append((float(z), resample_section(inner_section)))
 
-        resampled = [resample_section(s) for s in valid]
+        if len(valid) < 2:
+            raise ValueError("外径形腔截面不足，无法生成实心内径模型")
+
+        if len(valid) > self.inner_max_sections:
+            keep_idx = np.linspace(0, len(valid) - 1, self.inner_max_sections)
+            keep_idx = np.unique(np.round(keep_idx).astype(int))
+            valid = [valid[int(i)] for i in keep_idx]
+
+        z_valid = [item[0] for item in valid]
+        resampled = [item[1] for item in valid]
+        if not is_clockwise(resampled[0]):
+            resampled = [sec[::-1] for sec in resampled]
+
         # Align sections
         aligned = [resampled[0]]
         for sec in resampled[1:]:
@@ -712,19 +787,24 @@ class ShapingProcessor:
                     best_shift = shift
             aligned.append(np.roll(sec, best_shift, axis=0))
 
+        for _ in range(3):
+            if len(aligned) < 5:
+                break
+            smoothed = [aligned[0]]
+            for i in range(1, len(aligned) - 1):
+                smoothed.append(0.25 * aligned[i - 1] + 0.5 * aligned[i] + 0.25 * aligned[i + 1])
+            smoothed.append(aligned[-1])
+            aligned = smoothed
+
         # Build 3D sections
-        z_start = 0.0
-        z_step = (self.mesh.bounds[1][2] - self.mesh.bounds[0][2]) / len(aligned) if self.mesh else 10.0
         sections_3d = []
         n_pts = len(aligned[0])
         for i, sec_2d in enumerate(aligned):
-            z = z_start + i * z_step
+            z = z_valid[i]
             sec_3d = np.column_stack([sec_2d[:, 0], sec_2d[:, 1], np.full(n_pts, z)])
             sections_3d.append(sec_3d)
 
-        self.inner_mesh = loft_sections(np.array([[0, 0, z] for z in
-                                 np.linspace(z_start, z_start + (len(aligned) - 1) * z_step, len(aligned))]),
-                                 sections_3d)
+        self.inner_mesh = loft_sections(np.array([[0, 0, z] for z in z_valid]), sections_3d)
         return self.inner_mesh
 
     def export_stl(self, output_path=None):

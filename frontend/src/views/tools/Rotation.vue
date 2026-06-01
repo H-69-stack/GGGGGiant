@@ -13,26 +13,39 @@
       />
 
       <el-form label-width="120px">
-        <el-form-item label="STL文件">
+        <el-form-item label="模型文件">
           <el-upload
+            drag
             :auto-upload="false"
             :limit="1"
-            accept=".stl,.STL"
+            accept=".stp,.STP,.step,.STEP"
             :on-change="handleFileChange"
             :on-remove="handleFileRemove"
           >
-            <template #trigger>
-              <el-button type="primary">选择STL文件</el-button>
-            </template>
+            <div class="upload-area">
+              <el-icon class="el-icon--upload"><upload-filled /></el-icon>
+              <div class="el-upload__text">
+                拖拽 STP/STEP 文件到此处，或 <em>点击选择文件</em>
+              </div>
+              <div class="el-upload__tip">
+                仅支持 .stp、.step，旋转后下载为 STP/STEP
+              </div>
+            </div>
           </el-upload>
+          <div v-if="selectedFile" class="selected-file">已选择：{{ selectedFile.name }}</div>
         </el-form-item>
 
         <el-form-item>
           <el-button type="primary" @click="handleUpload" :loading="loadingUpload" :disabled="!selectedFile">
-            上传STL
+            上传模型
           </el-button>
         </el-form-item>
       </el-form>
+
+      <div v-if="sessionId" class="section">
+        <h4>模型预览</h4>
+        <StlViewer :key="previewKey" :url="previewUrl" height="360" />
+      </div>
 
       <div v-if="sessionId" class="section">
         <h4>旋转操作</h4>
@@ -85,7 +98,7 @@
             <el-button @click="handleReset" :disabled="!sessionId">重置旋转</el-button>
           </el-col>
           <el-col :span="12">
-            <el-button type="primary" @click="handleDownload" :disabled="!sessionId">下载旋转后 STL</el-button>
+            <el-button type="primary" @click="handleDownload" :disabled="!sessionId">下载旋转后模型（STP/STEP）</el-button>
           </el-col>
         </el-row>
 
@@ -101,16 +114,31 @@
 <script setup>
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { UploadFilled } from '@element-plus/icons-vue'
 import axios from 'axios'
+import StlViewer from '@/components/StlViewer.vue'
 
 const selectedFile = ref(null)
 const sessionId = ref(null)
 const loadingUpload = ref(false)
 const rotationMatrix = ref(null)
-const filename = ref('rotated.stl')
+const filename = ref('rotated.step')
+const previewUrl = ref('')
+const previewKey = ref(0)
 
 function handleFileChange(file) { selectedFile.value = file.raw }
-function handleFileRemove() { selectedFile.value = null; sessionId.value = null; rotationMatrix.value = null }
+function handleFileRemove() {
+  selectedFile.value = null
+  sessionId.value = null
+  rotationMatrix.value = null
+  previewUrl.value = ''
+}
+
+function refreshPreview() {
+  if (!sessionId.value) return
+  previewUrl.value = `/api/rotation/preview/${sessionId.value}?v=${Date.now()}`
+  previewKey.value++
+}
 
 async function handleUpload() {
   if (!selectedFile.value) return
@@ -124,6 +152,8 @@ async function handleUpload() {
     if (res.data.success) {
       sessionId.value = res.data.session_id
       filename.value = res.data.filename
+      rotationMatrix.value = null
+      refreshPreview()
       ElMessage.success('上传成功')
     } else {
       ElMessage.error(res.data.message || '上传失败')
@@ -146,6 +176,7 @@ async function handleRotate(axis, degrees) {
       ElMessage.success(`旋转 ${axis.toUpperCase()} ${degrees}° 完成`)
       // Update rotation matrix display (accumulate)
       updateRotationMatrix(axis, degrees)
+      refreshPreview()
     } else {
       ElMessage.error(res.data.message || '旋转失败')
     }
@@ -173,6 +204,7 @@ async function handleReset() {
     const res = await axios.post('/api/rotation/reset', { session_id: sessionId.value })
     if (res.data.success) {
       rotationMatrix.value = null
+      refreshPreview()
       ElMessage.success('已重置')
     }
   } catch (e) { ElMessage.error('重置失败') }
@@ -205,5 +237,23 @@ async function handleDownload() {
   padding: 8px 12px;
   border-radius: 4px;
   white-space: pre;
+}
+.upload-area { padding: 8px 0; }
+.selected-file {
+  margin-top: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+:deep(.el-upload-dragger) {
+  padding: 14px 20px;
+  min-height: 104px;
+}
+:deep(.el-upload-dragger .el-icon--upload) {
+  margin-bottom: 6px;
+  font-size: 34px;
+}
+:deep(.el-upload__tip) {
+  margin-top: 4px;
+  line-height: 1.2;
 }
 </style>

@@ -8,16 +8,40 @@ const api = axios.create({
   },
 })
 
-// Response interceptor for error handling
-api.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('user')
-      window.location.href = '/login'
+function attachRequestAuth(instance) {
+  instance.interceptors.request.use((config) => {
+    const token = localStorage.getItem('authToken')
+    if (token) {
+      config.headers = config.headers || {}
+      config.headers['X-Auth-Token'] = token
     }
-    return Promise.reject(error)
-  }
-)
+    return config
+  })
+}
+
+function attachResponseHandler(instance) {
+  instance.interceptors.response.use(
+    (response) => response,
+    (error) => {
+      const requestUrl = error.config?.url || ''
+      const isLoginRequest = requestUrl.includes('/api/auth/login')
+      const isOnLoginPage = window.location.pathname === '/login'
+
+      if (error.response?.status === 401 && !isLoginRequest && !isOnLoginPage) {
+        localStorage.removeItem('user')
+        localStorage.removeItem('authToken')
+        localStorage.removeItem('licenseValid')
+        localStorage.removeItem('licenseInfo')
+        window.location.href = '/login'
+      }
+      return Promise.reject(error)
+    }
+  )
+}
+
+attachRequestAuth(api)
+attachRequestAuth(axios)
+attachResponseHandler(api)
+attachResponseHandler(axios)
 
 export default api

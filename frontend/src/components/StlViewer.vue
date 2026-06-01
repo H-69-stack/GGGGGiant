@@ -7,6 +7,7 @@ import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 const props = defineProps({
   url: { type: String, default: '' },
@@ -16,7 +17,8 @@ const props = defineProps({
 })
 
 const containerRef = ref(null)
-let scene, camera, renderer, controls, mesh
+let scene, camera, renderer, controls, mesh, axesGroup
+let pendingGeometry = null
 
 onMounted(() => {
   console.log('[StlViewer] onMounted, url:', props.url)
@@ -26,6 +28,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  pendingGeometry = null
   if (renderer) {
     renderer.dispose()
     renderer.forceContextLoss()
@@ -42,6 +45,9 @@ watch(() => props.data, (val) => {
 })
 
 function initScene() {
+  if (renderer) {
+    return
+  }
   const container = containerRef.value
   if (!container) { console.error('[StlViewer] container not found'); return }
   const width = container.clientWidth
@@ -79,7 +85,82 @@ function initScene() {
   scene.add(grid)
 
   animate()
+  if (pendingGeometry) {
+    const geometry = pendingGeometry
+    pendingGeometry = null
+    addGeometry(geometry)
+  }
   console.log('[StlViewer] Scene initialized, renderer attached')
+}
+
+function createAxisLabel(text, color, labelSize) {
+  const canvas = document.createElement('canvas')
+  canvas.width = 512
+  canvas.height = 256
+  const ctx = canvas.getContext('2d')
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.font = 'bold 190px Arial'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = color
+  ctx.lineWidth = 12
+  ctx.strokeStyle = '#ffffff'
+  ctx.strokeText(text, canvas.width / 2, canvas.height / 2)
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2)
+
+  const texture = new THREE.CanvasTexture(canvas)
+  const material = new THREE.SpriteMaterial({ map: texture, transparent: true })
+  const sprite = new THREE.Sprite(material)
+  sprite.scale.set(labelSize, labelSize * 0.5, 1)
+  return sprite
+}
+
+function addAxisArrow(axis, color, length, radius, headLength) {
+  const dirMap = {
+    x: new THREE.Vector3(1, 0, 0),
+    y: new THREE.Vector3(0, 1, 0),
+    z: new THREE.Vector3(0, 0, 1),
+  }
+  const arrow = new THREE.ArrowHelper(
+    dirMap[axis],
+    new THREE.Vector3(0, 0, 0),
+    length,
+    color,
+    headLength,
+    radius * 5
+  )
+  arrow.line.material.linewidth = 8
+  axesGroup.add(arrow)
+}
+
+function updateAxes(size) {
+  if (!scene) return
+  if (axesGroup) {
+    scene.remove(axesGroup)
+  }
+
+  const axisLength = Math.max(size * 1.1, 130)
+  const axisRadius = Math.max(axisLength * 0.012, 4)
+  const headLength = axisLength * 0.16
+  const labelSize = Math.max(size * 0.9, 90)
+  axesGroup = new THREE.Group()
+  addAxisArrow('x', 0xff3333, axisLength, axisRadius, headLength)
+  addAxisArrow('y', 0x22aa22, axisLength, axisRadius, headLength)
+  addAxisArrow('z', 0x2266ff, axisLength, axisRadius, headLength)
+
+  const xLabel = createAxisLabel('X', '#ff3333', labelSize)
+  xLabel.position.set(axisLength * 1.18, 0, 0)
+  axesGroup.add(xLabel)
+
+  const yLabel = createAxisLabel('Y', '#22aa22', labelSize)
+  yLabel.position.set(0, axisLength * 1.18, 0)
+  axesGroup.add(yLabel)
+
+  const zLabel = createAxisLabel('Z', '#2266ff', labelSize)
+  zLabel.position.set(0, 0, axisLength * 1.18)
+  axesGroup.add(zLabel)
+
+  scene.add(axesGroup)
 }
 
 function animate() {
@@ -107,12 +188,17 @@ function loadFromUrl(url) {
         return
       }
       const loader = new STLLoader()
-      const geometry = loader.parse(buffer)
+      const geometry = prepareGeometry(loader.parse(buffer))
       if (!geometry || !geometry.attributes.position || geometry.attributes.position.count === 0) {
         console.error('[StlViewer] Geometry has no vertices')
         return
       }
       console.log('[StlViewer] parsed geometry, vertices:', geometry.attributes.position.count)
+      if (!scene || !camera || !controls) {
+        pendingGeometry = geometry
+        initScene()
+        return
+      }
       addGeometry(geometry)
     })
     .catch(err => {
@@ -127,9 +213,14 @@ function loadFromData(data) {
   }
   try {
     const loader = new STLLoader()
-    const geometry = loader.parse(data)
+    const geometry = prepareGeometry(loader.parse(data))
     if (!geometry || !geometry.attributes.position || geometry.attributes.position.count === 0) {
       console.warn('[StlViewer] Geometry has no vertices, skipping')
+      return
+    }
+    if (!scene || !camera || !controls) {
+      pendingGeometry = geometry
+      initScene()
       return
     }
     addGeometry(geometry)
@@ -138,8 +229,20 @@ function loadFromData(data) {
   }
 }
 
+function prepareGeometry(geometry) {
+  const prepared = mergeVertices(geometry, 1e-4)
+  prepared.computeVertexNormals()
+  prepared.normalizeNormals()
+  return prepared
+}
+
 function addGeometry(geometry) {
   console.log('[StlViewer] addGeometry, mesh exists:', !!mesh)
+  if (!scene || !camera || !controls) {
+    pendingGeometry = geometry
+    initScene()
+    return
+  }
   if (mesh) scene.remove(mesh)
 
   const material = new THREE.MeshPhongMaterial({
@@ -160,6 +263,7 @@ function addGeometry(geometry) {
   const size = new THREE.Vector3()
   box.getSize(size)
   const maxDim = Math.max(size.x, size.y, size.z)
+  updateAxes(maxDim)
   const fitHeight = maxDim * 1.8
   camera.position.set(fitHeight * 0.7, fitHeight * 0.7, fitHeight)
   camera.lookAt(0, 0, 0)

@@ -141,18 +141,14 @@ const routes = [
       {
         path: 'admin/register',
         name: 'AdminRegister',
-        component: () => import('../views/admin/Register.vue')
+        component: () => import('../views/admin/Register.vue'),
+        meta: { requiresAdmin: true }
       },
       // Tools
       {
         path: 'tools/rotation',
         name: 'RotationTool',
         component: () => import('../views/tools/Rotation.vue')
-      },
-      {
-        path: 'tools/stl-reader',
-        name: 'StlReader',
-        component: () => import('../views/tools/StlReader.vue')
       },
     ]
   },

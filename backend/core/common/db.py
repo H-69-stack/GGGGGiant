@@ -300,7 +300,7 @@ _TAPER_CREATE_SQL = {
         'B000': """CREATE TABLE IF NOT EXISTS B000 (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
             '%%CD' TEXT NOT NULL, '%%CA' TEXT NOT NULL, '%%CB' TEXT NOT NULL,
-            L TEXT NOT NULL, L_m TEXT NOT NULL, L_s TEXT NOT NULL,
+            L TEXT NOT NULL, L_m TEXT NOT NULL,
             line1 TEXT NOT NULL, line2 TEXT NOT NULL, line3 TEXT NOT NULL,
             line4 TEXT NOT NULL, line5 TEXT NOT NULL, line6 TEXT NOT NULL,
             line7 TEXT NOT NULL, line8 TEXT NOT NULL, line9 TEXT NOT NULL,
@@ -333,7 +333,7 @@ _TAPER_CREATE_SQL = {
         'B000': """CREATE TABLE IF NOT EXISTS B000 (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
             '%%CD' TEXT NOT NULL, '%%CA' TEXT NOT NULL, '%%CB' TEXT NOT NULL,
-            L TEXT NOT NULL, L_m TEXT NOT NULL, L_s TEXT NOT NULL,
+            L TEXT NOT NULL, L_m TEXT NOT NULL,
             line1 TEXT NOT NULL, line2 TEXT NOT NULL, line3 TEXT NOT NULL,
             line4 TEXT NOT NULL, line5 TEXT NOT NULL, line6 TEXT NOT NULL,
             line7 TEXT NOT NULL, line8 TEXT NOT NULL, line9 TEXT NOT NULL,
@@ -470,6 +470,7 @@ class UserDB:
 
     def update_user(self, data):
         user_id = int(data['id'])
+        allowed_fields = {'name', 'password', 'license', 'authority', 'workrole'}
         with get_connection(USER_DB) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id FROM user WHERE id = ?", (user_id,))
@@ -478,9 +479,15 @@ class UserDB:
             fields = []
             values = []
             for key, value in data.items():
-                if key != 'id':
-                    fields.append(f"{key} = ?")
-                    values.append(value)
+                if key == 'id':
+                    continue
+                if key not in allowed_fields:
+                    return False, f'不允许更新字段: {key}'
+                fields.append(f"{key} = ?")
+                values.append(value)
+            if not fields:
+                return False, '没有可更新的信息'
+            fields.append("updated_at = CURRENT_TIMESTAMP")
             values.append(user_id)
             cursor.execute(f"UPDATE user SET {', '.join(fields)} WHERE id = ?", values)
             conn.commit()
@@ -556,9 +563,15 @@ class MoldDB:
                     '设计者': '设计者', '车种规格': '车种规格'}
             if table_name == 'B000':
                 return {'%%CD': '%%CD', '%%CA': '%%CA', '%%CB': '%%CB',
-                        'L': 'L', 'L_m': 'L_m', 'L_s': 'L_s',
+                        'L': 'L', 'L_m': 'L_m',
                         **{f'line{i}': f'line{i}' for i in range(1, 16)},
                         **base}
+            if table_name in ('C000', 'J000'):
+                return {'A': 'A', **base}
+            if table_name == 'E000':
+                return {'B': 'B', 'D': 'D', **base}
+            if table_name in ('I000', 'H000'):
+                return {'B': 'B', **base}
             return base
         return {}
 

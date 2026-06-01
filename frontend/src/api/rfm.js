@@ -26,6 +26,11 @@ export const rfmApi = {
     return api.post('/api/rfm/generate-inner', { session_id: sessionId })
   },
 
+  /** Generate belling cavity model (belling only) */
+  generateCavity(sessionId) {
+    return api.post('/api/rfm/generate-cavity', { session_id: sessionId })
+  },
+
   /** Save to database */
   save(sessionId) {
     return api.post('/api/rfm/save', { session_id: sessionId })
@@ -41,14 +46,27 @@ export const rfmApi = {
     return `/api/rfm/download-inner/${sessionId}`
   },
 
+  /** Download belling cavity as STEP */
+  downloadCavityUrl(sessionId) {
+    return `/api/rfm/download-cavity/${sessionId}`
+  },
+
   /** Preview generated STL (for iframe / quick view) */
-  previewUrl(sessionId) {
-    return `/api/rfm/preview/${sessionId}`
+  previewUrl(sessionId, cacheKey = '') {
+    const suffix = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''
+    return `/api/rfm/preview/${sessionId}${suffix}`
   },
 
   /** Preview inner mold STL (shaping) */
-  previewInnerUrl(sessionId) {
-    return `/api/rfm/preview-inner/${sessionId}`
+  previewInnerUrl(sessionId, cacheKey = '') {
+    const suffix = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''
+    return `/api/rfm/preview-inner/${sessionId}${suffix}`
+  },
+
+  /** Preview belling cavity STL */
+  previewCavityUrl(sessionId, cacheKey = '') {
+    const suffix = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''
+    return `/api/rfm/preview-cavity/${sessionId}${suffix}`
   },
 
   /** Legacy: list tubes from tube_analysis.db */

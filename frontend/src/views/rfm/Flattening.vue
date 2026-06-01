@@ -12,7 +12,7 @@
               <el-input-number v-model="config.flattening_allowance" :min="0" :max="50" :step="0.1" :precision="2" />
             </el-form-item>
             <el-form-item label="过渡段长度 (mm)">
-              <el-input-number v-model="config.transition_length" :min="0" :max="50" :step="1" :precision="1" />
+              <el-input-number v-model="config.transition_length" :min="0" :max="200" :step="1" :precision="1" />
             </el-form-item>
           </el-form>
         </template>

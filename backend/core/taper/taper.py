@@ -148,6 +148,8 @@ class TaperCalculator:
         Extracts machine from graph number prefix and table name from suffix.
         """
         for mold_name, mold in self.mold_objects.items():
+            if hasattr(mold, '_compute_line_params'):
+                mold._compute_line_params()
             params = mold.get_params()
             if params is None or params.empty:
                 continue

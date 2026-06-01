@@ -11,8 +11,12 @@
         :rules="rules"
         label-width="80px"
       >
-        <el-form-item label="用户名" prop="username">
-          <el-input v-model="form.username" placeholder="请输入用户名" />
+        <el-form-item label="账号" prop="id">
+          <el-input-number v-model="form.id" :min="1" :step="1" style="width: 100%;" />
+        </el-form-item>
+
+        <el-form-item label="姓名" prop="name">
+          <el-input v-model="form.name" placeholder="请输入姓名" />
         </el-form-item>
 
         <el-form-item label="密码" prop="password">
@@ -23,12 +27,23 @@
           <el-input v-model="form.confirmPassword" type="password" show-password placeholder="请再次输入密码" />
         </el-form-item>
 
-        <el-form-item label="角色" prop="role">
-          <el-select v-model="form.role" placeholder="选择用户角色">
+        <el-form-item label="许可证" prop="license">
+          <el-input v-model="form.license" placeholder="请输入许可证" />
+        </el-form-item>
+
+        <el-form-item label="工作角色" prop="workrole">
+          <el-select v-model="form.workrole" placeholder="选择工作角色">
             <el-option label="ALL (全部权限)" value="ALL" />
             <el-option label="工艺规划" value="工艺规划" />
             <el-option label="模具设计" value="模具设计" />
             <el-option label="硬膜成型" value="硬膜成型" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="权限" prop="authority">
+          <el-select v-model="form.authority" placeholder="选择权限">
+            <el-option label="user" value="user" />
+            <el-option label="admin" value="admin" />
           </el-select>
         </el-form-item>
 
@@ -51,10 +66,13 @@ const formRef = ref()
 const loading = ref(false)
 
 const form = reactive({
-  username: '',
+  id: 1,
+  name: '',
   password: '',
   confirmPassword: '',
-  role: 'ALL'
+  license: '',
+  workrole: 'ALL',
+  authority: 'user'
 })
 
 const validateConfirm = (rule, value, callback) => {
@@ -66,16 +84,19 @@ const validateConfirm = (rule, value, callback) => {
 }
 
 const rules = {
-  username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
+  id: [{ required: true, message: '请输入账号', trigger: 'blur' }],
+  name: [{ required: true, message: '请输入姓名', trigger: 'blur' }],
   password: [
     { required: true, message: '请输入密码', trigger: 'blur' },
-    { min: 6, message: '密码长度至少6位', trigger: 'blur' }
+    { min: 8, message: '密码长度至少8位', trigger: 'blur' }
   ],
+  license: [{ required: true, message: '请输入许可证', trigger: 'blur' }],
   confirmPassword: [
     { required: true, message: '请确认密码', trigger: 'blur' },
     { validator: validateConfirm, trigger: 'blur' }
   ],
-  role: [{ required: true, message: '请选择角色', trigger: 'change' }]
+  workrole: [{ required: true, message: '请选择工作角色', trigger: 'change' }],
+  authority: [{ required: true, message: '请选择权限', trigger: 'change' }]
 }
 
 async function handleRegister() {
@@ -85,9 +106,12 @@ async function handleRegister() {
   loading.value = true
   try {
     const res = await axios.post('/api/auth/register', {
-      username: form.username,
+      id: form.id,
+      name: form.name,
       password: form.password,
-      role: form.role
+      license: form.license,
+      workrole: form.workrole,
+      authority: form.authority
     })
     if (res.data.success) {
       ElMessage.success('注册成功')

@@ -56,36 +56,51 @@
         <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
       </el-descriptions>
 
-      <!-- 3D Preview — shape operation has two viewers (outer + inner) -->
+      <!-- 3D Preview — operations with paired models use two viewers -->
       <div v-if="props.operation === 'shaping'">
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
           <el-tab-pane label="外径形腔" name="outer">
             <div class="viewer-wrap">
-              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" :url="rfmApi.previewUrl(rfmSessionId)" height="380" />
+              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" :url="outerPreviewUrl" height="380" />
             </div>
           </el-tab-pane>
-          <el-tab-pane label="实心内壁" name="inner">
+          <el-tab-pane label="实心内径" name="inner">
             <div class="viewer-wrap">
-              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" :url="rfmApi.previewInnerUrl(rfmSessionId)" height="380" />
+              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" :url="innerPreviewUrl" height="380" />
+            </div>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+      <div v-else-if="props.operation === 'belling'">
+        <el-tabs v-model="activePreviewTab" style="margin-top:8px">
+          <el-tab-pane label="扩口芯轴" name="mandrel">
+            <div class="viewer-wrap">
+              <StlViewer ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="扩口腔体" name="cavity">
+            <div class="viewer-wrap">
+              <StlViewer ref="cavityViewerRef" :key="cavityPreviewKey" :url="cavityPreviewUrl" height="380" />
             </div>
           </el-tab-pane>
         </el-tabs>
       </div>
       <div v-else class="viewer-wrap">
-        <StlViewer ref="viewerRef" :key="previewKey" :url="rfmApi.previewUrl(rfmSessionId)" height="380" />
+        <StlViewer ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
       </div>
 
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
-        <el-button type="warning" @click="handleDownload">下载STEP</el-button>
-        <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载内模STEP</el-button>
+        <el-button type="warning" @click="handleDownload">{{ primaryDownloadText }}</el-button>
+        <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载实心内径STEP</el-button>
+        <el-button v-if="hasCavityModel" type="info" @click="handleDownloadCavity">下载扩口腔体STEP</el-button>
       </div>
     </el-card>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, watch, nextTick } from 'vue'
+import { computed, ref, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
@@ -103,21 +118,38 @@ const generating = ref(false)
 const saving = ref(false)
 const sessionReady = ref(false)
 const hasInnerMold = ref(false)
+const hasCavityModel = ref(false)
 const resultInfo = ref({ vertices: 0, faces: 0 })
 const previewKey = ref(0)
 const outerPreviewKey = ref(0)
 const innerPreviewKey = ref(0)
+const cavityPreviewKey = ref(0)
+const previewUrl = ref('')
+const outerPreviewUrl = ref('')
+const innerPreviewUrl = ref('')
+const cavityPreviewUrl = ref('')
 const activePreviewTab = ref('outer')
 const rfmSessionId = ref('')
 const viewerRef = ref(null)
 const outerViewerRef = ref(null)
 const innerViewerRef = ref(null)
+const cavityViewerRef = ref(null)
 const config = reactive({})
+const _configInitialized = ref(false)
+
+const primaryDownloadText = computed(() => {
+  if (props.operation === 'belling') return '下载扩口芯轴STEP'
+  if (props.operation === 'shaping') return '下载外径形腔STEP'
+  return '下载STEP'
+})
 
 watch(
   () => rfmStore.designParams,
   (params) => {
     if (!params || Object.keys(params).length === 0) return
+    // Only reset config on first load; don't reset if user already modified it
+    if (_configInitialized.value) return
+    _configInitialized.value = true
     if (props.operation === 'belling') {
       config.belling_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.length_allowance = 0
@@ -125,7 +157,7 @@ watch(
     } else if (props.operation === 'flattening') {
       config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.flattening_allowance = 0
-      config.transition_length = 5.0
+      config.transition_length = 150.0
     } else if (props.operation === 'bending') {
       config.num_sections = 152
       config.flattening_executed = false
@@ -141,6 +173,8 @@ async function handleGenerate() {
   }
   generating.value = true
   sessionReady.value = false
+    hasInnerMold.value = false
+    hasCavityModel.value = false
   try {
     const designId = rfmStore.designRecord?.id
     const initRes = await rfmApi.initFromDesign(designId, props.operation)
@@ -149,7 +183,6 @@ async function handleGenerate() {
       return
     }
     const sid = initRes.data.session_id
-
     await rfmApi.process(sid, { ...config })
 
     const genRes = await rfmApi.generate(sid)
@@ -165,15 +198,48 @@ async function handleGenerate() {
     rfmSessionId.value = sid
 
     if (props.operation === 'shaping') {
-      // generate-inner first, then let viewer fetch via :url prop
-      try {
-        await rfmApi.generateInner(sid)
-        hasInnerMold.value = true
-      } catch { /* optional */ }
+      activePreviewTab.value = 'outer'
+      const outerCacheKey = Date.now()
+      outerPreviewUrl.value = rfmApi.previewUrl(sid, outerCacheKey)
       outerPreviewKey.value++
-      innerPreviewKey.value++
+      sessionReady.value = true
+
+      try {
+        const innerRes = await rfmApi.generateInner(sid)
+        if (!innerRes.data.success) {
+          throw new Error(innerRes.data.message || '实心内径生成失败')
+        }
+        hasInnerMold.value = true
+        innerPreviewUrl.value = rfmApi.previewInnerUrl(sid, Date.now())
+        innerPreviewKey.value++
+      } catch (e) {
+        hasInnerMold.value = false
+        innerPreviewUrl.value = ''
+        ElMessage.error(e.response?.data?.message || e.message || '实心内径生成失败')
+      }
+      rfmSessionId.value = sid
+    } else if (props.operation === 'belling') {
+      activePreviewTab.value = 'mandrel'
+      previewUrl.value = rfmApi.previewUrl(sid, Date.now())
+      previewKey.value++
+      sessionReady.value = true
+
+      try {
+        const cavityRes = await rfmApi.generateCavity(sid)
+        if (!cavityRes.data.success) {
+          throw new Error(cavityRes.data.message || '扩口腔体生成失败')
+        }
+        hasCavityModel.value = true
+        cavityPreviewUrl.value = rfmApi.previewCavityUrl(sid, Date.now())
+        cavityPreviewKey.value++
+      } catch (e) {
+        hasCavityModel.value = false
+        cavityPreviewUrl.value = ''
+        ElMessage.error(e.response?.data?.message || e.message || '扩口腔体生成失败')
+      }
       rfmSessionId.value = sid
     } else {
+      previewUrl.value = rfmApi.previewUrl(sid, Date.now())
       previewKey.value++
       rfmSessionId.value = sid
     }
@@ -191,6 +257,7 @@ async function handleGenerate() {
 async function regenerate() {
   sessionReady.value = false
   hasInnerMold.value = false
+  hasCavityModel.value = false
   await handleGenerate()
 }
 
@@ -213,6 +280,11 @@ function handleDownload() {
 function handleDownloadInner() {
   if (!rfmSessionId.value) return
   window.open(rfmApi.downloadInnerUrl(rfmSessionId.value), '_blank')
+}
+
+function handleDownloadCavity() {
+  if (!rfmSessionId.value) return
+  window.open(rfmApi.downloadCavityUrl(rfmSessionId.value), '_blank')
 }
 </script>
 

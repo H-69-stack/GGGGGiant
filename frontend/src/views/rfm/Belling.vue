@@ -25,7 +25,7 @@
 import { ElMessage } from 'element-plus'
 import RfmShell from '@/components/rfm/RfmShell.vue'
 
-function onGenerated() { ElMessage.success('扩口芯轴模型已生成') }
+function onGenerated() { ElMessage.success('扩口芯轴和扩口腔体模型已生成') }
 </script>
 
 <style scoped>

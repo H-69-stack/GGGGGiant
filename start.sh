@@ -87,7 +87,7 @@ start_frontend() {
   echo "Starting frontend on :${FRONTEND_PORT} ..."
   (
     cd "${ROOT_DIR}/frontend"
-    HTTP_PROXY="" HTTPS_PROXY="" nohup npx vite > "${FRONTEND_LOG}" 2>&1 &
+    HTTP_PROXY="" HTTPS_PROXY="" nohup npx vite --host 127.0.0.1 > "${FRONTEND_LOG}" 2>&1 &
     echo $! > "${FRONTEND_PID_FILE}"
   )
 }
@@ -97,12 +97,12 @@ status() {
   bpid="$(read_pid_file "${BACKEND_PID_FILE}")"
   fpid="$(read_pid_file "${FRONTEND_PID_FILE}")"
   if is_pid_running "${bpid}"; then
-    echo "Backend : running (pid ${bpid})  http://localhost:${BACKEND_PORT}"
+    echo "Backend : running (pid ${bpid})  http://127.0.0.1:${BACKEND_PORT}"
   else
     echo "Backend : stopped"
   fi
   if is_pid_running "${fpid}"; then
-    echo "Frontend: running (pid ${fpid})  http://localhost:${FRONTEND_PORT}"
+    echo "Frontend: running (pid ${fpid})  http://127.0.0.1:${FRONTEND_PORT}"
   else
     echo "Frontend: stopped"
   fi

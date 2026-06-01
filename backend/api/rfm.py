@@ -80,8 +80,9 @@ def _build_processor_from_sess(sess: dict):
     if hasattr(proc, 'set_session_data'):
         cl = sess.get('centerline')
         pd = sess.get('perimeter_data', [])
-        if cl and len(cl) > 0:
-            proc.set_session_data(np.array(cl), pd)
+        centerline = np.array(cl) if cl and len(cl) > 0 else None
+        if centerline is not None or pd:
+            proc.set_session_data(centerline, pd)
 
     # Rebuild shaping mesh from stored STL path
     if isinstance(proc, ShapingProcessor):
@@ -114,7 +115,7 @@ def _build_processor_from_sess(sess: dict):
     elif isinstance(proc, FlatteningProcessor):
         proc.flattening_length = float(cfg.get('flattening_length', 200.0))
         proc.flattening_allowance = float(cfg.get('flattening_allowance', 0.0))
-        proc.transition_length = float(cfg.get('transition_length', 5.0))
+        proc.transition_length = float(cfg.get('transition_length', 150.0))
 
     # Restore generated mesh bytes if available
     if sess.get('mesh_bytes_b64'):
@@ -123,6 +124,9 @@ def _build_processor_from_sess(sess: dict):
     if sess.get('inner_mesh_bytes_b64'):
         import base64
         proc._cached_inner_bytes = base64.b64decode(sess['inner_mesh_bytes_b64'])
+    if sess.get('cavity_mesh_bytes_b64'):
+        import base64
+        proc._cached_cavity_bytes = base64.b64decode(sess['cavity_mesh_bytes_b64'])
 
     return proc
 
@@ -215,8 +219,11 @@ def init_from_design():
                 '中心线长度(mm)': float(row.get('中心线长度(mm)', 0)),
                 '外径周长(mm)': float(row.get('外径周长(mm)', 0)),
             }
-            if row.get('壁厚(mm)') is not None:
-                entry['壁厚(mm)'] = float(row['壁厚(mm)'])
+            wall_thickness = row.get('修改后壁厚(mm)')
+            if wall_thickness is None:
+                wall_thickness = row.get('壁厚(mm)')
+            if wall_thickness is not None:
+                entry['壁厚(mm)'] = float(wall_thickness)
             for key in ('x_length', 'y_length'):
                 if key in row and row[key] is not None:
                     entry[key] = float(row[key])
@@ -267,6 +274,7 @@ def init_from_design():
             'mesh_data': mesh_data,
             'generated': False,
             'inner_generated': False,
+            'cavity_generated': False,
         }
         _save_sess(session_id, sess_data)
         _processor_cache[session_id] = processor
@@ -329,8 +337,11 @@ def init_from_pp():
             entry = {
                 '中心线长度(mm)': float(row.get('中心线长度(mm)', 0)),
                 '外径周长(mm)': float(row.get('外径周长(mm)', 0)),
-                '壁厚(mm)': float(row.get('壁厚(mm)', 0)) if row.get('壁厚(mm)') is not None else None,
             }
+            wall_thickness = row.get('修改后壁厚(mm)')
+            if wall_thickness is None:
+                wall_thickness = row.get('壁厚(mm)')
+            entry['壁厚(mm)'] = float(wall_thickness) if wall_thickness is not None else None
             for key in ('x_length', 'y_length'):
                 if key in row and row[key] is not None:
                     entry[key] = float(row[key])
@@ -367,6 +378,7 @@ def init_from_pp():
             'mesh_data': pp_data.get('mesh_data'),
             'generated': False,
             'inner_generated': False,
+            'cavity_generated': False,
         }
         _save_sess(session_id, sess_data)
         _processor_cache[session_id] = processor
@@ -416,7 +428,7 @@ def process():
     elif isinstance(processor, FlatteningProcessor):
         processor.flattening_length = float(config.get('flattening_length', 200.0))
         processor.flattening_allowance = float(config.get('flattening_allowance', 0.0))
-        processor.transition_length = float(config.get('transition_length', 5.0))
+        processor.transition_length = float(config.get('transition_length', 150.0))
 
     return jsonify({'success': True, 'message': '配置已保存'})
 
@@ -530,6 +542,59 @@ def generate_inner():
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
+@rfm_bp.route('/generate-cavity', methods=['POST'])
+def generate_cavity():
+    """Generate the belling outer cavity model (only for Belling operation)."""
+    data = request.get_json() or {}
+    session_id = data.get('session_id')
+
+    try:
+        sess = _load_sess(session_id)
+        if sess is None:
+            return jsonify({'success': False, 'message': f'会话不存在: {session_id}'}), 400
+        processor = _get_proc(session_id, op='belling')
+    except ValueError as e:
+        return jsonify({'success': False, 'message': str(e)}), 400
+
+    if not isinstance(processor, BellingProcessor):
+        return jsonify({'success': False, 'message': '扩口腔体只适用于扩口工序'}), 400
+
+    try:
+        cavity_mesh = processor.generate_cavity_model()
+        buf = io.BytesIO()
+        cavity_mesh.export(file_obj=buf, file_type='stl')
+        buf.seek(0)
+        cavity_stl_bytes = buf.getvalue()
+        cavity_step_bytes = processor.get_cavity_step_bytes()
+
+        import base64
+        sess['cavity_mesh_bytes_b64'] = base64.b64encode(cavity_stl_bytes).decode()
+        sess['cavity_step_bytes_b64'] = base64.b64encode(cavity_step_bytes).decode()
+        sess['cavity_generated'] = True
+        _save_sess(session_id, sess)
+
+        out_dir = os.path.join(DATA_DIR, 'rfm_belling')
+        os.makedirs(out_dir, exist_ok=True)
+        stl_path = os.path.join(out_dir, f'{session_id}_cavity.stl')
+        step_path = os.path.join(out_dir, f'{session_id}_cavity.step')
+        with open(stl_path, 'wb') as f:
+            f.write(cavity_stl_bytes)
+        with open(step_path, 'wb') as f:
+            f.write(cavity_step_bytes)
+
+        return jsonify({
+            'success': True,
+            'stl_path': stl_path,
+            'step_path': step_path,
+            'vertices': len(cavity_mesh.vertices),
+            'faces': len(cavity_mesh.faces),
+        })
+
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
 # ─── Preview / Download ────────────────────────────────────────────────────────
 
 @rfm_bp.route('/preview/<session_id>', methods=['GET'])
@@ -545,9 +610,13 @@ def preview_stl(session_id):
     mesh_bytes = base64.b64decode(sess['mesh_bytes_b64'])
     buf = io.BytesIO(mesh_bytes)
     buf.seek(0)
-    return send_file(buf, as_attachment=True,
-                     download_name=f'{session_id}.stl',
-                     mimetype='application/octet-stream')
+    response = send_file(buf, as_attachment=True,
+                         download_name=f'{session_id}.stl',
+                         mimetype='application/octet-stream')
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
 
 
 @rfm_bp.route('/download/<session_id>', methods=['GET'])
@@ -581,9 +650,13 @@ def preview_inner_stl(session_id):
     inner_bytes = base64.b64decode(sess['inner_mesh_bytes_b64'])
     buf = io.BytesIO(inner_bytes)
     buf.seek(0)
-    return send_file(buf, as_attachment=True,
-                     download_name=f'{session_id}_inner.stl',
-                     mimetype='application/octet-stream')
+    response = send_file(buf, as_attachment=True,
+                         download_name=f'{session_id}_inner.stl',
+                         mimetype='application/octet-stream')
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
 
 
 @rfm_bp.route('/download-inner/<session_id>', methods=['GET'])
@@ -601,6 +674,46 @@ def download_inner_step(session_id):
     buf.seek(0)
     return send_file(buf, as_attachment=True,
                      download_name=f'{session_id}_inner.step',
+                     mimetype='application/step')
+
+
+@rfm_bp.route('/preview-cavity/<session_id>', methods=['GET'])
+def preview_cavity_stl(session_id):
+    """Download the belling cavity STL for preview."""
+    sess = _load_sess(session_id)
+    if sess is None:
+        return jsonify({'success': False, 'message': '会话不存在'}), 404
+    if not sess.get('cavity_generated'):
+        return jsonify({'success': False, 'message': '请先生成扩口腔体'}), 400
+
+    import base64
+    cavity_bytes = base64.b64decode(sess['cavity_mesh_bytes_b64'])
+    buf = io.BytesIO(cavity_bytes)
+    buf.seek(0)
+    response = send_file(buf, as_attachment=True,
+                         download_name=f'{session_id}_cavity.stl',
+                         mimetype='application/octet-stream')
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    return response
+
+
+@rfm_bp.route('/download-cavity/<session_id>', methods=['GET'])
+def download_cavity_step(session_id):
+    """Download the belling cavity as STEP."""
+    sess = _load_sess(session_id)
+    if sess is None:
+        return jsonify({'success': False, 'message': '会话不存在'}), 404
+    if not sess.get('cavity_generated'):
+        return jsonify({'success': False, 'message': '请先生成扩口腔体'}), 400
+
+    import base64
+    step_bytes = base64.b64decode(sess['cavity_step_bytes_b64'])
+    buf = io.BytesIO(step_bytes)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True,
+                     download_name=f'{session_id}_cavity.step',
                      mimetype='application/step')
 
 
@@ -707,6 +820,12 @@ def load_db_tube():
         mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
 
         processor = get_processor(operation)
+        centerline_pts = results.get('center_line', {}).get('points', [])
+        centerline = np.array(centerline_pts) if isinstance(centerline_pts, list) and len(centerline_pts) > 0 else None
+        perimeter_data = results.get('wall_thickness_data', [])
+        if hasattr(processor, 'set_session_data'):
+            processor.set_session_data(centerline, perimeter_data)
+
         if isinstance(processor, ShapingProcessor):
             processor.set_mesh(mesh)
             processor.extract_sections(delta=5.0)
@@ -722,11 +841,12 @@ def load_db_tube():
             'operation': operation,
             'config': {},
             'pp_session_id': f"db_{tube_id}",
-            'centerline': results.get('center_line', {}).get('points', []),
-            'perimeter_data': results.get('wall_thickness_data', []),
+            'centerline': centerline_pts,
+            'perimeter_data': perimeter_data,
             'mesh_data': mesh_data,
             'generated': False,
             'inner_generated': False,
+            'cavity_generated': False,
         }
         _save_sess(session_id, sess_data)
         _processor_cache[session_id] = processor

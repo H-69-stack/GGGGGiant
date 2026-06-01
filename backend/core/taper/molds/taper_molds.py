@@ -99,19 +99,25 @@ def _line_data_from_json(raw_data):
     """Convert line_data from JSON (list of [x, y]) into np.array for old code.
 
     Old code expects a DataFrame-like structure where column 0 = length, column 1 = diameter.
-    JSON from API is a flat list: [x1, y1, x2, y2, ...]
+    JSON from API can be [{X, Y}, ...], [[x, y], ...], or [x1, y1, x2, y2, ...].
     """
     if not raw_data:
         return None
     if np is None:
         return raw_data
-    # Handle both formats: [[x,y], ...] or [x1,y1,x2,y2,...]
-    flat = raw_data
-    if flat and isinstance(flat[0], (list, tuple)):
-        arr = np.array(flat)
+    first = raw_data[0]
+    if isinstance(first, dict):
+        arr = np.array([
+            [
+                item.get('X', item.get('x', item.get(0, 0))),
+                item.get('Y', item.get('y', item.get(1, 0))),
+            ]
+            for item in raw_data
+        ], dtype=float)
+    elif isinstance(first, (list, tuple)):
+        arr = np.array(raw_data, dtype=float)
     else:
-        # Interleave into pairs
-        arr = np.array(list(zip(flat[::2], flat[1::2])))
+        arr = np.array(list(zip(raw_data[::2], raw_data[1::2])), dtype=float)
     return arr
 
 
@@ -316,7 +322,7 @@ class C000:
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max - 0.2, 2))
+        self.parameters['A'] = str(round(D - 2 * T_max - 0.2, 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -354,7 +360,7 @@ class J000:
         BL, D, TL, m_D, B_D = _get_taper_params(self, tube_df_params)
         self.parameters['模具名称'] = self.Chinese_name
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(D)
+        self.parameters['A'] = str(D)
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -393,7 +399,8 @@ class E000:
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(D)
+        self.parameters['B'] = str(D)
+        self.parameters['D'] = str(D)
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -442,7 +449,7 @@ class I000:
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max, 2))
+        self.parameters['B'] = str(round(D - 2 * T_max, 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -491,7 +498,7 @@ class H000:
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D - 2 * T_max - 1, 2))
+        self.parameters['B'] = str(round(D - 2 * T_max - 1, 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']

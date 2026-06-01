@@ -115,6 +115,8 @@ async function loadUser() {
       user.value = res.data.user
       licenseValid.value = res.data.license_valid
       licenseInfo.value = res.data.license_info
+      authStore.setUser(res.data.user)
+      authStore.setLicenseState(res.data.license_valid, res.data.license_info)
     }
   } catch (e) {
     ElMessage.error('加载用户信息失败')
@@ -122,10 +124,6 @@ async function loadUser() {
 }
 
 async function handleChangePassword() {
-  if (passwordForm.oldPassword !== authStore.user?.password) {
-    ElMessage.error('旧密码输入错误')
-    return
-  }
   if (!passwordForm.newPassword) {
     ElMessage.error('新密码不能为空')
     return
@@ -138,6 +136,7 @@ async function handleChangePassword() {
   loadingPassword.value = true
   try {
     const res = await axios.put(`/api/auth/users/${authStore.user.id}`, {
+      old_password: passwordForm.oldPassword,
       password: passwordForm.newPassword
     })
     if (res.data.success) {
@@ -145,8 +144,6 @@ async function handleChangePassword() {
       passwordForm.oldPassword = ''
       passwordForm.newPassword = ''
       passwordForm.confirmPassword = ''
-      // Update auth store
-      authStore.setUser({ ...authStore.user, password: passwordForm.newPassword })
     } else {
       ElMessage.error(res.data.message || '密码修改失败')
     }

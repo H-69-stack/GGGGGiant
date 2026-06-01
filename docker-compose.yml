@@ -1,0 +1,31 @@
+services:
+  backend:
+    platform: ${DOCKER_PLATFORM:-linux/amd64}
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    image: giant-tube-app-backend:latest
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:-giant-tube-app-secret-2026}
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      NO_PROXY: localhost,127.0.0.1,frontend,backend
+    volumes:
+      - ./backend/data:/app/backend/data
+      - ./backend/database:/app/backend/database
+      - ./backend/static/license.json:/app/backend/static/license.json:ro
+    expose:
+      - "5050"
+
+  frontend:
+    platform: ${DOCKER_PLATFORM:-linux/amd64}
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    image: giant-tube-app-frontend:latest
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${APP_PORT:-3000}:80"

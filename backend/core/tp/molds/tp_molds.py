@@ -28,6 +28,8 @@ class BaseMoldClass:
         self.machine_type = ''
         self._doc = None
         self._file_name = ''
+        self._doc = None
+        self._file_name = ''
 
     def _get_tp_params_from_tube(self, pd_params) -> tuple:
         """Extract tube parameters from DataFrame for TP module.
@@ -207,13 +209,61 @@ class BaseMoldClass:
             '值': list(self.parameters.values())
         })
 
+    def _find_value_by_insert(self, texts, insert, value) -> bool:
+        """Find TEXT at (x±5, y±5) and set its text value."""
+        if not texts:
+            return False
+        for text_entity in texts:
+            pt = text_entity.dxf.insert
+            if abs(pt.x - insert[0]) <= 5 and abs(pt.y - insert[1]) <= 5:
+                text_entity.dxf.text = str(value)
+                return True
+        return False
+
     def modify_dxf(self):
-        """Modify DXF template with current parameters."""
-        pass
+        """Read DXF template and substitute TEXT entity values with current parameters."""
+        if ezdxf is None or not self.change:
+            return
+
+        graph_no = self.parameters.get('图号', '')
+        if '-' not in graph_no:
+            return
+        short_code = graph_no.split('-')[1][:-4]
+
+        template_path = os.path.join(_STANDARD_DXF_ROOT, short_code + '.dxf')
+        self._file_name = template_path
+
+        try:
+            self._doc = ezdxf.readfile(template_path)
+        except IOError:
+            self._doc = None
+            return
+
+        height = 18
+        texts = self._doc.modelspace().query('TEXT')
+        for text_entity in texts:
+            label = text_entity.dxf.text
+            if label not in self.parameters:
+                continue
+            value = self.parameters[label]
+            if label == '图号':
+                parts = str(value).split('-')
+                val = parts[1] if len(parts) > 1 else parts[0]
+                value = (val[:4] + val[-4:]) if len(val) > 8 else val
+            self._find_value_by_insert(
+                texts,
+                (text_entity.dxf.insert.x, text_entity.dxf.insert.y + height),
+                value
+            )
 
     def save_dxf(self, output_path, filename):
         """Save modified DXF to output path."""
-        pass
+        if not self.change or self._doc is None:
+            return None
+        os.makedirs(output_path, exist_ok=True)
+        save_path = os.path.join(output_path, str(filename) + '.dxf')
+        self._doc.saveas(save_path)
+        return save_path
 
 
 class DC0128_AD01(BaseMoldClass):

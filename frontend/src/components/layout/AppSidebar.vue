@@ -99,7 +99,6 @@
           <span>工具</span>
         </template>
         <el-menu-item index="/tools/rotation">模型旋转</el-menu-item>
-        <el-menu-item index="/tools/stl-reader">STL读取</el-menu-item>
       </el-sub-menu>
 
       <!-- Account -->
