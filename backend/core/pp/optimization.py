@@ -6,10 +6,69 @@ Supports multiple scenarios: basic (Normal+Taper), Normal+TP, replenish, etc.
 import numpy as np
 import random
 import time
-import os
-import sys
-import importlib
 from typing import Dict, Any, List, Callable, Tuple
+
+from .legacy_opt import (
+    opt_nor_kuo,
+    opt_nor_taper,
+    opt_nor_taper_kuo,
+    opt_normal_tp,
+    opt_replenish,
+    opt_tp,
+    opt_tp_kuo,
+)
+
+
+class _WallThicknessSeries(list):
+    @property
+    def iloc(self):
+        return self
+
+    @property
+    def values(self):
+        return np.array(self)
+
+    def __truediv__(self, other):
+        return _WallThicknessSeries([value / other for value in self])
+
+
+class _WallThicknessTable:
+    def __init__(self, rows):
+        self._rows = [dict(row) for row in (rows or []) if isinstance(row, dict)]
+        columns = []
+        for row in self._rows:
+            for key in row:
+                if key not in columns:
+                    columns.append(key)
+        self.columns = columns
+
+    @property
+    def empty(self):
+        return len(self._rows) == 0
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __getitem__(self, column):
+        return _WallThicknessSeries([row.get(column) for row in self._rows])
+
+    def sort_values(self, by):
+        return _WallThicknessTable(
+            sorted(self._rows, key=lambda row: float(row.get(by) or 0))
+        )
+
+    def reset_index(self, drop=True):
+        return self
+
+
+def _coerce_wall_thickness_table(wall_thickness_data):
+    if not isinstance(wall_thickness_data, list):
+        return wall_thickness_data
+    try:
+        import pandas as pd
+        return pd.DataFrame(wall_thickness_data)
+    except Exception:
+        return _WallThicknessTable(wall_thickness_data)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -287,11 +346,7 @@ class ProcessOptimizer:
         self.analysis_results = analysis_results
 
         wt_data = analysis_results.get('wall_thickness_data', [])
-        if isinstance(wt_data, list):
-            import pandas as pd
-            self.df = pd.DataFrame(wt_data)
-        else:
-            self.df = wt_data
+        self.df = _coerce_wall_thickness_table(wt_data)
 
         self.segments = analysis_results.get('segments', {})
 
@@ -654,13 +709,8 @@ def optimize_process_parameters(analysis_results: Dict[str, Any],
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Legacy multi-method adapter (restores old project behaviour)
+# Local multi-method adapter (restores old project behaviour)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-_LEGACY_OPT_ROOT = os.environ.get(
-    "PP_LEGACY_OPT_ROOT",
-    "/Users/seanwong/PycharmProjects/2026-5-25wly",
-)
 
 _PP_METHODS = [
     "Taper+TP抽+扩口",
@@ -679,28 +729,12 @@ def available_pp_methods() -> List[str]:
     return list(_PP_METHODS)
 
 
-def _ensure_legacy_import_path():
-    root = _LEGACY_OPT_ROOT
-    if root and os.path.isdir(root) and root not in sys.path:
-        sys.path.insert(0, root)
-
-
 def _prepare_analysis_results_for_legacy(analysis_results: Dict[str, Any]) -> Dict[str, Any]:
     """Legacy optimizers expect pandas DataFrame in wall_thickness_data."""
     out = dict(analysis_results or {})
     wt = out.get("wall_thickness_data") or []
-    try:
-        import pandas as pd
-        if isinstance(wt, list):
-            out["wall_thickness_data"] = pd.DataFrame(wt)
-    except Exception:
-        pass
+    out["wall_thickness_data"] = _coerce_wall_thickness_table(wt)
     return out
-
-
-def _import_legacy(module_name: str):
-    _ensure_legacy_import_path()
-    return importlib.import_module(module_name)
 
 
 def _run_bruteforce_method(
@@ -715,43 +749,37 @@ def _run_bruteforce_method(
     L4 = float((analysis_results.get("segments") or {}).get("TL4", 0) or 0)
 
     if pp_method == "仅TP抽":
-        mod = _import_legacy("bin.pp_bin.opt.opt_tp")
-        optimizer = mod.OPT_TP(
+        optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, L4=L4
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+TP抽":
-        mod = _import_legacy("bin.pp_bin.opt.opt_tp")
-        optimizer = mod.OPT_TP(
+        optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, L4=L4
         )
         sols = optimizer.brute_force_optimize2()
     elif pp_method == "普通抽+扩口":
-        mod = _import_legacy("bin.pp_bin.opt.opt_nor_kuo")
-        optimizer = mod.OPT_Nor_Kuo(
+        optimizer = opt_nor_kuo.OPT_Nor_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, add3=add3, L4=L4
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "TP抽+扩口":
-        mod = _import_legacy("bin.pp_bin.opt.opt_tp_kuo")
-        optimizer = mod.OPT_TP_Kuo(
+        optimizer = opt_tp_kuo.OPT_TP_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, add3=add3, L4=L4
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper+扩口":
-        mod = _import_legacy("bin.pp_bin.opt.opt_nor_taper_kuo")
-        optimizer = mod.OPT_Nor_Taper_Kuo(
+        optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, add3=add3, L4=L4
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper":
-        mod = _import_legacy("bin.pp_bin.opt.opt_nor_taper")
-        optimizer = mod.OPT_Nor_Taper(
+        optimizer = opt_nor_taper.OPT_Nor_Taper(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
             l_precision=l_precision, add3=add3, L4=L4
         )
@@ -800,8 +828,7 @@ def _run_ga_method(
             add2=add2,
         )
     if pp_method == "普通抽+TP抽+Taper+扩口":
-        mod = _import_legacy("bin.pp_bin.opt.opt_normal_tp")
-        return mod.opt_normal_parameters(
+        return opt_normal_tp.opt_normal_parameters(
             analysis_results,
             progress_callback=progress_callback,
             population_size=population_size,
@@ -814,8 +841,7 @@ def _run_ga_method(
             add2=add2,
         )
     if pp_method == "加长Taper+TP抽+扩口":
-        mod = _import_legacy("bin.pp_bin.opt.opt_replenish")
-        return mod.opt_replenish_parameters(
+        return opt_replenish.opt_replenish_parameters(
             analysis_results,
             progress_callback=progress_callback,
             population_size=population_size,
@@ -927,8 +953,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "普通抽+TP抽+Taper+扩口":
-            mod = _import_legacy("bin.pp_bin.opt.opt_normal_tp")
-            optimizer = mod.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2)
+            optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2)
             fit, T0, L1, L2, L3, L0, Ln, area1, area2, ext = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -940,8 +965,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "加长Taper+TP抽+扩口":
-            mod = _import_legacy("bin.pp_bin.opt.opt_replenish")
-            optimizer = mod.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2)
+            optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2)
             fit, T0, L1, L2, L3, L0, area, outer1, outer2 = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -953,8 +977,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method in ("仅TP抽", "普通抽+TP抽"):
-            mod = _import_legacy("bin.pp_bin.opt.opt_tp")
-            optimizer = mod.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4)
+            optimizer = opt_tp.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4)
             if pp_method == "仅TP抽":
                 fit, T0, L1, L2, L0, area = optimizer._calculate_fitness_change(params)
                 updates = {"T0": T0, "L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": area * 100}}
@@ -963,23 +986,19 @@ def recalc_solution_by_method(
                 updates = {"T0": T0, "L1": L1, "L2": L2, "L0": L0, "Ln": Ln, "area_change_rate": {"area_change2": area * 100}}
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
         if pp_method == "普通抽+扩口":
-            mod = _import_legacy("bin.pp_bin.opt.opt_nor_kuo")
-            optimizer = mod.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
+            optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
             fit, T0, L1, Ln, L0, area = optimizer._calculate_fitness_change(params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "Ln": Ln, "L0": L0, "area_change_rate": {"area_change": area * 100}}}
         if pp_method == "TP抽+扩口":
-            mod = _import_legacy("bin.pp_bin.opt.opt_tp_kuo")
-            optimizer = mod.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
+            optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
             fit, T0, L1, L2, L4v, L0, area = optimizer._calculate_fitness_change(params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}}}
         if pp_method == "普通抽+Taper+扩口":
-            mod = _import_legacy("bin.pp_bin.opt.opt_nor_taper_kuo")
-            optimizer = mod.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
+            optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
             fit, T0, L1, L3, L4v, L0, area, ext = optimizer._calculate_fitness_change(params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L3": L3, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}, "extension_ratio": {"outer": ext * 100}}}
         if pp_method == "普通抽+Taper":
-            mod = _import_legacy("bin.pp_bin.opt.opt_nor_taper")
-            optimizer = mod.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
+            optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
             fit, T0, Ln, L3, L4v, L0, area, ext = optimizer._calculate_fitness_change(params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "Ln": Ln, "L3": L3, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}, "extension_ratio": {"outer": ext * 100}}}
         return {"success": False, "error": f"不支持的模式: {pp_method}"}
