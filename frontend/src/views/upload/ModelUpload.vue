@@ -316,8 +316,25 @@
       <!-- Chart area -->
       <div class="chart-area" v-if="infoReady && sectionsFull.length">
         <div class="chart-box">
-          <div class="chart-title">截面周长 (mm)</div>
-          <canvas ref="perimeterChartRef"></canvas>
+          <div class="chart-title-row">
+            <div>
+              <div class="chart-title">截面周长 (mm)</div>
+              <div class="chart-subtitle">按住左键拖动选择异常区间，松开后自动平滑填补</div>
+            </div>
+            <button
+              v-if="lastPerimeterEdit"
+              class="chart-tool-btn"
+              @click="undoPerimeterSmooth"
+            >撤销平滑</button>
+          </div>
+          <canvas
+            ref="perimeterChartRef"
+            class="perimeter-chart-canvas"
+            @mousedown="onPerimeterChartMouseDown"
+            @mousemove="onPerimeterChartMouseMove"
+            @mouseup="onPerimeterChartMouseUp"
+            @mouseleave="onPerimeterChartMouseLeave"
+          ></canvas>
         </div>
         <div class="chart-box">
           <div class="chart-title">壁厚 (mm)</div>
@@ -416,6 +433,9 @@ const perimeterChartRef = ref(null)
 const thicknessChartRef = ref(null)
 let perimChart = null
 let thickChart = null
+const perimeterSelection = ref(null)
+const lastPerimeterEdit = ref(null)
+let perimeterDrag = null
 
 // ── Manual wall-thickness segmentation ──
 // We use N segments (1..4) with 2*(N-1) movable boundaries between
@@ -648,12 +668,19 @@ function buildManualSegmentsPayload() {
     s: Number(sec.cumulative_length || 0),
     wall_thickness: sectionThicknessForDisplay(sec),
   }))
+  const perimeter_curve = (sectionsFull.value || []).map(sec => ({
+    s: Number(sec.cumulative_length || 0),
+    perimeter: Number(sec.perimeter || 0),
+    wall_thickness: sectionThicknessForDisplay(sec),
+  }))
   return {
     count: manualSegmentCount.value,
     thicknesses: [...manualThicknesses.value],
     boundaries: [...manualBoundaries.value],
     centerline_length_mm: centerlineLength.value,
     final_curve,
+    perimeter_curve,
+    perimeter_edited: Boolean(lastPerimeterEdit.value),
   }
 }
 
@@ -758,6 +785,9 @@ function resetWorkspace() {
   manualThicknesses.value = []
   manualBoundaries.value = []
   draggingIdx.value = -1
+  perimeterSelection.value = null
+  lastPerimeterEdit.value = null
+  perimeterDrag = null
   csPanelVisible.value = false
   csIdx.value = -1
   csInfoText.value = ''
@@ -1077,6 +1107,9 @@ async function loadSessionInfo() {
       manualSegmentCount.value = Number(ms.count) || ms.thicknesses.length || 2
       manualThicknesses.value = ms.thicknesses.map(Number)
       manualBoundaries.value = ms.boundaries.map(Number)
+      lastPerimeterEdit.value = ms.perimeter_edited ? { restored: true } : null
+    } else {
+      lastPerimeterEdit.value = null
     }
 
     infoReady.value = true
@@ -1154,10 +1187,23 @@ function renderPerimeterChart() {
 
   const labels = sectionsFull.value.map(s => s.cumulative_length?.toFixed(0) || '')
   const dataVals = sectionsFull.value.map(s => s.perimeter || 0)
+  const datasets = [{
+    data: dataVals,
+    borderColor: '#1478ff',
+    backgroundColor: 'rgba(20,120,255,0.1)',
+    borderWidth: 1.5,
+    pointRadius: 0,
+    pointHoverRadius: 4,
+    pointHoverBackgroundColor: '#ffdd00',
+    fill: true,
+    tension: 0.2,
+  }]
+  const selectionData = buildPerimeterSelectionDataset()
+  if (selectionData) datasets.push(selectionData)
 
   perimChart = new Chart(perimeterChartRef.value, {
     type: 'line',
-    data: { labels, datasets: [{ data: dataVals, borderColor: '#1478ff', backgroundColor: 'rgba(20,120,255,0.1)', borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: '#ffdd00', fill: true, tension: 0.2 }] },
+    data: { labels, datasets },
     options: {
       ...chartDefaults, interaction: { mode: 'index', intersect: false },
       onHover: (event, elements) => { if (elements.length > 0) { highlightSection(elements[0].index); onSectionHover(elements[0].index) } else { hideHighlight(); onSectionHover(-1) } },
@@ -1165,6 +1211,165 @@ function renderPerimeterChart() {
       scales: { ...chartDefaults.scales, x: { ...chartDefaults.scales.x, title: { display: true, text: '累计长度 (mm)', color: '#909399' } }, y: { ...chartDefaults.scales.y, title: { display: true, text: '周长 (mm)', color: '#909399' } } },
     },
   })
+}
+
+function buildPerimeterSelectionDataset() {
+  if (!perimeterSelection.value || !sectionsFull.value.length) return null
+  const start = Math.max(0, Math.min(perimeterSelection.value.start, perimeterSelection.value.end))
+  const end = Math.min(sectionsFull.value.length - 1, Math.max(perimeterSelection.value.start, perimeterSelection.value.end))
+  const data = sectionsFull.value.map((sec, idx) => (
+    idx >= start && idx <= end ? (sec.perimeter || 0) : null
+  ))
+  return {
+    _role: 'perimeterSelection',
+    data,
+    borderColor: '#ff9800',
+    backgroundColor: 'rgba(255, 152, 0, 0.22)',
+    borderWidth: 2,
+    pointRadius: 0,
+    fill: true,
+    tension: 0.2,
+    spanGaps: false,
+  }
+}
+
+function refreshPerimeterChart() {
+  if (!perimChart) return
+  perimChart.data.labels = sectionsFull.value.map(s => s.cumulative_length?.toFixed(0) || '')
+  perimChart.data.datasets[0].data = sectionsFull.value.map(s => s.perimeter || 0)
+  const existing = perimChart.data.datasets.findIndex(d => d._role === 'perimeterSelection')
+  const selectionDataset = buildPerimeterSelectionDataset()
+  if (selectionDataset) {
+    if (existing >= 0) perimChart.data.datasets[existing] = selectionDataset
+    else perimChart.data.datasets.push(selectionDataset)
+  } else if (existing >= 0) {
+    perimChart.data.datasets.splice(existing, 1)
+  }
+  perimChart.update('none')
+}
+
+function perimeterIndexFromEvent(evt) {
+  if (!perimChart || !perimChart.chartArea || !sectionsFull.value.length) return -1
+  const canvas = perimeterChartRef.value
+  if (!canvas) return -1
+  const rect = canvas.getBoundingClientRect()
+  const x = evt.clientX - rect.left
+  const { left, right } = perimChart.chartArea
+  const t = Math.max(0, Math.min(1, (x - left) / Math.max(1, right - left)))
+  return Math.max(0, Math.min(sectionsFull.value.length - 1, Math.round(t * (sectionsFull.value.length - 1))))
+}
+
+function onPerimeterChartMouseDown(evt) {
+  if (!sectionsFull.value.length || !perimChart) return
+  const idx = perimeterIndexFromEvent(evt)
+  if (idx < 0) return
+  perimeterDrag = { startIdx: idx, currentIdx: idx, startX: evt.clientX, startY: evt.clientY, active: true }
+  perimeterSelection.value = { start: idx, end: idx }
+  refreshPerimeterChart()
+  evt.preventDefault()
+}
+
+function onPerimeterChartMouseMove(evt) {
+  if (!perimeterDrag?.active) return
+  const idx = perimeterIndexFromEvent(evt)
+  if (idx < 0) return
+  perimeterDrag.currentIdx = idx
+  perimeterSelection.value = { start: perimeterDrag.startIdx, end: idx }
+  refreshPerimeterChart()
+}
+
+function onPerimeterChartMouseUp(evt) {
+  if (!perimeterDrag?.active) return
+  const dx = Math.abs(evt.clientX - perimeterDrag.startX)
+  const dy = Math.abs(evt.clientY - perimeterDrag.startY)
+  const start = Math.min(perimeterDrag.startIdx, perimeterDrag.currentIdx)
+  const end = Math.max(perimeterDrag.startIdx, perimeterDrag.currentIdx)
+  perimeterDrag = null
+  if ((dx + dy) < 6 || end <= start) {
+    perimeterSelection.value = null
+    refreshPerimeterChart()
+    return
+  }
+  smoothPerimeterRange(start, end)
+}
+
+function onPerimeterChartMouseLeave(evt) {
+  if (perimeterDrag?.active) {
+    onPerimeterChartMouseUp(evt)
+  }
+}
+
+function smoothPerimeterRange(start, end) {
+  const n = sectionsFull.value.length
+  const left = Math.max(0, start - 1)
+  const right = Math.min(n - 1, end + 1)
+  if (left >= start || right <= end || left === right) {
+    perimeterSelection.value = null
+    refreshPerimeterChart()
+    ElMessage.warning('请选择中间区间，平滑段前后都需要保留参考数据')
+    return
+  }
+
+  const before = sectionsFull.value.map(sec => Number(sec.perimeter || 0))
+  const xs = sectionsFull.value.map(sec => Number(sec.cumulative_length || 0))
+  const ys = [...before]
+  const x0 = xs[left]
+  const x1 = xs[right]
+  const y0 = ys[left]
+  const y1 = ys[right]
+  const m0 = estimatePerimeterSlope(left, -1, xs, ys)
+  const m1 = estimatePerimeterSlope(right, 1, xs, ys)
+
+  const updated = sectionsFull.value.map((sec, idx) => {
+    if (idx < start || idx > end) return sec
+    const t = (xs[idx] - x0) / Math.max(1e-9, x1 - x0)
+    const y = cubicHermite(t, x1 - x0, y0, y1, m0, m1)
+    return { ...sec, perimeter: Number(y.toFixed(4)) }
+  })
+
+  sectionsFull.value = updated
+  lastPerimeterEdit.value = {
+    start,
+    end,
+    before,
+    rangeText: `${xs[start].toFixed(1)} - ${xs[end].toFixed(1)} mm`,
+  }
+  perimeterSelection.value = null
+  refreshPerimeterChart()
+  hideHighlight()
+  ElMessage.success(`已平滑修复 ${lastPerimeterEdit.value.rangeText} 的截面周长`)
+}
+
+function estimatePerimeterSlope(anchorIdx, direction, xs, ys) {
+  const j = anchorIdx + direction * 3
+  const k = Math.max(0, Math.min(xs.length - 1, j))
+  if (k === anchorIdx) return 0
+  return (ys[anchorIdx] - ys[k]) / Math.max(1e-9, xs[anchorIdx] - xs[k])
+}
+
+function cubicHermite(t, dx, y0, y1, m0, m1) {
+  const tt = Math.max(0, Math.min(1, t))
+  const h00 = 2 * tt ** 3 - 3 * tt ** 2 + 1
+  const h10 = tt ** 3 - 2 * tt ** 2 + tt
+  const h01 = -2 * tt ** 3 + 3 * tt ** 2
+  const h11 = tt ** 3 - tt ** 2
+  return h00 * y0 + h10 * dx * m0 + h01 * y1 + h11 * dx * m1
+}
+
+function undoPerimeterSmooth() {
+  const edit = lastPerimeterEdit.value
+  if (!edit?.before || edit.before.length !== sectionsFull.value.length) {
+    ElMessage.warning('没有可撤销的周长平滑操作')
+    return
+  }
+  sectionsFull.value = sectionsFull.value.map((sec, idx) => ({
+    ...sec,
+    perimeter: edit.before[idx],
+  }))
+  lastPerimeterEdit.value = null
+  perimeterSelection.value = null
+  refreshPerimeterChart()
+  ElMessage.success('已撤销上次截面周长平滑')
 }
 
 function renderThicknessChart() {
@@ -2139,7 +2344,38 @@ watch(
   padding: 8px;
   border: 1px solid #e4e7ed;
 }
-.chart-title { font-size: 11px; color: #606266; font-weight: 600; margin-bottom: 4px; }
+.chart-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.chart-title { font-size: 11px; color: #606266; font-weight: 600; }
+.chart-subtitle {
+  margin-top: 2px;
+  font-size: 10px;
+  color: #909399;
+  line-height: 1.2;
+}
+.chart-tool-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #dcdfe6;
+  border-radius: 5px;
+  background: #fff;
+  color: #606266;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.chart-tool-btn:hover {
+  color: #409eff;
+  border-color: #409eff;
+  background: rgba(64, 158, 255, 0.06);
+}
+.perimeter-chart-canvas { cursor: crosshair; }
 .chart-empty-text {
   display: flex;
   align-items: center;

@@ -861,11 +861,36 @@ def tubes_save():
             # curve, upgrade wall_thickness_data/centerline_perimeter_data so
             # downstream optimization consumes the user-confirmed values.
             final_curve = manual_segments.get('final_curve') if isinstance(manual_segments, dict) else None
+            perimeter_curve = manual_segments.get('perimeter_curve') if isinstance(manual_segments, dict) else None
             if isinstance(final_curve, list) and final_curve:
                 sec_full = results.get('sections_full') or []
                 xs = []
                 ps = []
-                for sf in sec_full:
+                if isinstance(perimeter_curve, list) and perimeter_curve:
+                    for pt in perimeter_curve:
+                        try:
+                            s = float(pt.get('s', 0))
+                            per = float(pt.get('perimeter', 0))
+                        except (TypeError, ValueError):
+                            continue
+                        xs.append(s)
+                        ps.append(per)
+
+                    if xs and ps:
+                        per_by_s = {round(x, 6): p for x, p in zip(xs, ps)}
+                        upgraded_sections = []
+                        for sf in sec_full:
+                            sf2 = dict(sf)
+                            cl = sf2.get('cumulative_length')
+                            try:
+                                key = round(float(cl), 6)
+                            except (TypeError, ValueError):
+                                key = None
+                            if key in per_by_s:
+                                sf2['perimeter'] = per_by_s[key]
+                            upgraded_sections.append(sf2)
+                        results['sections_full'] = upgraded_sections
+                for sf in results.get('sections_full') or []:
                     cl = sf.get('cumulative_length')
                     per = sf.get('perimeter')
                     if cl is None or per is None:
