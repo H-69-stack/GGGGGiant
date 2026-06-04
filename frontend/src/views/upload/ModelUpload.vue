@@ -145,7 +145,7 @@
 
           <!-- ③ 长度滑动条 -->
           <div class="manual-row">
-            <span class="manual-label">分段位置 (mm)</span>
+            <span class="manual-label">各段长度 (mm)</span>
             <div class="slider-block" v-if="manualSegmentCount > 1">
               <div
                 ref="sliderTrackRef"
@@ -177,18 +177,18 @@
               <div class="boundary-inputs">
                 <div
                   class="boundary-input-block"
-                  v-for="(b, i) in manualBoundaries"
-                  :key="`bd-${i}`"
+                  v-for="(seg, i) in segmentLengths"
+                  :key="`len-${i}`"
                 >
-                  <span class="bd-label">{{ boundaryLabel(i) }}</span>
+                  <span class="bd-label" :class="{ transition: seg.isTransition }">{{ seg.label }}</span>
                   <input
                     type="number"
                     class="bd-input"
-                    :value="Number(b).toFixed(1)"
+                    :value="seg.length.toFixed(1)"
                     step="0.1"
                     min="0"
                     :max="centerlineLength"
-                    @change="updateBoundary(i, $event.target.value)"
+                    @change="updateSegmentLength(i, $event.target.value)"
                   >
                 </div>
               </div>
@@ -483,11 +483,57 @@ function hexAlpha(hex, a) {
   return `rgba(${r},${g},${b},${a})`
 }
 function segColor(i) { return segPalette[i % segPalette.length] }
-function boundaryLabel(i) {
-  // Even index ⇒ end of a stable T-zone (start of transition)
-  // Odd  index ⇒ end of a transition (start of next stable zone)
-  const k = Math.floor(i / 2) + 1
-  return i % 2 === 0 ? `T${k}⤴` : `⤴T${k + 1}`
+
+// Per-segment lengths derived from the absolute boundary positions.
+// The sequence is L1, TL1, L2, TL2, …, L_N where:
+//   L_k  = length of the k-th stable wall-thickness zone
+//   TL_k = length of the k-th transition zone (between stable k and k+1)
+// Boundary p (0-based) marks the end of sequence item p, so item p spans
+// [b[p-1] … b[p]] (with 0 as the implicit first start and L as the last end).
+const segmentLengths = computed(() => {
+  const L = centerlineLength.value || 0
+  const N = manualSegmentCount.value
+  const b = manualBoundaries.value
+  const count = 2 * N - 1
+  const items = []
+  for (let p = 0; p < count; p++) {
+    const start = p > 0 ? (b[p - 1] ?? 0) : 0
+    const end = p < count - 1 ? (b[p] ?? L) : L
+    const isTransition = p % 2 === 1
+    const label = isTransition ? `TL${(p - 1) / 2 + 1}` : `L${p / 2 + 1}`
+    items.push({ label, isTransition, length: Math.max(0, end - start) })
+  }
+  return items
+})
+
+// Edit a single segment length. Changing a length shifts the boundaries that
+// follow it so the entered value is honoured and the remainder is absorbed by
+// the final stable segment (keeping the total equal to the centerline length).
+function updateSegmentLength(p, v) {
+  const newLen = parseFloat(v)
+  if (!Number.isFinite(newLen) || newLen < 0) return
+  const L = centerlineLength.value || 0
+  const N = manualSegmentCount.value
+  const count = 2 * N - 1
+  const b = [...manualBoundaries.value]
+  if (!b.length) return
+  const EPS = 0.1
+  if (p >= count - 1) {
+    // Last stable segment: move the final boundary so the remainder = newLen.
+    const last = b.length - 1
+    const lo = last > 0 ? b[last - 1] + EPS : EPS
+    b[last] = Math.min(L - EPS, Math.max(lo, L - newLen))
+    manualBoundaries.value = b
+    return
+  }
+  const start = p > 0 ? b[p - 1] : 0
+  const oldEnd = b[p]
+  let delta = (start + newLen) - oldEnd
+  const minDelta = (start + EPS) - oldEnd
+  const maxDelta = (L - EPS) - b[b.length - 1]
+  delta = Math.max(minDelta, Math.min(maxDelta, delta))
+  for (let i = p; i < b.length; i++) b[i] += delta
+  manualBoundaries.value = b
 }
 
 const zoneRanges = computed(() => {
@@ -2287,7 +2333,8 @@ watch(
   border-radius: 5px;
   padding: 2px 4px;
 }
-.bd-label { font-size: 10px; color: #909399; font-weight: 600; min-width: 36px; }
+.bd-label { font-size: 10px; color: #303133; font-weight: 700; min-width: 30px; }
+.bd-label.transition { color: #909399; font-weight: 600; }
 .bd-input {
   flex: 1;
   min-width: 0;
