@@ -60,3 +60,33 @@ Thumbs.db
 
 # ─── Local runtime logs ───────────────────────────────────
 .run/
+
+# ─── 许可证 / 密钥（绝密，严禁入库）─────────────────────────
+# 发证私钥与公钥
+tools/license_authority/keys/
+*.pem
+# 已签发的许可证
+tools/license_authority/issued/
+# 客户现场的许可证文件与机器码
+license/license.dat
+**/license.dat
+# PyInstaller / 打包产物
+dist/
+build/license_tool/
+
+# 离线 Docker 镜像（由 deploy/export_images.sh 生成，体积大，随安装包分发而非入库）
+deploy/images/*.tar
+deploy/images/*.tar.gz
+deploy/images/MANIFEST.txt
+
+# 站点授权证书（可在任意机器解锁，等同主密钥，严禁入库）
+deploy/windows/offline/site_license.dat
+
+# ─── Misc runtime / temp ──────────────────────────────────
+# 进程 PID 文件（应用运行期生成）
+*.pid
+giant_tube.pid
+# 标准 DXF 文件的临时备份
+*.bak
+# 临时查询/导出文件
+/query
