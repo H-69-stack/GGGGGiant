@@ -107,10 +107,10 @@
             <iframe :srcdoc="moldVizHtml" class="viz3d-frame" sandbox="allow-scripts allow-same-origin" />
           </div>
           <div v-if="moldSessionId" style="margin-top:8px; display:flex; gap:8px;">
-            <el-button type="success" size="small" @click="downloadMold('step')">
+            <el-button type="success" size="small" :loading="loadingMoldDownload" @click="downloadMold('step')">
               下载 STEP
             </el-button>
-            <el-button type="info" size="small" @click="downloadMold('stl')">
+            <el-button type="info" size="small" :loading="loadingMoldDownload" @click="downloadMold('stl')">
               下载 STL
             </el-button>
           </div>
@@ -167,6 +167,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
+import { saveBlob } from '@/utils/download'
 
 const allMoldsMap = ref({})
 const allMolds = ref([])
@@ -276,21 +277,23 @@ async function generateMold() {
   }
 }
 
+const loadingMoldDownload = ref(false)
+
 async function downloadMold(format) {
   if (!moldSessionId.value) return
+  loadingMoldDownload.value = true
   try {
     const url = format === 'stl'
       ? `/api/tp/download-mold/${moldSessionId.value}?format=stl`
       : `/api/tp/download-mold/${moldSessionId.value}`
-    const link = document.createElement('a')
-    link.href = url
-    link.download = format === 'stl' ? 'TPDrawMold.stl' : 'TPDrawMold.step'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    const res = await axios.get(url, { responseType: 'blob' })
+    const filename = format === 'stl' ? 'TPDrawMold.stl' : 'TPDrawMold.step'
+    saveBlob(res.data, filename)
     ElMessage.success(`已下载 ${format.toUpperCase()} 文件`)
   } catch (e) {
-    ElMessage.error('下载失败')
+    ElMessage.error('下载失败，请确认已登录')
+  } finally {
+    loadingMoldDownload.value = false
   }
 }
 

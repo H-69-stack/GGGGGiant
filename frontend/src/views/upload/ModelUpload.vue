@@ -45,10 +45,6 @@
           <!-- Analysis settings -->
           <div class="row-2">
             <label class="label-group">
-              网格细分
-              <input type="number" v-model.number="subdivisionLevel" min="0" max="3" step="1">
-            </label>
-            <label class="label-group">
               采样间隔(mm)
               <input type="number" v-model.number="sampleInterval" min="0.5" max="5" step="0.5">
             </label>
@@ -1142,7 +1138,7 @@ async function loadSessionInfo() {
     }
     const d = res.data
     fileName.value = d.filename || ''
-    centerlineLength.value = d.actual_z_length || d.centerline_length || 0
+    centerlineLength.value = d.centerline_length || d.actual_z_length || 0
     sectionsFull.value = d.sections_full || []
     thicknessStats.value = d.thickness_stats || null
 
@@ -1702,7 +1698,7 @@ async function handleLoadTube(tube) {
     }
     sessionId.value = res.data.session_id
     fileName.value = res.data.display_name || res.data.file_name || '从数据库加载'
-    centerlineLength.value = res.data.actual_z_length || res.data.centerline_length || 0
+    centerlineLength.value = res.data.centerline_length || res.data.actual_z_length || 0
     clearScene()
     infoReady.value = false
     statusText.value = '加载数据...'
@@ -1786,7 +1782,9 @@ async function handleSaveToDb() {
       ElMessage.error((res.data && res.data.message) || '保存失败')
     }
   } catch (e) {
-    ElMessage.error('保存失败')
+    const serverMsg = e?.response?.data?.message
+    console.error('[saveTube] failed', e?.response?.status, e?.response?.data, e)
+    ElMessage.error(serverMsg ? `保存失败：${serverMsg}` : `保存失败：${e?.message || '网络错误'}`)
   }
 }
 

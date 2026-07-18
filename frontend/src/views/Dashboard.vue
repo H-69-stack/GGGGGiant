@@ -4,7 +4,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">工作台</h1>
-        <p class="page-subtitle">欢迎回来，{{ authStore.user?.username }}</p>
+        <p class="page-subtitle">欢迎回来，{{ authStore.user?.name }}</p>
       </div>
       <div class="license-tag">
         <el-tag v-if="authStore.licenseValid" type="success" effect="plain" size="default">
@@ -17,7 +17,7 @@
     </div>
 
     <!-- Primary modules: 2 columns -->
-    <div class="primary-grid">
+    <div v-if="canAccessPP" class="primary-grid">
       <!-- 上传分析 -->
       <div class="module-card" @click="$router.push('/upload/model')">
         <div class="card-accent"></div>
@@ -54,6 +54,7 @@
     </div>
 
     <!-- Section: 模具设计 -->
+    <template v-if="canAccessMold">
     <div class="section-label">
       <span class="section-dot"></span>
       模具设计
@@ -75,8 +76,10 @@
         <div class="die-arrow"><el-icon><ArrowRight /></el-icon></div>
       </div>
     </div>
+    </template>
 
     <!-- Section: 硬模成型 -->
+    <template v-if="canAccessRFM">
     <div class="section-label">
       <span class="section-dot"></span>
       硬模成型
@@ -89,7 +92,7 @@
         </div>
         <div class="card-text">
           <h3>硬模成型</h3>
-          <p>从工艺设计出发，完成扩口、压弯、压扁、成型四道工序的模具生成</p>
+          <p>从工艺设计出发，完成扩口、压扁、压弯、成型四道工序的模具生成</p>
         </div>
         <div class="rfm-steps">
           <span class="step" :class="{ active: rfmStore.hasSession }">
@@ -97,15 +100,15 @@
           </span>
           <span class="step-line"></span>
           <span class="step" :class="{ done: currentStep >= 2 }">
-            <span class="step-num">2</span>压扁
+            <span class="step-num">2</span>扩口
           </span>
           <span class="step-line"></span>
           <span class="step" :class="{ done: currentStep >= 3 }">
-            <span class="step-num">3</span>压弯
+            <span class="step-num">3</span>压扁
           </span>
           <span class="step-line"></span>
           <span class="step" :class="{ done: currentStep >= 4 }">
-            <span class="step-num">4</span>扩口
+            <span class="step-num">4</span>压弯
           </span>
           <span class="step-line"></span>
           <span class="step" :class="{ done: currentStep >= 5 }">
@@ -117,6 +120,7 @@
         </div>
       </div>
     </div>
+    </template>
 
     <!-- Bottom row -->
     <div class="bottom-row">
@@ -128,7 +132,7 @@
           </div>
           <div class="card-text">
             <h3>用户与设置</h3>
-            <p>个人信息 · 许可证管理</p>
+            <p>个人信息 · 账户设置</p>
           </div>
           <div class="card-arrow">
             <el-icon><ArrowRight /></el-icon>
@@ -159,6 +163,7 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useRfmStore } from '../stores/rfm'
+import { canAccessWorkrole, WORKROLES } from '../utils/workrole'
 import {
   Upload, DataAnalysis, SetUp, Operation, Aim,
   MagicStick, User, UserFilled, ArrowRight
@@ -168,13 +173,17 @@ const authStore = useAuthStore()
 const rfmStore = useRfmStore()
 const route = useRoute()
 
+const canAccessPP = computed(() => canAccessWorkrole(authStore.user, WORKROLES.PP))
+const canAccessMold = computed(() => canAccessWorkrole(authStore.user, WORKROLES.MOLD))
+const canAccessRFM = computed(() => canAccessWorkrole(authStore.user, WORKROLES.RFM))
+
 const currentStep = computed(() => {
   if (!rfmStore.hasSession) return 0
   const p = route.path
   if (p.includes('shaping')) return 5
-  if (p.includes('belling')) return 4
-  if (p.includes('bending')) return 3
-  if (p.includes('flattening')) return 2
+  if (p.includes('belling')) return 2
+  if (p.includes('flattening')) return 3
+  if (p.includes('bending')) return 4
   return 1
 })
 </script>

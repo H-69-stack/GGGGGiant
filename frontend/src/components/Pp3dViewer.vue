@@ -21,7 +21,7 @@ const containerRef = ref(null)
 let scene, camera, renderer, controls, mesh
 let centerlineObj = null, thicknessObj = null, planesObj = null, highlightObj = null, sectionsObj = null
 
-// Color constants (matching 捷安特工具)
+// Color constants (matching legacy tooling palette)
 const COLORS = {
   centerline: 0x1478ff,
   outerEdge: 0xff2222,

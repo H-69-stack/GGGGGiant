@@ -1,7 +1,14 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
+import { userCanAccessRoute } from '../utils/workrole'
+import axios from 'axios'
 
 const routes = [
+  {
+    path: '/activate',
+    name: 'Activate',
+    component: () => import('../views/Activate.vue'),
+  },
   {
     path: '/login',
     name: 'Login',
@@ -144,6 +151,12 @@ const routes = [
         component: () => import('../views/admin/Register.vue'),
         meta: { requiresAdmin: true }
       },
+      {
+        path: 'admin/deployment',
+        name: 'AdminDeployment',
+        component: () => import('../views/admin/Deployment.vue'),
+        meta: { requiresAdmin: true }
+      },
       // Tools
       {
         path: 'tools/rotation',
@@ -160,21 +173,50 @@ const router = createRouter({
 })
 
 // Navigation guards
-router.beforeEach((to, from, next) => {
+router.beforeEach(async (to, from, next) => {
   const authStore = useAuthStore()
+
+  let licenseValid = false
+  try {
+    const res = await axios.get('/api/auth/license-status')
+    const lic = res.data.license || {}
+    licenseValid = !!lic.valid
+    authStore.setLicenseState(
+      licenseValid,
+      licenseValid ? { start: lic.issued_at, end: lic.expires_at } : lic.reason,
+    )
+  } catch (e) {
+    licenseValid = authStore.licenseValid
+  }
+
+  if (!licenseValid && to.path !== '/activate') {
+    next('/activate')
+    return
+  }
+  if (licenseValid && to.path === '/activate') {
+    next('/login')
+    return
+  }
 
   if (to.meta.requiresAuth && !authStore.isLoggedIn) {
     next('/login')
-  } else if (to.meta.guest && authStore.isLoggedIn) {
-    next('/')
-  } else if (to.meta.requiresAdmin && authStore.user?.authority !== 'admin') {
-    next('/')
-  } else if (to.meta.requiresAuth && authStore.isLoggedIn && !authStore.licenseValid && to.path !== '/account') {
-    // Redirect users with invalid license to account page
-    next('/account')
-  } else {
-    next()
+    return
   }
+  if (to.meta.guest && authStore.isLoggedIn) {
+    next('/')
+    return
+  }
+  if (to.meta.requiresAdmin && authStore.user?.authority !== 'admin') {
+    next('/')
+    return
+  }
+
+  if (to.meta.requiresAuth && authStore.isLoggedIn && !userCanAccessRoute(authStore.user, to.path)) {
+    next('/')
+    return
+  }
+
+  next()
 })
 
 export default router

@@ -1,8 +1,8 @@
 <template>
   <div class="login-container">
     <div class="login-card">
-      <h1 class="login-title">捷安特抽管软件</h1>
-      <p class="login-subtitle">版本：2026-5-26</p>
+      <h1 class="login-title">{{ APP_NAME }}</h1>
+      <p class="login-subtitle">版本：{{ APP_VERSION }}</p>
 
       <el-form :model="form" :rules="rules" ref="formRef" @submit.prevent="handleLogin">
         <el-form-item prop="id">
@@ -26,6 +26,9 @@
         <el-form-item>
           <p class="password-hint">
             密码要求：至少8位，包含大小写字母、数字、特殊字符
+          </p>
+          <p class="password-hint device-hint">
+            普通用户账户与浏览器一一绑定，首次登录将自动绑定本浏览器；请勿将账号借给他人使用。
           </p>
         </el-form-item>
         <el-form-item>
@@ -53,6 +56,7 @@
 import { ref, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
+import { APP_NAME, APP_VERSION } from '../config/brand'
 import { ElMessage } from 'element-plus'
 
 const router = useRouter()
@@ -81,7 +85,7 @@ async function handleLogin() {
     try {
       const result = await authStore.login(form.id, form.password)
       if (result.success) {
-        ElMessage.success('登录成功')
+        ElMessage.success(result.message || '登录成功')
         router.push('/')
       } else {
         ElMessage.error(result.message || '登录失败')
@@ -100,6 +104,10 @@ async function handleLogin() {
   font-size: 12px;
   color: var(--text-light);
   margin: 0;
+}
+.device-hint {
+  margin-top: 6px;
+  color: var(--el-text-color-secondary, #909399);
 }
 .signup-link {
   font-size: 14px;

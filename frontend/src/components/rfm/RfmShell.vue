@@ -35,7 +35,13 @@
     </el-card>
 
     <!-- Operation config (slot) -->
-    <el-card v-if="rfmStore.hasSession" class="section-card">
+    <el-card
+      v-if="rfmStore.hasSession"
+      class="section-card"
+      v-loading="generating"
+      :element-loading-text="generatingStage"
+      element-loading-background="rgba(255,255,255,0.85)"
+    >
       <template #header><span>操作参数</span></template>
       <slot :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
@@ -105,6 +111,7 @@ import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
 import StlViewer from '@/components/StlViewer.vue'
+import { saveBlob } from '@/utils/download'
 
 const props = defineProps({
   operation: { type: String, required: true },
@@ -115,6 +122,7 @@ const emit = defineEmits(['generated'])
 
 const rfmStore = useRfmStore()
 const generating = ref(false)
+const generatingStage = ref('正在生成模型，请稍候…')
 const saving = ref(false)
 const sessionReady = ref(false)
 const hasInnerMold = ref(false)
@@ -154,12 +162,20 @@ watch(
       config.belling_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
+      config.resample_step_mm = 1.0
+      config.revolve_segments = 128
     } else if (props.operation === 'flattening') {
       config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.flattening_allowance = 0
+      config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 0
       config.transition_length = 150.0
+      config.num_sections = 200
+      config.section_points = 96
+      config.loft_axial_subdiv = 2
     } else if (props.operation === 'bending') {
       config.num_sections = 152
+      config.section_points = 96
+      config.loft_axial_subdiv = 2
       config.flattening_executed = false
     }
   },
@@ -172,9 +188,10 @@ async function handleGenerate() {
     return
   }
   generating.value = true
+  generatingStage.value = '正在初始化会话…'
   sessionReady.value = false
-    hasInnerMold.value = false
-    hasCavityModel.value = false
+  hasInnerMold.value = false
+  hasCavityModel.value = false
   try {
     const designId = rfmStore.designRecord?.id
     const initRes = await rfmApi.initFromDesign(designId, props.operation)
@@ -183,8 +200,10 @@ async function handleGenerate() {
       return
     }
     const sid = initRes.data.session_id
+    generatingStage.value = '正在应用操作参数…'
     await rfmApi.process(sid, { ...config })
 
+    generatingStage.value = '正在生成模型（复杂管件可能需要数分钟，请勿关闭页面）…'
     const genRes = await rfmApi.generate(sid)
     if (!genRes.data.success) {
       ElMessage.error(genRes.data.message || '生成失败')
@@ -205,6 +224,7 @@ async function handleGenerate() {
       sessionReady.value = true
 
       try {
+        generatingStage.value = '外径模型已生成，正在生成实心内径（可能需要 1~3 分钟）…'
         const innerRes = await rfmApi.generateInner(sid)
         if (!innerRes.data.success) {
           throw new Error(innerRes.data.message || '实心内径生成失败')
@@ -225,6 +245,7 @@ async function handleGenerate() {
       sessionReady.value = true
 
       try {
+        generatingStage.value = '扩口芯轴已生成，正在生成扩口腔体…'
         const cavityRes = await rfmApi.generateCavity(sid)
         if (!cavityRes.data.success) {
           throw new Error(cavityRes.data.message || '扩口腔体生成失败')
@@ -248,9 +269,10 @@ async function handleGenerate() {
     emit('generated')
     ElMessage.success('模型生成成功')
   } catch (e) {
-    ElMessage.error(e.message || '生成失败')
+    ElMessage.error(e.response?.data?.message || e.message || '生成失败')
   } finally {
     generating.value = false
+    generatingStage.value = '正在生成模型，请稍候…'
   }
 }
 
@@ -272,19 +294,42 @@ async function handleSave() {
   finally { saving.value = false }
 }
 
-function handleDownload() {
+async function handleDownload() {
   if (!rfmSessionId.value) return
-  window.open(rfmApi.downloadUrl(rfmSessionId.value), '_blank')
+  try {
+    const res = await rfmApi.download(rfmSessionId.value)
+    const name = props.operation === 'belling'
+      ? '扩口芯轴.step'
+      : props.operation === 'shaping'
+        ? '外径形腔.step'
+        : 'rfm_model.step'
+    saveBlob(res.data, name)
+    ElMessage.success('下载成功')
+  } catch {
+    ElMessage.error('下载失败，请确认已登录')
+  }
 }
 
-function handleDownloadInner() {
+async function handleDownloadInner() {
   if (!rfmSessionId.value) return
-  window.open(rfmApi.downloadInnerUrl(rfmSessionId.value), '_blank')
+  try {
+    const res = await rfmApi.downloadInner(rfmSessionId.value)
+    saveBlob(res.data, '实心内径.step')
+    ElMessage.success('下载成功')
+  } catch {
+    ElMessage.error('下载失败，请确认已登录')
+  }
 }
 
-function handleDownloadCavity() {
+async function handleDownloadCavity() {
   if (!rfmSessionId.value) return
-  window.open(rfmApi.downloadCavityUrl(rfmSessionId.value), '_blank')
+  try {
+    const res = await rfmApi.downloadCavity(rfmSessionId.value)
+    saveBlob(res.data, '扩口腔体.step')
+    ElMessage.success('下载成功')
+  } catch {
+    ElMessage.error('下载失败，请确认已登录')
+  }
 }
 </script>
 

@@ -438,7 +438,7 @@ async function loadSessionInfo() {
     if (!res.data.success) return
     const d = res.data
     fileName.value = d.filename || ''
-    centerlineLength.value = d.actual_z_length || d.centerline_length || 0
+    centerlineLength.value = d.centerline_length || d.actual_z_length || 0
     volumeCm3.value = (d.volume || 0) / 1000
     isBended.value = d.is_bended || false
     bendAngleVal.value = d.bend_angle || 0
@@ -699,7 +699,9 @@ async function handleSaveToDb() {
     if (res.data.success) ElMessage.success('保存成功')
     else ElMessage.error(res.data.message || '保存失败')
   } catch (e) {
-    ElMessage.error('保存失败')
+    const serverMsg = e?.response?.data?.message
+    console.error('[Tab1 saveTube] failed', e?.response?.status, e?.response?.data, e)
+    ElMessage.error(serverMsg ? `保存失败：${serverMsg}` : `保存失败：${e?.message || '网络错误'}`)
   }
 }
 
@@ -711,7 +713,8 @@ async function handleApplyToOptimization() {
       ElMessage.success('已解锁工艺优化')
       emit('ready', {
         sessionId: sessionId.value,
-        modelLength: sessionInfo.value?.actual_z_length || sessionInfo.value?.centerline_length || 0,
+        // 优先 centerline_length（折线弧长，几何上正确），actual_z_length 是中心线两端点直线距离（兜底）
+        modelLength: sessionInfo.value?.centerline_length || sessionInfo.value?.actual_z_length || 0,
       })
     }
   } catch (e) {
@@ -765,7 +768,7 @@ async function handleLoadTube() {
     if (res.data.success) {
       sessionId.value = res.data.session_id
       fileName.value = '从数据库加载'
-      centerlineLength.value = res.data.actual_z_length || res.data.centerline_length || 0
+      centerlineLength.value = res.data.centerline_length || res.data.actual_z_length || 0
       volumeCm3.value = (res.data.volume || 0) / 1000
       isBended.value = res.data.is_bended || false
       bendAngleVal.value = res.data.bend_angle || 0
@@ -790,7 +793,8 @@ async function handleLoadTube() {
       ElMessage.success('加载成功')
       emit('ready', {
         sessionId: sessionId.value,
-        modelLength: res.data.actual_z_length || res.data.centerline_length || 0,
+        // 优先 centerline_length（折线弧长，几何上正确），actual_z_length 是中心线两端点直线距离（兜底）
+        modelLength: res.data.centerline_length || res.data.actual_z_length || 0,
       })
     } else {
       ElMessage.error(res.data.message || '加载失败')

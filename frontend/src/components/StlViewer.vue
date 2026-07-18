@@ -175,7 +175,11 @@ function loadFromUrl(url) {
     return
   }
   console.log('[StlViewer] loadFromUrl:', url)
-  fetch(url)
+  const headers = {}
+  const token = localStorage.getItem('authToken')
+  if (token) headers['X-Auth-Token'] = token
+
+  fetch(url, { credentials: 'include', headers })
     .then(r => {
       console.log('[StlViewer] fetch status:', r.status, 'size:', r.headers.get('content-length'))
       if (!r.ok) throw new Error(`HTTP ${r.status}: ${r.statusText}`)

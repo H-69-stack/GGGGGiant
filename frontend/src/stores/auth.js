@@ -28,12 +28,21 @@ export const useAuthStore = defineStore('auth', {
         localStorage.setItem('authToken', this.token)
         localStorage.setItem('licenseValid', JSON.stringify(this.licenseValid))
         localStorage.setItem('licenseInfo', JSON.stringify(this.licenseInfo))
-        return { success: true }
+        return {
+          success: true,
+          message: res.data.message,
+          deviceNewlyBound: res.data.device_newly_bound,
+        }
       }
       return { success: false, message: res.data.message }
     },
 
-    logout() {
+    async logout() {
+      try {
+        await api.post('/api/auth/logout')
+      } catch {
+        // 会话已失效时忽略
+      }
       this.user = null
       this.token = ''
       this.licenseValid = false

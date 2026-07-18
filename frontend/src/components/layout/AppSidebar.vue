@@ -1,8 +1,8 @@
 <template>
   <aside class="sidebar" :class="{ collapsed: appStore.sidebarCollapsed }">
     <div class="sidebar-logo">
-      <span v-if="!appStore.sidebarCollapsed">捷安特抽管软件</span>
-      <span v-else>GT</span>
+      <span v-if="!appStore.sidebarCollapsed">{{ APP_NAME }}</span>
+      <span v-else>自</span>
     </div>
     <el-menu
       :default-active="$route.path"
@@ -69,16 +69,16 @@
       </el-sub-menu>
 
       <!-- RFM -->
-      <el-sub-menu index="rfm" v-if="canAccess('硬膜成型')">
+      <el-sub-menu index="rfm" v-if="canAccess('硬模成型')">
         <template #title>
           <el-icon><MagicStick /></el-icon>
-          <span>硬膜成型</span>
+          <span>硬模成型</span>
         </template>
         <el-menu-item index="/rfm/introduction">模块介绍</el-menu-item>
         <el-menu-item index="/rfm/load-data">加载数据</el-menu-item>
+        <el-menu-item index="/rfm/belling" :disabled="!rfmStore.hasSession">扩口</el-menu-item>
         <el-menu-item index="/rfm/flattening" :disabled="!rfmStore.hasSession">压扁</el-menu-item>
         <el-menu-item index="/rfm/bending" :disabled="!rfmStore.hasSession">压弯</el-menu-item>
-        <el-menu-item index="/rfm/belling" :disabled="!rfmStore.hasSession">扩口</el-menu-item>
         <el-menu-item index="/rfm/shaping" :disabled="!rfmStore.hasSession">成型</el-menu-item>
       </el-sub-menu>
 
@@ -90,6 +90,7 @@
         </template>
         <el-menu-item index="/admin/users">用户管理</el-menu-item>
         <el-menu-item index="/admin/register">注册用户</el-menu-item>
+        <el-menu-item index="/admin/deployment">部署设置</el-menu-item>
       </el-sub-menu>
 
       <!-- Tools -->
@@ -114,15 +115,15 @@
 import { useAppStore } from '../../stores/app'
 import { useAuthStore } from '../../stores/auth'
 import { useRfmStore } from '../../stores/rfm'
+import { canAccessWorkrole } from '../../utils/workrole'
+import { APP_NAME } from '../../config/brand'
 
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const rfmStore = useRfmStore()
 
 function canAccess(role) {
-  if (authStore.isAdmin) return true
-  const workrole = authStore.workrole
-  return workrole === 'ALL' || workrole === role
+  return canAccessWorkrole(authStore.user, role)
 }
 </script>
 

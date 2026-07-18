@@ -1,7 +1,7 @@
 <template>
   <div class="page-content">
     <div class="page-card">
-      <h2 class="page-title">硬膜成型 - 加载数据</h2>
+      <h2 class="page-title">硬模成型 - 加载数据</h2>
       <el-alert
         v-if="rfmStore.hasSession"
         type="success"

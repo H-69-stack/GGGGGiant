@@ -10,14 +10,22 @@
         <el-descriptions :column="1" border>
           <el-descriptions-item label="账号">{{ user.id }}</el-descriptions-item>
           <el-descriptions-item label="姓名">{{ user.name }}</el-descriptions-item>
-          <el-descriptions-item label="许可证">{{ user.license }}</el-descriptions-item>
           <el-descriptions-item label="权限">{{ user.authority }}</el-descriptions-item>
           <el-descriptions-item label="工作角色">{{ user.workrole }}</el-descriptions-item>
+          <el-descriptions-item label="审批状态">
+            {{ approvalLabel(user.approval_status) }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="user.authority !== 'admin'" label="浏览器绑定">
+            {{ user.device_bound ? '已绑定本浏览器' : '尚未绑定（首次登录后自动绑定）' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="账户有效期">
+            {{ accountExpiresLabel }}
+          </el-descriptions-item>
         </el-descriptions>
 
         <el-alert
-          v-if="licenseInfo"
-          :title="licenseInfo"
+          v-if="serverLicenseInfo"
+          :title="serverLicenseInfo"
           :type="licenseValid ? 'success' : 'error'"
           :closable="false"
           style="margin-top: 16px;"
@@ -55,19 +63,6 @@
             </el-form-item>
           </el-form>
         </el-collapse-item>
-
-        <el-collapse-item title="修改许可证" name="license">
-          <el-form :model="licenseForm" label-width="120px" style="max-width: 400px;">
-            <el-form-item label="新许可证">
-              <el-input v-model="licenseForm.newLicense" />
-            </el-form-item>
-            <el-form-item>
-              <el-button type="primary" @click="handleChangeLicense" :loading="loadingLicense">
-                确认修改许可证
-              </el-button>
-            </el-form-item>
-          </el-form>
-        </el-collapse-item>
       </el-collapse>
 
       <el-divider />
@@ -80,7 +75,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
@@ -91,7 +86,7 @@ const authStore = useAuthStore()
 
 const user = ref(null)
 const licenseValid = ref(false)
-const licenseInfo = ref('')
+const serverLicenseInfo = ref('')
 const activePanels = ref(['password'])
 
 const passwordForm = reactive({
@@ -99,12 +94,37 @@ const passwordForm = reactive({
   newPassword: '',
   confirmPassword: ''
 })
-const licenseForm = reactive({
-  newLicense: ''
-})
 
 const loadingPassword = ref(false)
-const loadingLicense = ref(false)
+
+const accountExpiresLabel = computed(() => {
+  if (!user.value) return '—'
+  if (user.value.authority === 'admin' || !user.value.expires_at) return '永久'
+  return user.value.expires_at
+})
+
+function approvalLabel(status) {
+  const map = { pending: '待审批', approved: '已通过', rejected: '已拒绝' }
+  if (user.value?.authority === 'admin') return '—'
+  return map[status] || '已通过'
+}
+
+async function loadServerLicense() {
+  try {
+    const res = await axios.get('/api/auth/license-status')
+    const lic = res.data.license || {}
+    licenseValid.value = !!lic.valid
+    if (lic.valid) {
+      serverLicenseInfo.value = `服务器已授权（客户：${lic.customer}｜到期：${lic.expires_at}）`
+      authStore.setLicenseState(true, { start: lic.issued_at, end: lic.expires_at })
+    } else {
+      serverLicenseInfo.value = lic.reason || '服务器许可证无效'
+      authStore.setLicenseState(false, lic.reason)
+    }
+  } catch (e) {
+    serverLicenseInfo.value = '无法获取服务器许可证状态'
+  }
+}
 
 async function loadUser() {
   try {
@@ -113,10 +133,7 @@ async function loadUser() {
     })
     if (res.data.success) {
       user.value = res.data.user
-      licenseValid.value = res.data.license_valid
-      licenseInfo.value = res.data.license_info
       authStore.setUser(res.data.user)
-      authStore.setLicenseState(res.data.license_valid, res.data.license_info)
     }
   } catch (e) {
     ElMessage.error('加载用户信息失败')
@@ -154,31 +171,6 @@ async function handleChangePassword() {
   }
 }
 
-async function handleChangeLicense() {
-  if (!licenseForm.newLicense) {
-    ElMessage.error('许可证不能为空')
-    return
-  }
-
-  loadingLicense.value = true
-  try {
-    const res = await axios.put(`/api/auth/users/${authStore.user.id}`, {
-      license: licenseForm.newLicense
-    })
-    if (res.data.success) {
-      ElMessage.success('许可证修改成功')
-      licenseForm.newLicense = ''
-      await loadUser()
-    } else {
-      ElMessage.error(res.data.message || '许可证修改失败')
-    }
-  } catch (e) {
-    ElMessage.error('许可证修改失败')
-  } finally {
-    loadingLicense.value = false
-  }
-}
-
 function handleLogout() {
   authStore.logout()
   router.push('/login')
@@ -186,6 +178,7 @@ function handleLogout() {
 
 onMounted(() => {
   loadUser()
+  loadServerLicense()
 })
 </script>
 

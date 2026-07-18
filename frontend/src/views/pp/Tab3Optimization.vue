@@ -169,6 +169,69 @@
         </div>
       </section>
 
+      <!-- 优化目标权重 -->
+      <section v-if="shouldShowWeights" class="param-block">
+        <h3 class="block-title">优化目标权重</h3>
+        <div class="block-desc">
+          调节各子目标在适应度函数中的权重；越大越重视该项。<br />
+          点击 <el-icon class="hint-icon"><Unlock /></el-icon> 可锁定该项使其不参与联动；
+          拖动或在右侧输入框中输入数值后，未锁定的其它项会按比例联动，
+          总和保持 {{ weightTotalSum.toFixed(1) }} %（与原算法一致）。
+        </div>
+        <div class="weight-list">
+          <div
+            v-for="(item, idx) in currentWeightSchema"
+            :key="item.key"
+            class="weight-row"
+            :class="{ 'is-locked': isLocked(item.key) }"
+          >
+            <el-button
+              :type="isLocked(item.key) ? 'warning' : 'default'"
+              :title="isLocked(item.key) ? '已锁定（点击解锁）' : '点击锁定该项'"
+              size="small"
+              circle
+              class="weight-lock-btn"
+              @click="toggleLock(item.key)"
+            >
+              <el-icon><Lock v-if="isLocked(item.key)" /><Unlock v-else /></el-icon>
+            </el-button>
+            <div class="weight-meta">
+              <div class="weight-name">{{ item.label }}</div>
+              <div v-if="item.hint" class="weight-hint">{{ item.hint }}</div>
+            </div>
+            <el-slider
+              :model-value="Number(weights[item.key] || 0)"
+              :max="weightMaxList[idx]"
+              :min="0"
+              :step="1"
+              :disabled="isLocked(item.key)"
+              :format-tooltip="(v) => Number(v).toFixed(0) + '%'"
+              class="weight-slider"
+              @input="(v) => onWeightChange(idx, v)"
+            />
+            <el-input-number
+              :model-value="Number(weights[item.key] || 0)"
+              :min="0"
+              :max="weightMaxList[idx]"
+              :step="1"
+              :precision="1"
+              :disabled="isLocked(item.key)"
+              size="small"
+              controls-position="right"
+              class="weight-input"
+              @change="(v) => onWeightChange(idx, v)"
+            />
+            <span class="weight-percent-sign">%</span>
+          </div>
+        </div>
+        <div class="weight-actions">
+          <span class="weight-sum-tip">当前合计：{{
+            currentWeightSchema.reduce((s, it) => s + Number(weights[it.key] || 0), 0).toFixed(1)
+          }} %</span>
+          <el-button size="small" @click="resetWeights">重置为默认值</el-button>
+        </div>
+      </section>
+
       <!-- 素材长度控制 -->
       <section v-if="methodMeta.useAdd1Add2 || methodMeta.useAdd3" class="param-block">
         <h3 class="block-title">素材长度控制</h3>
@@ -316,7 +379,7 @@
           <el-table-column label="修改后壁厚(mm)" width="160">
             <template #default="scope">
               <el-input-number
-                v-model="modifiedWtData[scope.$index]['修改后壁厚(mm)']"
+                v-model="modifiedWtData[(wtPage - 1) * wtPageSize + scope.$index]['修改后壁厚(mm)']"
                 :step="0.01"
                 :precision="3"
                 size="small"
@@ -403,7 +466,7 @@ import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ppApi } from '@/api/pp'
 import PlotlyChart from '@/components/PlotlyChart.vue'
-import { InfoFilled } from '@element-plus/icons-vue'
+import { InfoFilled, Lock, Unlock } from '@element-plus/icons-vue'
 
 const props = defineProps({
   sessionId: { type: String, default: '' },
@@ -417,7 +480,7 @@ const ALL_METHODS = [
     label: 'Taper+TP抽+扩口',
     algo: 'ga',
     steps: ['扩口', 'TP抽', 'Taper'],
-    condition: '形线长度 ≥ 300mm',
+    condition: '形线长度 ≥ 300mm（次选）',
   },
   {
     key: 'normal+tp+taper+flaring',
@@ -467,7 +530,7 @@ const ALL_METHODS = [
     label: '普通抽+Taper+扩口',
     algo: 'brute',
     steps: ['普通抽', 'Taper', '扩口'],
-    condition: '150mm ≤ 形线 < 300mm',
+    condition: '形线长度 ≥ 300mm（优先）',
   },
   {
     key: 'normal+taper',
@@ -602,6 +665,159 @@ const configForm = reactive({
   add2: 10,
   add3: 0,
 })
+
+// ─────────────────── 优化目标权重 ───────────────────
+// 每条工艺路线的子目标 schema（key 与后端一致，default 为 0~1 小数，
+// 与各 fitness 函数中原硬编码值相同；前端不强制总和=100%，
+// 各路线的"原始合计 S"由 schema 中所有 default 之和决定，联动时保持 S 不变）。
+const WEIGHT_SCHEMA = {
+  // GA 组
+  'tp+taper+flaring': [
+    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'tp_extract', label: 'TP抽段',  default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（理想 < 30%）' },
+  ],
+  'normal+tp+taper+flaring': [
+    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'pt_extract', label: '普通抽段', default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'tp_extract', label: 'TP抽段',  default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（理想 < 30%）' },
+  ],
+  // 暴力枚举组
+  'tp': [
+    { key: 'tp_extract', label: 'TP抽段',  default: 1.0,  hint: '截面积变化率（理想 20% ~ 50%）' },
+  ],
+  'normal+tp': [
+    { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'tp_extract', label: 'TP抽段',  default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
+  ],
+  'normal+flaring': [
+    { key: 'expansion',  label: '扩口段',  default: 1 / 2, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
+  ],
+  'tp+flaring': [
+    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'tp_extract', label: 'TP抽段',  default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
+  ],
+  'normal+taper+flaring': [
+    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'pt_extract', label: '普通抽段', default: 1 / 3, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'taper',      label: 'Taper段', default: 1 / 3, hint: '外延伸率约束（理想 < 30%）' },
+  ],
+  'normal+taper': [
+    { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
+    { key: 'taper',      label: 'Taper段', default: 1 / 2, hint: '外延伸率约束（理想 < 30%）' },
+  ],
+}
+
+// 内部以"百分比"形式（0~100）存储，便于 el-slider 直接显示；提交后端时再除以 100。
+const weights = reactive({})
+
+// 锁定状态（key → true 表示已锁定，调整其它滑块时不参与联动，且本项滑块/输入框禁用）
+const lockedMap = reactive({})
+
+const currentWeightSchema = computed(() => {
+  return WEIGHT_SCHEMA[confirmedMethod.value] || []
+})
+
+// 该工艺的"原始合计 S"（百分比形式），联动后保持不变。
+const weightTotalSum = computed(() => {
+  return currentWeightSchema.value.reduce((s, it) => s + it.default * 100, 0)
+})
+
+// 1 项以下的工艺（如「仅TP抽」）调权重无意义，整个 section 隐藏。
+const shouldShowWeights = computed(() => currentWeightSchema.value.length >= 2)
+
+// 当前各项可调最大值 = S - 其它锁定项之和（保证总和恒为 S）
+const weightMaxList = computed(() => {
+  const schema = currentWeightSchema.value
+  const S = weightTotalSum.value
+  return schema.map((cur, idx) => {
+    const otherLockedSum = schema
+      .filter((it, i) => i !== idx && lockedMap[it.key])
+      .reduce((s, it) => s + Number(weights[it.key] || 0), 0)
+    return S - otherLockedSum
+  })
+})
+
+function isLocked(key) {
+  return !!lockedMap[key]
+}
+
+function toggleLock(key) {
+  if (lockedMap[key]) {
+    delete lockedMap[key]
+  } else {
+    lockedMap[key] = true
+  }
+}
+
+function applyDefaultWeights() {
+  Object.keys(weights).forEach(k => delete weights[k])
+  Object.keys(lockedMap).forEach(k => delete lockedMap[k])
+  currentWeightSchema.value.forEach(it => {
+    weights[it.key] = it.default * 100
+  })
+}
+
+// 拖动/输入第 idx 项至 newPercent，未锁定的其它项按比例联动，
+// 锁定的项保持不变，总和始终 = S。
+function onWeightChange(idx, newPercent) {
+  const schema = currentWeightSchema.value
+  if (!schema.length) return
+  const cur = schema[idx]
+  if (!cur) return
+  // 当前项被锁定 → 不允许变化
+  if (lockedMap[cur.key]) return
+
+  const S = weightTotalSum.value
+  // 其它锁定项之和（不含当前项）
+  const otherLockedSum = schema
+    .filter((it, i) => i !== idx && lockedMap[it.key])
+    .reduce((s, it) => s + Number(weights[it.key] || 0), 0)
+
+  const maxV = S - otherLockedSum
+  newPercent = Math.max(0, Math.min(maxV, Number(newPercent) || 0))
+
+  // 未锁定的其它项（参与联动）
+  const unlockedOthers = schema.filter((it, i) => i !== idx && !lockedMap[it.key])
+  const R = unlockedOthers.reduce((s, it) => s + Number(weights[it.key] || 0), 0)
+  const Rprime = S - otherLockedSum - newPercent  // 联动项需要分摊的新总额
+
+  if (unlockedOthers.length === 0) {
+    // 其它项全锁定：当前项也只能保持原值
+    return
+  }
+
+  if (R > 1e-6) {
+    unlockedOthers.forEach(it => {
+      const v = Number(weights[it.key] || 0)
+      weights[it.key] = v * Rprime / R
+    })
+  } else {
+    // 其它未锁定项原值都是 0：均分剩余额度
+    const each = Rprime / unlockedOthers.length
+    unlockedOthers.forEach(it => {
+      weights[it.key] = each
+    })
+  }
+  weights[cur.key] = newPercent
+}
+
+function resetWeights() {
+  applyDefaultWeights()
+}
+
+// 提交给后端的权重 payload：以 0~1 小数形式（与原硬编码一致）。
+function buildWeightsPayload() {
+  const schema = currentWeightSchema.value
+  if (!schema.length) return null
+  const out = {}
+  schema.forEach(it => {
+    out[it.key] = Number(weights[it.key] || 0) / 100
+  })
+  return out
+}
 
 // 保存到工艺设计数据库
 const saving = ref(false)
@@ -758,6 +974,7 @@ function resetOptimizationState() {
   status.value = ''
   taskId.value = null
   editing.value = false
+  applyDefaultWeights()
 }
 
 async function loadRecommend() {
@@ -817,9 +1034,19 @@ function normalizeSolutions(items = []) {
   return [...items].sort((a, b) => Number(b?.fitness || -Infinity) - Number(a?.fitness || -Infinity))
 }
 function formatAreaChange(v) {
-  if (!v && v !== 0) return '-'
-  if (typeof v === 'number') return `${v.toFixed(2)}%`
-  return Object.entries(v).map(([k, x]) => `${k}:${Number(x).toFixed(2)}%`).join(' / ')
+  if (v == null || v === '') return '-'
+  if (typeof v === 'number') return `${Number(v).toFixed(2)}%`
+  if (typeof v !== 'object') return String(v)
+  const labelMap = {
+    area_change: '变化率',
+    area_change1: 'T1',
+    area_change2: 'T2',
+    area_change3: 'T3',
+  }
+  const parts = Object.entries(v)
+    .filter(([, x]) => x != null && x !== '')
+    .map(([k, x]) => `${labelMap[k] || k}: ${Number(x).toFixed(2)}%`)
+  return parts.length ? parts.join(' / ') : '-'
 }
 function formatExt(v) {
   if (!v && v !== 0) return '-'
@@ -886,6 +1113,7 @@ async function startOptimization(forceMethod = '') {
       add1: Number(configForm.add1),
       add2: Number(configForm.add2),
       add3: Number(configForm.add3),
+      weights: buildWeightsPayload(),
     })
     if (!res.data.success) {
       ElMessage.error(res.data.message || '优化启动失败')
@@ -969,6 +1197,7 @@ async function applyRecalc() {
       add1: Number(configForm.add1),
       add2: Number(configForm.add2),
       add3: Number(configForm.add3),
+      weights: buildWeightsPayload(),
     })
     if (!res.data.success) {
       ElMessage.error(res.data.message || '重算失败')
@@ -1389,6 +1618,82 @@ watch(() => props.sessionId, (sid) => {
 .param-label {
   font-size: 13px;
   color: #606266;
+}
+
+/* 优化目标权重 */
+.weight-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #fafcff;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  padding: 12px 16px;
+}
+.weight-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+.weight-row.is-locked {
+  background: #fff8e6;
+  border-radius: 4px;
+  margin: 0 -8px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.weight-lock-btn {
+  flex-shrink: 0;
+}
+.weight-meta {
+  width: 180px;
+  flex-shrink: 0;
+}
+.weight-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+}
+.weight-row.is-locked .weight-name {
+  color: #b35a00;
+}
+.weight-hint {
+  font-size: 12px;
+  color: #909399;
+  margin-top: 2px;
+}
+.weight-slider {
+  flex: 1;
+  margin: 0 8px;
+  min-width: 200px;
+}
+.weight-input {
+  width: 110px;
+  flex-shrink: 0;
+}
+.weight-percent-sign {
+  font-size: 14px;
+  color: #606266;
+  width: 14px;
+  text-align: left;
+}
+.weight-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+  margin-top: 10px;
+}
+.weight-sum-tip {
+  font-size: 13px;
+  color: #606266;
+  font-variant-numeric: tabular-nums;
+}
+.hint-icon {
+  font-size: 13px;
+  vertical-align: middle;
+  color: #1d5fd4;
 }
 
 .run-row {
