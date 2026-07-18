@@ -178,9 +178,11 @@ $buildInfoLines = @(
   '    return VERSION',
   '',
   'def summary():',
-  "    return f`"{get_version()} ({BUILD_CHANNEL}, commit {GIT_COMMIT})`""
+  "    return f'{get_version()} ({BUILD_CHANNEL}, commit {GIT_COMMIT})'"
 )
-$buildInfoLines | Set-Content "$Stage\backend\core\common\build_info.py" -Encoding UTF8
+$buildInfoPath = "$Stage\backend\core\common\build_info.py"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $buildInfoPath) | Out-Null
+[System.IO.File]::WriteAllText($buildInfoPath, ($buildInfoLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
 
 Write-Step "Copying frontend/dist..."
 Copy-Item "$Root\frontend\dist\*" "$Stage\frontend\dist\" -Recurse -Force
