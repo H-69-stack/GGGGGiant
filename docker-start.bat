@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 
 where docker >nul 2>nul
 if errorlevel 1 (
@@ -7,12 +8,20 @@ if errorlevel 1 (
   exit /b 1
 )
 
+docker compose version >nul 2>nul
+if errorlevel 1 (
+  echo 未检测到 Docker Compose。请更新 Docker Desktop 到最新版。
+  exit /b 1
+)
+
+if "%APP_PORT%"=="" set APP_PORT=5880
+
 set CMD=%1
 if "%CMD%"=="" set CMD=start
 
 if "%CMD%"=="start" (
   docker compose up -d --build
-  echo 已启动：http://127.0.0.1:3000
+  echo 已启动：http://127.0.0.1:%APP_PORT%
   exit /b %errorlevel%
 )
 
@@ -24,7 +33,7 @@ if "%CMD%"=="stop" (
 if "%CMD%"=="restart" (
   docker compose down
   docker compose up -d --build
-  echo 已重启：http://127.0.0.1:3000
+  echo 已重启：http://127.0.0.1:%APP_PORT%
   exit /b %errorlevel%
 )
 
