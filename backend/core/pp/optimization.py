@@ -341,9 +341,25 @@ def run_multiple_optimizations(fitness_func, initialize_func, create_variant_fun
 class ProcessOptimizer:
     """管件成型工艺参数优化器 — GA-based optimizer for tube forming parameters."""
 
+    # 默认子目标权重（对应 fitness 计算中原本硬编码的值）。
+    # 工艺路线 "Taper+TP抽+扩口" 共 3 段，原合计 0.75。
+    DEFAULT_WEIGHTS = {
+        'expansion': 0.25,
+        'tp_extract': 0.25,
+        'taper': 0.25,
+    }
+
     def __init__(self, analysis_results: Dict[str, Any],
-                 d_precision=1, t_precision=1, l_precision=0, add1=10, add2=10):
+                 d_precision=1, t_precision=1, l_precision=0, add1=10, add2=10,
+                 weights=None):
         self.analysis_results = analysis_results
+        self.weights = dict(self.DEFAULT_WEIGHTS)
+        if isinstance(weights, dict):
+            for k, v in weights.items():
+                try:
+                    self.weights[k] = float(v)
+                except (TypeError, ValueError):
+                    pass
 
         wt_data = analysis_results.get('wall_thickness_data', [])
         self.df = _coerce_wall_thickness_table(wt_data)
@@ -492,15 +508,19 @@ class ProcessOptimizer:
         self.area_change_ratio = 0
         self.outer_extension_ratio = 0
 
-        # 1. Expansion coefficient (25%)
+        expansion_weight = self.weights.get('expansion', 0.25)
+        tp_extract_weight = self.weights.get('tp_extract', 0.25)
+        taper_weight = self.weights.get('taper', 0.25)
+
+        # 1. Expansion coefficient
         if L1 > 0 and D0 < self.D1:
             flaring_ratio = (self.D1 - D0) / D0
             if flaring_ratio > 0.8:
                 fitness -= max_penalty
             else:
-                fitness += min(1.0, (0.8 / flaring_ratio) * 0.25)
+                fitness += min(1.0, (0.8 / flaring_ratio) * expansion_weight)
 
-        # 2. TP/Normal draw coefficient (25%)
+        # 2. TP/Normal draw coefficient
         if L2 > 0 and D0 > D2:
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)
             position = L1 + L2
@@ -514,21 +534,21 @@ class ProcessOptimizer:
             if area_0 > 0:
                 self.area_change_ratio = (area_0 - area_2) / area_0
 
-            min_b, max_b = 0.20, 0.25
+            min_b, max_b = 0.20, 0.50
             if min_b <= self.area_change_ratio <= max_b:
-                fitness += min(1.0, (max_b / self.area_change_ratio) * 0.25)
+                fitness += min(1.0, (max_b / self.area_change_ratio) * tp_extract_weight)
             elif self.area_change_ratio < min_b:
                 fitness -= 5 * (min_b - self.area_change_ratio) / min_b
             else:
                 fitness -= 5 * (self.area_change_ratio - max_b) / max_b
 
-        # 3. Taper coefficient (25%)
+        # 3. Taper coefficient
         if L3 > 0 and D2 > self.D3:
             self.outer_extension_ratio = (D2 - self.D3) / D2
             if self.outer_extension_ratio > 0.3:
                 fitness -= max_penalty
             else:
-                fitness += min(1.0, 0.3 / self.outer_extension_ratio * 0.25)
+                fitness += min(1.0, 0.3 / self.outer_extension_ratio * taper_weight)
 
         # Penalties
         penalty = 0
@@ -658,10 +678,12 @@ def optimize_process_parameters(analysis_results: Dict[str, Any],
                                 population_size=300, generations=200,
                                 repetitions=1,
                                 d_precision=1, t_precision=1, l_precision=0,
-                                add1=10, add2=10) -> Dict[str, Any]:
+                                add1=10, add2=10,
+                                weights=None) -> Dict[str, Any]:
     try:
         optimizer = ProcessOptimizer(
-            analysis_results, d_precision, t_precision, l_precision, add1, add2
+            analysis_results, d_precision, t_precision, l_precision, add1, add2,
+            weights=weights,
         )
         optimizer.precision_settings = {
             'd_precision': min(max(0, d_precision), 3),
@@ -745,43 +767,44 @@ def _run_bruteforce_method(
     t_precision: int,
     l_precision: int,
     add3: float,
+    weights: Dict[str, float] = None,
 ) -> Dict[str, Any]:
-    L4 = float((analysis_results.get("segments") or {}).get("TL4", 0) or 0)
+    L4 = float(analysis_results.get("L4") or 0)
 
     if pp_method == "仅TP抽":
         optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, L4=L4
+            l_precision=l_precision, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+TP抽":
         optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, L4=L4
+            l_precision=l_precision, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize2()
     elif pp_method == "普通抽+扩口":
         optimizer = opt_nor_kuo.OPT_Nor_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "TP抽+扩口":
         optimizer = opt_tp_kuo.OPT_TP_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper+扩口":
         optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper":
         optimizer = opt_nor_taper.OPT_Nor_Taper(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize()
     else:
@@ -813,6 +836,7 @@ def _run_ga_method(
     l_precision=0,
     add1=10,
     add2=10,
+    weights: Dict[str, float] = None,
 ) -> Dict[str, Any]:
     if pp_method == "Taper+TP抽+扩口":
         return optimize_process_parameters(
@@ -826,6 +850,7 @@ def _run_ga_method(
             l_precision=l_precision,
             add1=add1,
             add2=add2,
+            weights=weights,
         )
     if pp_method == "普通抽+TP抽+Taper+扩口":
         return opt_normal_tp.opt_normal_parameters(
@@ -839,6 +864,7 @@ def _run_ga_method(
             l_precision=l_precision,
             add1=add1,
             add2=add2,
+            weights=weights,
         )
     if pp_method == "加长Taper+TP抽+扩口":
         return opt_replenish.opt_replenish_parameters(
@@ -852,6 +878,7 @@ def _run_ga_method(
             l_precision=l_precision,
             add1=add1,
             add2=add2,
+            weights=weights,
         )
     raise ValueError(f"未知GA模式: {pp_method}")
 
@@ -870,6 +897,7 @@ def optimize_process_parameters_by_method(
     add1=10,
     add2=10,
     add3=0,
+    weights: Dict[str, float] = None,
 ) -> Dict[str, Any]:
     if pp_method not in _PP_METHODS:
         return {
@@ -888,6 +916,7 @@ def optimize_process_parameters_by_method(
                 pp_method, legacy_input,
                 d_precision=d_precision, t_precision=t_precision,
                 l_precision=l_precision, add3=add3,
+                weights=weights,
             )
         return _run_ga_method(
             pp_method, legacy_input,
@@ -900,6 +929,7 @@ def optimize_process_parameters_by_method(
             l_precision=l_precision,
             add1=add1,
             add2=add2,
+            weights=weights,
         )
     except Exception as e:
         import traceback
@@ -924,12 +954,13 @@ def recalc_solution_by_method(
     add1=10,
     add2=10,
     add3=0,
+    weights: Dict[str, float] = None,
 ) -> Dict[str, Any]:
     legacy_input = _prepare_analysis_results_for_legacy(analysis_results)
     L4 = float((legacy_input.get("segments") or {}).get("TL4", 0) or 0)
     try:
         if pp_method == "Taper+TP抽+扩口":
-            optimizer = ProcessOptimizer(legacy_input, d_precision, t_precision, l_precision, add1, add2)
+            optimizer = ProcessOptimizer(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
 
             safe_params = params or {}
             if not isinstance(safe_params, dict):
@@ -953,7 +984,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "普通抽+TP抽+Taper+扩口":
-            optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2)
+            optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
             fit, T0, L1, L2, L3, L0, Ln, area1, area2, ext = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -965,7 +996,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "加长Taper+TP抽+扩口":
-            optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2)
+            optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
             fit, T0, L1, L2, L3, L0, area, outer1, outer2 = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -977,30 +1008,70 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method in ("仅TP抽", "普通抽+TP抽"):
-            optimizer = opt_tp.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4)
+            optimizer = opt_tp.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4, weights=weights)
             if pp_method == "仅TP抽":
-                fit, T0, L1, L2, L0, area = optimizer._calculate_fitness_change(params)
-                updates = {"T0": T0, "L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": area * 100}}
+                fit, L1, L2, L0, area = optimizer._calculate_fitness_change(params)
+                updates = {"L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}
             else:
-                fit, T0, L1, L2, L0, Ln, area = optimizer._calculate_fitness_change2(params)
-                updates = {"T0": T0, "L1": L1, "L2": L2, "L0": L0, "Ln": Ln, "area_change_rate": {"area_change2": area * 100}}
+                # OPT_TP._calculate_fitness_change2 → T0, Ln, L1, L2, L0, area1, area2
+                fit, T0, Ln, L1, L2, L0, area1, area2 = optimizer._calculate_fitness_change2(params)
+                updates = {
+                    "T0": T0, "Ln": Ln, "L1": L1, "L2": L2, "L0": L0,
+                    "area_change_rate": {
+                        "area_change1": float(area1) * 100,
+                        "area_change2": float(area2) * 100,
+                    },
+                }
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
         if pp_method == "普通抽+扩口":
-            optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
-            fit, T0, L1, Ln, L0, area = optimizer._calculate_fitness_change(params)
-            return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "Ln": Ln, "L0": L0, "area_change_rate": {"area_change": area * 100}}}
+            optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            fit, T0, L1, Ln, L0, area1, area2, area3 = optimizer._calculate_fitness_change(params)
+            return {
+                "success": True,
+                "fitness": round(float(fit), 4),
+                "updates": {
+                    "T0": T0, "L1": L1, "Ln": Ln, "L0": L0,
+                    "area_change_rate": {
+                        "area_change1": float(area1) * 100,
+                        "area_change2": float(area2) * 100,
+                        "area_change3": float(area3) * 100,
+                    },
+                },
+            }
         if pp_method == "TP抽+扩口":
-            optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
+            optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
             fit, T0, L1, L2, L4v, L0, area = optimizer._calculate_fitness_change(params)
-            return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}}}
+            return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}}
         if pp_method == "普通抽+Taper+扩口":
-            optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
-            fit, T0, L1, L3, L4v, L0, area, ext = optimizer._calculate_fitness_change(params)
-            return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L3": L3, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}, "extension_ratio": {"outer": ext * 100}}}
+            optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            # → T0, L1, L3, Ln, L0, area, outer_ext
+            fit, T0, L1, L3, Ln, L0, area, ext = optimizer._calculate_fitness_change(params)
+            return {
+                "success": True,
+                "fitness": round(float(fit), 4),
+                "updates": {
+                    "T0": T0, "L1": L1, "L3": L3, "Ln": Ln, "L0": L0,
+                    "area_change_rate": {"area_change": float(area) * 100},
+                    "extension_ratio": {"outer": float(ext) * 100},
+                },
+            }
         if pp_method == "普通抽+Taper":
-            optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4)
-            fit, T0, Ln, L3, L4v, L0, area, ext = optimizer._calculate_fitness_change(params)
-            return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "Ln": Ln, "L3": L3, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": area * 100}, "extension_ratio": {"outer": ext * 100}}}
+            optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            # → T0, L3, Ln, L0, a1, a2, a3, outer_ext
+            fit, T0, L3, Ln, L0, area1, area2, area3, ext = optimizer._calculate_fitness_change(params)
+            return {
+                "success": True,
+                "fitness": round(float(fit), 4),
+                "updates": {
+                    "T0": T0, "L3": L3, "Ln": Ln, "L0": L0,
+                    "area_change_rate": {
+                        "area_change1": float(area1) * 100,
+                        "area_change2": float(area2) * 100,
+                        "area_change3": float(area3) * 100,
+                    },
+                    "extension_ratio": {"outer": float(ext) * 100},
+                },
+            }
         return {"success": False, "error": f"不支持的模式: {pp_method}"}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -1075,7 +1146,7 @@ def recommend_pp_method(
     options.append({
         'method': 'normal+taper+flaring',
         'label': '普通抽+Taper+扩口',
-        'feasible': feasible_by_length2(line_length, D_change),
+        'feasible': feasible_by_length3(line_length),
     })
     options.append({
         'method': 'tp+taper+flaring',
@@ -1088,7 +1159,7 @@ def recommend_pp_method(
         'feasible': True,
     })
 
-    # 推荐逻辑（与老程序一致）
+    # 推荐逻辑：形线 ≥ 300mm 时优先 普通抽+Taper+扩口（高于 Taper+TP抽+扩口）
     recommended_key = None
     reason = ""
 
@@ -1102,8 +1173,8 @@ def recommend_pp_method(
         recommended_key = 'tp+flaring'
         reason = f"形线长度 {line_length:.0f}mm 在 150~300mm 之间，推荐采用 [TP抽+扩口] 工艺优化模式"
     else:
-        recommended_key = 'tp+taper+flaring'
-        reason = f"形线长度 {line_length:.0f}mm ≥ 300mm，推荐采用 [Taper+TP抽+扩口] 工艺优化模式（基本型）"
+        recommended_key = 'normal+taper+flaring'
+        reason = f"形线长度 {line_length:.0f}mm ≥ 300mm，推荐采用 [普通抽+Taper+扩口] 工艺优化模式（优先于 Taper+TP抽+扩口）"
 
     return {
         'recommended': recommended_key,

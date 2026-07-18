@@ -44,6 +44,68 @@ def _del_sess(sid: str):
         os.remove(path)
 
 
+# ─── Config parsing helpers ──────────────────────────────────────────────────
+
+def _coerce_float(value, default=None):
+    """Coerce to float; return None if value missing or non-numeric.
+
+    - None / ""  → default (or None when default omitted)
+    - Numeric str → float (otherwise None)
+    - bool counts as int 0/1
+    """
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float)):
+        f = float(value)
+        if not np.isfinite(f):
+            return default
+        return f
+    if isinstance(value, str):
+        try:
+            f = float(value.strip())
+        except (TypeError, ValueError):
+            return default
+        return f if np.isfinite(f) else default
+    return default
+
+
+def _positive_or_none(value, *, lo=0.0, hi=1e6):
+    """Return a clamped positive float in [lo, hi], or None when out of range.
+
+    - value missing / non-numeric  → None
+    - value outside [lo, hi]       → None (caller can fall back)
+    """
+    f = _coerce_float(value)
+    if f is None:
+        return None
+    if f < lo or f > hi:
+        return None
+    return f
+
+
+def _apply_flattening_config(processor, config: dict) -> None:
+    """Set FlatteningProcessor fields from a config dict, with sane defaults
+    and soft validation. Invalid / out-of-range user values are ignored so
+    a bad request never crashes geometry generation."""
+    processor.flattening_length = _coerce_float(
+        config.get('flattening_length'), default=200.0) or 200.0
+    processor.flattening_allowance = _coerce_float(
+        config.get('flattening_allowance'), default=0.0) or 0.0
+    processor.transition_length = _coerce_float(
+        config.get('transition_length'), default=150.0) or 150.0
+    processor.num_sections = int(_coerce_float(
+        config.get('num_sections'), default=200) or 200)
+    processor.section_points = int(_coerce_float(
+        config.get('section_points'), default=96) or 96)
+    processor.loft_axial_subdiv = int(_coerce_float(
+        config.get('loft_axial_subdiv'), default=2) or 2)
+    # user-overridable total length; absence / invalid → None ⇒ legacy behavior
+    processor.total_length = _positive_or_none(
+        config.get('total_length'), lo=0.0, hi=1e6)
+
+
 # ─── Processor cache (in-process, rebuilt from disk on demand) ────────────────
 
 # In-memory cache: session_id → processor instance (rebuilt from disk on first access)
@@ -113,9 +175,7 @@ def _build_processor_from_sess(sess: dict):
         proc.flattening_executed = bool(cfg.get('flattening_executed', False))
         proc.num_sections = int(cfg.get('num_sections', 152))
     elif isinstance(proc, FlatteningProcessor):
-        proc.flattening_length = float(cfg.get('flattening_length', 200.0))
-        proc.flattening_allowance = float(cfg.get('flattening_allowance', 0.0))
-        proc.transition_length = float(cfg.get('transition_length', 150.0))
+        _apply_flattening_config(proc, cfg)
 
     # Restore generated mesh bytes if available
     if sess.get('mesh_bytes_b64'):
@@ -402,9 +462,18 @@ def init_from_pp():
 @rfm_bp.route('/process', methods=['POST'])
 def process():
     """Set config / pre-process for an RFM operation."""
-    data = request.get_json() or {}
+    if not request.is_json:
+        return jsonify({'success': False, 'message': '请求必须是 application/json'}), 400
+    try:
+        data = request.get_json(silent=False) or {}
+    except Exception:
+        return jsonify({'success': False, 'message': 'JSON 解析失败'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'message': '请求体格式错误'}), 400
     session_id = data.get('session_id')
     config = data.get('config', {})
+    if not isinstance(config, dict):
+        return jsonify({'success': False, 'message': 'config 字段必须是对象'}), 400
 
     try:
         sess = _load_sess(session_id)
@@ -422,13 +491,15 @@ def process():
         processor.belling_length = float(config.get('belling_length', 200.0))
         processor.wall_thickness = float(config.get('wall_thickness', 2.0))
         processor.length_allowance = float(config.get('length_allowance', 0.0))
+        processor.resample_step_mm = float(config.get('resample_step_mm', 1.0))
+        processor.revolve_segments = int(config.get('revolve_segments', 128))
     elif isinstance(processor, BendingProcessor):
         processor.flattening_executed = bool(config.get('flattening_executed', False))
         processor.num_sections = int(config.get('num_sections', 152))
+        processor.section_points = int(config.get('section_points', 96))
+        processor.loft_axial_subdiv = int(config.get('loft_axial_subdiv', 2))
     elif isinstance(processor, FlatteningProcessor):
-        processor.flattening_length = float(config.get('flattening_length', 200.0))
-        processor.flattening_allowance = float(config.get('flattening_allowance', 0.0))
-        processor.transition_length = float(config.get('transition_length', 150.0))
+        _apply_flattening_config(processor, config)
 
     return jsonify({'success': True, 'message': '配置已保存'})
 
@@ -512,27 +583,25 @@ def generate_inner():
         inner_mesh.export(file_obj=buf, file_type='stl')
         buf.seek(0)
         inner_stl_bytes = buf.getvalue()
-        inner_step_bytes = processor.get_inner_step_bytes()
 
         import base64
         sess['inner_mesh_bytes_b64'] = base64.b64encode(inner_stl_bytes).decode()
-        sess['inner_step_bytes_b64'] = base64.b64encode(inner_step_bytes).decode()
+        # STEP 是真正的 NURBS 曲面（耗时长、文件大），改为懒生成：
+        # 用户点 "下载 STEP" 时才在 download-inner-step 里现算并缓存。
+        sess.pop('inner_step_bytes_b64', None)
         sess['inner_generated'] = True
         _save_sess(session_id, sess)
 
         out_dir = os.path.join(DATA_DIR, 'rfm_shaping')
         os.makedirs(out_dir, exist_ok=True)
         stl_path = os.path.join(out_dir, f'{session_id}_inner.stl')
-        step_path = os.path.join(out_dir, f'{session_id}_inner.step')
         with open(stl_path, 'wb') as f:
             f.write(inner_stl_bytes)
-        with open(step_path, 'wb') as f:
-            f.write(inner_step_bytes)
 
         return jsonify({
             'success': True,
             'stl_path': stl_path,
-            'step_path': step_path,
+            'step_path': os.path.join(out_dir, f'{session_id}_inner.step'),
             'vertices': len(inner_mesh.vertices),
             'faces': len(inner_mesh.faces),
         })
@@ -661,7 +730,12 @@ def preview_inner_stl(session_id):
 
 @rfm_bp.route('/download-inner/<session_id>', methods=['GET'])
 def download_inner_step(session_id):
-    """Download the inner mold as STEP."""
+    """Download the inner mold as STEP.
+
+    STEP 是真正的 NURBS 曲面，构建时间显著（~分钟级）且文件较大。
+    为了不阻塞预览，我们在 generate-inner 阶段不生成 STEP，
+    而是在用户实际点击下载时再现算，并缓存到 session 里供下次复用。
+    """
     sess = _load_sess(session_id)
     if sess is None:
         return jsonify({'success': False, 'message': '会话不存在'}), 404
@@ -669,7 +743,43 @@ def download_inner_step(session_id):
         return jsonify({'success': False, 'message': '请先生成内模'}), 400
 
     import base64
-    step_bytes = base64.b64decode(sess['inner_step_bytes_b64'])
+    step_b64 = sess.get('inner_step_bytes_b64')
+    if step_b64:
+        step_bytes = base64.b64decode(step_b64)
+    else:
+        try:
+            processor = _get_proc(session_id, op='shaping')
+        except ValueError as e:
+            return jsonify({'success': False, 'message': str(e)}), 400
+        # processor 必须有 inner_mesh + inner_rings_3d 才能产出 NURBS STEP；
+        # 若缓存的 processor 已没有这些（例如服务重启过），就重新生成一次。
+        if getattr(processor, 'inner_mesh', None) is None or \
+                not getattr(processor, 'inner_rings_3d', None):
+            try:
+                processor.generate_inner_mold()
+            except Exception as e:
+                return jsonify({
+                    'success': False,
+                    'message': f'重建内模失败: {e}',
+                }), 500
+        try:
+            step_bytes = processor.get_inner_step_bytes()
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            return jsonify({
+                'success': False,
+                'message': f'STEP 导出失败: {e}',
+            }), 500
+        sess['inner_step_bytes_b64'] = base64.b64encode(step_bytes).decode()
+        _save_sess(session_id, sess)
+        out_dir = os.path.join(DATA_DIR, 'rfm_shaping')
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            with open(os.path.join(out_dir, f'{session_id}_inner.step'), 'wb') as f:
+                f.write(step_bytes)
+        except OSError:
+            pass
+
     buf = io.BytesIO(step_bytes)
     buf.seek(0)
     return send_file(buf, as_attachment=True,

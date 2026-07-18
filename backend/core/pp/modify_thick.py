@@ -332,24 +332,47 @@ class Modify_thick_pt:
         self.Taper_thick = bool(Taper_thick)
 
     def _calculate_x2_values(self, initial_index, final_index, thick, thick2, D0, D1, D3, L3, x2):
+        """在 [initial_index, final_index) 线性过渡到 thick2，并保证接点连续。
+
+        旧实现在 final_index <= initial_index 时 range 为空，扩口平区与后方原壁厚硬接产生跳变
+        （普通抽+扩口常见：L1 已越过第二平台起点 TL_sec_index[2]）。
+        """
         if D0 == 0:
             raise ValueError("参数D0不能为0，会导致除以0错误")
-        interval_length = final_index - initial_index
-        initial_value = thick
-        final_value = thick2
-        value_diff = initial_value - final_value
-        for i in range(initial_index, final_index):
-            if interval_length == 0:
-                x2[i] = initial_value
-            else:
-                x2[i] = initial_value - ((i - initial_index) / interval_length) * value_diff
+        n = len(x2)
+        if n == 0:
+            return x2
+        i0 = max(0, int(initial_index))
+        i1 = int(final_index)
+        if i0 >= n:
+            return x2
+        # 终点无效时：在扩口段后补一段过渡，避免硬跳
+        if i1 <= i0:
+            i1 = min(i0 + 50, n)
+        i1 = min(max(i1, i0 + 1), n)
+        span = i1 - i0
+        for i in range(i0, i1):
+            x2[i] = thick - ((i - i0) / span) * (thick - thick2)
+        # 接点落到 thick2，与后方平台/原曲线对齐
+        if i1 < n:
+            x2[i1] = thick2
         return x2
+
+    @staticmethod
+    def _resolve_blend_end(L1_index, TL_sec_index, n_points, fallback_span=50):
+        """选取扩口段后的过渡终点：优先下一平台起点，否则 L1 后 fallback_span。"""
+        for k in range(0, len(TL_sec_index), 2):
+            start = int(TL_sec_index[k])
+            if start > L1_index:
+                return start
+        return min(L1_index + fallback_span, n_points)
 
     def modify_thick(self, segments):
         x1 = self.x1
         x2 = self.x2
         D1, D0, D3 = self.D1, self.D0, self.D3
         L1, L3 = self.L1, self.L3
+        x2_orig = np.asarray(x2, dtype=float).copy()
         thick_num = _find_duplicates(x2)
         if not thick_num:
             df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
@@ -357,6 +380,8 @@ class Modify_thick_pt:
 
         TL_sec, TL_sec_index, TL_seg, TLM_seg = _find_segments_numeric(thick_num, x1, x2)
         L1_index = _find_nearest_smaller(x1, L1)
+        if L1_index < 0:
+            L1_index = 0
 
         for i in range(L1_index + 1):
             x2[i] = thick_num[0] * D1 / D0
@@ -364,9 +389,12 @@ class Modify_thick_pt:
         n = len(thick_num)
         if n == 4:
             if L3 == 0:
-                thick, thick2 = thick_num[0] * D1 / D0, thick_num[1]
-                if len(TL_sec_index) > 2:
-                    x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
+                thick = thick_num[0] * D1 / D0
+                end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                # 目标壁厚：过渡终点处的原壁厚（第二平台或 L1 之后实际值）
+                j = min(end_idx, len(x2_orig) - 1)
+                thick2 = float(x2_orig[j]) if j >= 0 else thick_num[1]
+                x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[3] * D3 / D0
@@ -374,14 +402,18 @@ class Modify_thick_pt:
                 else:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
                     if len(TL_sec_index) > 2:
-                        x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
-                        for i in range(TL_sec_index[2], TL_sec_index[-1] + 1):
-                            x2[i] = x2[i] * D3 / D0
+                        end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                        x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
+                        for i in range(end_idx, TL_sec_index[-1] + 1):
+                            x2[i] = x2_orig[i] * D3 / D0
         elif n == 3:
             if L3 == 0:
-                thick, thick2 = thick_num[0] * D1 / D0, thick_num[1]
-                if len(TL_sec_index) > 2:
-                    x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
+                # 普通抽+扩口 / TP抽+扩口：扩口段 [0,L1] 缩放后，平滑接到后方原壁厚
+                thick = thick_num[0] * D1 / D0
+                end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                j = min(end_idx, len(x2_orig) - 1)
+                thick2 = float(x2_orig[j]) if j >= 0 else thick_num[1]
+                x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[2] * D3 / D0
@@ -389,14 +421,17 @@ class Modify_thick_pt:
                 else:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
                     if len(TL_sec_index) > 2:
-                        x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
-                        for i in range(TL_sec_index[2], TL_sec_index[-1] + 1):
-                            x2[i] = x2[i] * D3 / D0
+                        end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                        x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
+                        for i in range(end_idx, TL_sec_index[-1] + 1):
+                            x2[i] = x2_orig[i] * D3 / D0
         elif n == 2:
             if L3 == 0:
-                thick, thick2 = thick_num[0] * D1 / D0, thick_num[1]
-                if len(TL_sec_index) > 2:
-                    x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
+                thick = thick_num[0] * D1 / D0
+                end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                j = min(end_idx, len(x2_orig) - 1)
+                thick2 = float(x2_orig[j]) if j >= 0 else thick_num[1]
+                x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
@@ -404,9 +439,10 @@ class Modify_thick_pt:
                 else:
                     thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
                     if len(TL_sec_index) > 2:
-                        x2 = self._calculate_x2_values(L1_index, TL_sec_index[2], thick, thick2, D0, D1, D3, L3, x2)
-                        for i in range(TL_sec_index[2], TL_sec_index[-1] + 1):
-                            x2[i] = x2[i] * D3 / D0
+                        end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
+                        x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
+                        for i in range(end_idx, TL_sec_index[-1] + 1):
+                            x2[i] = x2_orig[i] * D3 / D0
         elif n == 1:
             if L3 == 0:
                 thick, thick2 = thick_num[0] * D1 / D0, thick_num[0]
@@ -421,7 +457,7 @@ class Modify_thick_pt:
                     end_idx = min(L1_index + 50, len(x2))
                     x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
                     for i in range(end_idx, TL_sec_index[-1] + 1):
-                        x2[i] = x2[i] * D3 / D0
+                        x2[i] = x2_orig[i] * D3 / D0
 
         x2 = np.around(x2, decimals=3)
         thick_num2 = _find_duplicates(x2)
@@ -431,8 +467,36 @@ class Modify_thick_pt:
         return df_output, segments2
 
     def no_modify_thick(self, segments):
-        df_output = pd.DataFrame({'中心线长度(mm)': self.x1, '壁厚(mm)': self.x2})
-        return df_output, dict(segments) if segments else {}
+        """不修改壁厚曲线；仍从原曲线（或已有手工分段）导出 segments2。
+
+        曲线必须与输入一一对应（不做 round），避免「修改后壁厚」列与原壁厚不一致。
+        """
+        x1 = self.x1
+        x2 = self.x2  # 保持原值，禁止 round / 缩放
+        df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+        seg_in = dict(segments) if segments else {}
+
+        # 手工 TL/T（含过渡段）已完整时直接沿用，避免再检测误差
+        n_t = sum(1 for k in ('T1', 'T2', 'T3', 'T4') if float(seg_in.get(k) or 0) > 0)
+        has_structure = any(
+            float(seg_in.get(k) or 0) > 0
+            for k in ('TLM1', 'TLM2', 'TLM3', 'TL1', 'TL2', 'TL3', 'TL4')
+        )
+        if n_t >= 2 and has_structure:
+            return df_output, seg_in
+
+        # 分段识别允许对副本 round，不影响返回曲线
+        x2_det = np.around(np.asarray(x2, dtype=float), decimals=3)
+        thick_num2 = _find_duplicates(x2_det)
+        if not thick_num2:
+            return df_output, seg_in if seg_in else _build_segments2([], [], [])
+
+        _TL_sec2, _TL_sec_index2, TL_seg2, TLM_seg2 = _find_segments_numeric(thick_num2, x1, x2_det)
+        segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+        for k in ('D1', 'D3'):
+            if float(seg_in.get(k) or 0) > 0:
+                segments2[k] = seg_in[k]
+        return df_output, segments2
 
 
 def apply_modify_thick(wall_thickness_data, solution, pp_method, Taper_thick=False, segments=None):

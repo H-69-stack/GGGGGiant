@@ -8,7 +8,9 @@ import time
 class OPT_TP_Kuo:
     """【直管】管件成型工艺参数优化器，使用遗传算法求解最优工艺参数"""
 
-    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3 = 20,L4 = 0):
+    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3 = 20,L4 = 0,
+                 weights=None):
+        self.weights = dict(weights) if isinstance(weights, dict) else {}
         self.analysis_results = analysis_results
         self.df = analysis_results['wall_thickness_data']
         self.segments = analysis_results['segments']
@@ -197,8 +199,8 @@ class OPT_TP_Kuo:
         # 检查工艺流程是否合理 - 正确的工艺顺序：素材 -> TP抽/普通抽 -> 直线段 -> TAPER(管端)，最后做扩口
 
         # 各子项的权重 - 总和为1，理论上最低适应度为 1，最高为3
-        expansion_weight = 1/3  # 扩口段权重
-        tp_extract_weight = 1/2   # TP抽权重
+        expansion_weight = float(self.weights.get('expansion', 1/3))  # 扩口段权重
+        tp_extract_weight = float(self.weights.get('tp_extract', 1/2))   # TP抽权重
 
         self.area_change_ratio = 0  # 初始化截面积变化率
 
@@ -248,7 +250,7 @@ class OPT_TP_Kuo:
 
             fitness_pt = 0
             min_boundary = 0.2
-            max_boundary = 0.25  # 最大边界值50%
+            max_boundary = 0.5  # 最大边界值50%
             if min_boundary <= self.area_change_ratio <= max_boundary:
                 # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio) * tp_extract_weight)

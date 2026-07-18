@@ -28,8 +28,8 @@ class ADIE(BaseMoldClass):
 
     Template has:
       %%CD (label) + %%Cd (value slot below) -> D + offset
-      %%Cd1 (label) + <value> -> lookup_d2(D + offset)
-      %%Cd2 (label) + <value> -> lookup_d2(D + offset) [same value]
+      %%Cd1 (label) + <value> -> %%Cd + 8.7
+      %%Cd2 (label) + <value> -> lookup_d2(%%Cd1)
     The %%Cd label name in the template is misleading — it's the value for %%CD.
     """
 
@@ -46,10 +46,12 @@ class ADIE(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
+        cd = round(d_mold + 5.55, 2)
+        cd1 = round(cd + 8.7, 2)
         self.parameters['%%CD'] = str(round(d_mold, 2))
-        self.parameters['%%Cd'] = str(round(d_mold + 5.55, 2))
-        self.parameters['%%Cd1'] = str(lookup_d2(d_mold))
-        self.parameters['%%Cd2'] = str(lookup_d2(d_mold))
+        self.parameters['%%Cd'] = str(cd)
+        self.parameters['%%Cd1'] = str(cd1)
+        self.parameters['%%Cd2'] = str(lookup_d2(cd1))
         self.parameters['件数'] = external_params['件数']
         self.parameters['成品直径'] = '实抽' + str(D)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -74,10 +76,12 @@ class DIEO(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
+        cd = round(d_mold + 5.55, 2)
+        cd1 = round(cd + 8.7, 2)
         self.parameters['%%CD'] = str(round(d_mold, 2))
-        self.parameters['%%Cd'] = str(round(d_mold + 5.55, 2))
-        self.parameters['%%Cd1'] = str(lookup_d2(d_mold))
-        self.parameters['%%Cd2'] = str(lookup_d2(d_mold))
+        self.parameters['%%Cd'] = str(cd)
+        self.parameters['%%Cd1'] = str(cd1)
+        self.parameters['%%Cd2'] = str(lookup_d2(cd1))
         self.parameters['件数'] = external_params['件数']
         self.parameters['成品直径'] = '实抽' + str(D)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -241,7 +245,13 @@ class DC0124_AD02(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D, 2))
+        Tx_v = list(Tx.values())
+        if normal_add:
+            A = float(D) - 2 * max(Tx_v) - 0.1
+        else:
+            return
+    
+        self.parameters['%%CA'] = str(round(A, 1))
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']

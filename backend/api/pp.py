@@ -114,9 +114,12 @@ def _build_segments_for_optimization(results: dict) -> dict:
             key = f'T{idx + 1}'
             seg[key] = float(thicknesses[idx]) if idx < len(thicknesses) else 0.0
 
-    # ----- Segment lengths TL1..TL4 (best-effort from manual boundaries) -----
-    has_tl = any(seg.get(k) for k in ('TL1', 'TL2', 'TL3', 'TL4'))
-    if not has_tl and isinstance(manual, dict):
+    # ----- Segment lengths from manual boundaries -----
+    # ModelUpload 分段确认：序列为 L1, TL1, L2, TL2, …（界面 TL = 过渡）
+    # 对应总表 / legacy：TL1..TL4 = 平台长，TLM1..TLM3 = 过渡长
+    has_tl = any(float(seg.get(k) or 0) > 0 for k in ('TL1', 'TL2', 'TL3', 'TL4'))
+    has_tlm = any(float(seg.get(k) or 0) > 0 for k in ('TLM1', 'TLM2', 'TLM3'))
+    if isinstance(manual, dict) and (not has_tl or not has_tlm):
         try:
             count = int(manual.get('count') or len(manual.get('thicknesses') or []))
             boundaries = [float(b) for b in (manual.get('boundaries') or [])]
@@ -127,22 +130,36 @@ def _build_segments_for_optimization(results: dict) -> dict:
                 or 0
             )
             tl = [0.0, 0.0, 0.0, 0.0]
+            tlm = [0.0, 0.0, 0.0]
             if count == 1:
                 tl[0] = total
             elif count == 2 and len(boundaries) >= 2:
+                # L1 | TL1 | L2
                 tl[0] = boundaries[0]
+                tlm[0] = max(0.0, boundaries[1] - boundaries[0])
                 tl[1] = max(0.0, total - boundaries[1])
             elif count == 3 and len(boundaries) >= 4:
+                # L1 | TL1 | L2 | TL2 | L3
                 tl[0] = boundaries[0]
+                tlm[0] = max(0.0, boundaries[1] - boundaries[0])
                 tl[1] = max(0.0, boundaries[2] - boundaries[1])
+                tlm[1] = max(0.0, boundaries[3] - boundaries[2])
                 tl[2] = max(0.0, total - boundaries[3])
             elif count == 4 and len(boundaries) >= 6:
+                # L1 | TL1 | L2 | TL2 | L3 | TL3 | L4
                 tl[0] = boundaries[0]
+                tlm[0] = max(0.0, boundaries[1] - boundaries[0])
                 tl[1] = max(0.0, boundaries[2] - boundaries[1])
+                tlm[1] = max(0.0, boundaries[3] - boundaries[2])
                 tl[2] = max(0.0, boundaries[4] - boundaries[3])
+                tlm[2] = max(0.0, boundaries[5] - boundaries[4])
                 tl[3] = max(0.0, total - boundaries[5])
-            for i in range(4):
-                seg[f'TL{i + 1}'] = round(tl[i], 2)
+            if not has_tl:
+                for i in range(4):
+                    seg[f'TL{i + 1}'] = round(tl[i], 2)
+            if not has_tlm:
+                for i in range(3):
+                    seg[f'TLM{i + 1}'] = round(tlm[i], 2)
         except Exception:
             pass
 
@@ -150,6 +167,9 @@ def _build_segments_for_optimization(results: dict) -> dict:
     seg.setdefault('TL2', 0.0)
     seg.setdefault('TL3', 0.0)
     seg.setdefault('TL4', 0.0)
+    seg.setdefault('TLM1', 0.0)
+    seg.setdefault('TLM2', 0.0)
+    seg.setdefault('TLM3', 0.0)
     return seg
 
 
@@ -308,7 +328,14 @@ def upload():
                 'mesh_source': mesh_source,
                 'mesh_data': mesh_data,
                 'centerline_length': analysis.get('center_line_length', 0),
-                'actual_z_length': analysis.get('center_line_length', 0),
+                # actual_z_length 语义已被替换为中心线两端点直线距离（end-to-end）。
+                # 旧版用 mesh 包围盒 Z 跨度，对弯管会显著偏短；新值对直/弯管都成立。
+                'actual_z_length': analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
+                # 明示字段名：中心线两端点距离
+                'centerline_endpoint_length': analysis.get(
+                    'centerline_endpoint_length',
+                    analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
+                ),
                 'volume': 0,
             }
 
@@ -398,6 +425,25 @@ def session_info():
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
     r = sess['results']
 
+    # 兼容：本进程重启后可能持有旧 session（修复前遗留的 _pp_sessions 残留），
+    # 它们没有 centerline_endpoint_length 字段。如果能从 center_line.points 重算，
+    # 就用端到端长度兜底，避免响应里 actual_z_length 还是错的 Z 跨度。
+    endpoint_length = r.get('centerline_endpoint_length')
+    if endpoint_length is None:
+        try:
+            pts = r.get('center_line', {}).get('points') or []
+            if len(pts) >= 2:
+                p0 = np.asarray(pts[0], dtype=float)
+                pn = np.asarray(pts[-1], dtype=float)
+                if np.all(np.isfinite(p0)) and np.all(np.isfinite(pn)):
+                    ep = float(np.linalg.norm(pn - p0))
+                    if np.isfinite(ep) and ep >= 0:
+                        endpoint_length = round(ep, 2)
+        except Exception:
+            endpoint_length = None
+    if endpoint_length is None:
+        endpoint_length = r.get('actual_z_length', 0)
+
     return jsonify({
         'success': True,
         'session_id': session_id,
@@ -406,6 +452,7 @@ def session_info():
         'sparse_step_mm': r.get('sparse_step_mm', sess.get('sparse_step_mm', 25.0)),
         'centerline_length': r.get('centerline_length', 0),
         'actual_z_length': r.get('actual_z_length', 0),
+        'centerline_endpoint_length': endpoint_length,
         'volume': r.get('volume', 0),
         'is_bended': r.get('is_bended', False),
         'bend_angle': r.get('bend_angle', 0),
@@ -758,6 +805,25 @@ def tubes_load():
         results.setdefault('L4', 0)
         results.setdefault('segments', record.get('segments') or {})
 
+        # 迁移兼容：旧 DB 记录没有 centerline_endpoint_length 字段，且 actual_z_length
+        # 是 mesh Z 跨度（对弯管会显著偏短）。如果能从保存的中心线点两端点重算
+        # 端到端长度，就把旧字段同步为新语义，避免后续流程拿到错误值。
+        if 'centerline_endpoint_length' not in results:
+            try:
+                pts = results.get('center_line', {}).get('points') or []
+                if len(pts) >= 2:
+                    p0 = np.asarray(pts[0], dtype=float)
+                    pn = np.asarray(pts[-1], dtype=float)
+                    if np.all(np.isfinite(p0)) and np.all(np.isfinite(pn)):
+                        ep = float(np.linalg.norm(pn - p0))
+                        if np.isfinite(ep) and ep >= 0:
+                            results['centerline_endpoint_length'] = round(ep, 2)
+                            # 把 actual_z_length 也升级为新语义（端到端长度），
+                            # 保持和 stl_engine 当前输出完全一致
+                            results['actual_z_length'] = round(ep, 2)
+            except Exception as _mig_err:
+                logger.warning("tubes_load: 旧记录端到端长度迁移失败，沿用原 actual_z_length (err=%s)", _mig_err)
+
         session_id = f"db_{tube_id}"
         with _session_lock:
             _pp_sessions[session_id] = {
@@ -784,6 +850,7 @@ def tubes_load():
             'algorithm': results.get('algorithm', 'A'),
             'centerline_length': results.get('centerline_length', 0),
             'actual_z_length': results.get('actual_z_length', 0),
+            'centerline_endpoint_length': results.get('centerline_endpoint_length', results.get('actual_z_length', 0)),
             'sections_count': len(results.get('sections_full') or []),
             'ready_for_tab2': True,
         })
@@ -936,8 +1003,11 @@ def tubes_save():
                     results['wall_thickness_data'] = wt_records
                     results['centerline_perimeter_data'] = wt_records
             sess['results'] = results
-        except Exception:
-            pass
+        except Exception as _enrich_err:
+            logger.exception(
+                "tubes_save: manual_segments 富化失败，将回退到原始 results 保存 (err=%s)",
+                _enrich_err,
+            )
     original_name = sess.get('original_filename') or 'unknown'
     src_path = sess.get('file_path') or ''
     src_type = (sess.get('file_type') or os.path.splitext(original_name)[1].lstrip('.') or '').lower()
@@ -969,7 +1039,7 @@ def tubes_save():
             saved_path = None
 
     try:
-        tube_id = save_full_analysis(
+        tube_id, err = save_full_analysis(
             file_name=original_name,
             display_name=display_name or original_name,
             source_file_path=saved_path or '',
@@ -979,7 +1049,11 @@ def tubes_save():
             db_path=PP_TUBE_DB,
         )
         if tube_id < 0:
-            return jsonify({'success': False, 'message': '保存失败'}), 500
+            logger.error("tubes_save: save_full_analysis failed (db=%s): %s", PP_TUBE_DB, err)
+            return jsonify({
+                'success': False,
+                'message': f'保存失败：{err or "未知错误"}',
+            }), 500
         return jsonify({
             'success': True,
             'message': '保存成功',
@@ -987,7 +1061,8 @@ def tubes_save():
             'display_name': display_name or original_name,
         })
     except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+        logger.exception("tubes_save unexpected error")
+        return jsonify({'success': False, 'message': f'保存异常：{type(e).__name__}: {e}'}), 500
 
 
 # ─────────────────────────── TAB2: Wall Thickness Segments ───────────────────────────
@@ -1070,9 +1145,12 @@ def save_manual_params():
 
     # Validation
     results = sess['results']
+    # 修复要点：actual_z_length 现在的语义是中心线两端点直线距离（端到端）。
+    # 用它来校验 manual panel 的 TL 之和，会让弯管（折线长 > 端到端）的合法输入被误判。
+    # 改用 centerline_length（折线弧长，几何上最接近用户 TL 之和）做校验。
     model_length = (
-        results.get('actual_z_length')
-        or results.get('centerline_length')
+        results.get('centerline_length')
+        or results.get('actual_z_length')
         or 0.0
     )
     errors = []
@@ -1270,6 +1348,17 @@ def run_optimize():
     d_precision = data.get('d_precision', 0)
     t_precision = data.get('t_precision', 1)
     l_precision = data.get('l_precision', 0)
+    raw_weights = data.get('weights')
+    weights = None
+    if isinstance(raw_weights, dict):
+        weights = {}
+        for k, v in raw_weights.items():
+            try:
+                weights[str(k)] = float(v)
+            except (TypeError, ValueError):
+                pass
+        if not weights:
+            weights = None
 
     # Coerce numeric params: handle Vue3 reactive proxy objects, nested dicts, etc.
     def _num(val, default):
@@ -1324,6 +1413,7 @@ def run_optimize():
             or 0
         ),
         'volume': volume,
+        'L4': float(results.get('L4') or 0),
     }
 
     task_id = f"opt_{session_id}_{int(time.time())}"
@@ -1355,6 +1445,7 @@ def run_optimize():
                 add1=add1,
                 add2=add2,
                 add3=add3,
+                weights=weights,
             )
 
             with _opt_task_lock:
@@ -1483,6 +1574,19 @@ def optimize_recalc():
     add1_val = _n(data.get('add1'), 10)
     add2_val = _n(data.get('add2'), 10)
     add3_val = _n(data.get('add3'), 0)
+
+    raw_weights = data.get('weights')
+    weights = None
+    if isinstance(raw_weights, dict):
+        weights = {}
+        for k, v in raw_weights.items():
+            try:
+                weights[str(k)] = float(v)
+            except (TypeError, ValueError):
+                pass
+        if not weights:
+            weights = None
+
     recalc = recalc_solution_by_method(
         analysis_input,
         pp_method=pp_method,
@@ -1493,6 +1597,7 @@ def optimize_recalc():
         add1=float(add1_val),
         add2=float(add2_val),
         add3=float(add3_val),
+        weights=weights,
     )
     if not recalc.get('success'):
         return jsonify({'success': False, 'message': recalc.get('error', '重算失败')}), 400
@@ -1544,10 +1649,13 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
     sections = [base_section]
 
     # area_change_rate 可能是 number 也可能是 {area_change | area_change1 | area_change2}
-    acr = s.get('area_change_rate') or {}
-    if isinstance(acr, (int, float)):
+    # 注意：不能用 `or {}`，否则数值 0 会被误判为空
+    acr = s.get('area_change_rate')
+    if acr is None:
+        acr = {}
+    elif isinstance(acr, (int, float)):
         acr = {'area_change': float(acr)}
-    if not isinstance(acr, dict):
+    elif not isinstance(acr, dict):
         acr = {}
 
     L1 = get('L1')
@@ -1562,14 +1670,77 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             evals.append({'level': 'error', 'text': f'⚠️ {name}异常小：{val:.2f}mm'})
         return evals
 
-    def area_warn(rate, lo=15, hi=50):
+    def area_warn(rate, lo=20, hi=50, label=''):
+        """rate 为百分比数值；label 如 'T1' / '普通抽' 用于多组变化率标注。"""
         if rate is None:
             return []
+        try:
+            rate = float(rate)
+        except Exception:
+            return []
+        tag = f'{label} ' if label else ''
         if rate < lo:
-            return [{'level': 'warning', 'text': f'⚠️ 截面积变化率 ({rate:.2f}%) 小于{lo}%，成型可能不稳定'}]
+            return [{'level': 'warning', 'text': f'⚠️ {tag}截面积变化率 ({rate:.2f}%) 小于{lo}%，成型可能不稳定'}]
         if rate > hi:
-            return [{'level': 'warning', 'text': f'⚠️ 截面积变化率 ({rate:.2f}%) 大于{hi}%，成型难度较大'}]
-        return [{'level': 'success', 'text': f'✅ 截面积变化率正常 ({rate:.2f}%)'}]
+            return [{'level': 'warning', 'text': f'⚠️ {tag}截面积变化率 ({rate:.2f}%) 大于{hi}%，成型难度较大'}]
+        return [{'level': 'success', 'text': f'✅ {tag}截面积变化率正常 ({rate:.2f}%，理想 {lo}% ~ {hi}%）'}]
+
+    def area_warns_from_acr(prefer_keys=None, labels=None):
+        """从 solution.area_change_rate 提取并校验。
+
+        兼容：
+          - number
+          - {area_change}
+          - {area_change1, area_change2, area_change3}  （普通抽+扩口 等）
+        """
+        if isinstance(acr, (int, float)):
+            return area_warn(acr)
+        if not isinstance(acr, dict) or not acr:
+            return [{'level': 'info', 'text': '- 截面积变化率：暂无数据'}]
+
+        keys = prefer_keys
+        if not keys:
+            if any(k in acr for k in ('area_change1', 'area_change2', 'area_change3')):
+                keys = ('area_change1', 'area_change2', 'area_change3')
+            elif 'area_change' in acr:
+                keys = ('area_change',)
+            else:
+                keys = tuple(acr.keys())
+
+        label_map = labels or {
+            'area_change': '',
+            'area_change1': 'T1',
+            'area_change2': 'T2',
+            'area_change3': 'T3',
+        }
+        out = []
+        for k in keys:
+            if k not in acr or acr[k] is None:
+                continue
+            out.extend(area_warn(acr[k], label=label_map.get(k, k)))
+        if not out:
+            out.append({'level': 'info', 'text': '- 截面积变化率：暂无数据'})
+        return out
+
+    def ext_warn(ratio, lo=0, hi=30):
+        if ratio is None:
+            return []
+        try:
+            ratio = float(ratio)
+        except Exception:
+            return []
+        if ratio > hi:
+            return [{'level': 'warning', 'text': f'⚠️ 外延伸率 ({ratio:.2f}%) 大于{hi}%'}]
+        return [{'level': 'success', 'text': f'✅ 外延伸率正常 ({ratio:.2f}%)'}]
+
+    # extension_ratio 可能是 number / {outer} / {outer1, outer2}
+    ext_raw = s.get('extension_ratio') or s.get('outer_extension_ratio')
+    if isinstance(ext_raw, (int, float)):
+        ext_map = {'outer': float(ext_raw)}
+    elif isinstance(ext_raw, dict):
+        ext_map = ext_raw
+    else:
+        ext_map = {}
 
     if method in ('Taper+TP抽+扩口', '加长Taper+TP抽+扩口'):
         # 扩口段
@@ -1594,13 +1765,15 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             ],
             'evals': kuokou_evals,
         })
-        # TAPER抽段
+        # TAPER抽段（截面积变化率 + 长度）
         D2 = get('D2')
-        taper_rate = acr.get('area_change')
         taper_evals = []
         if L2 > 0:
-            taper_evals.extend(area_warn(taper_rate))
+            taper_evals.extend(area_warns_from_acr())
             taper_evals.extend(length_warn('L2', L2))
+            if ext_map:
+                for ek, ev in ext_map.items():
+                    taper_evals.extend(ext_warn(ev))
         else:
             taper_evals.append({'level': 'info', 'text': '- TAPER抽段：无需 (L2 = 0)'})
         sections.append({
@@ -1636,7 +1809,6 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'evals': evals1,
         })
         # TP抽
-        evals2 = area_warn(acr.get('area_change2'))
         sections.append({
             'key': 'tp', 'title': '3. TP抽段',
             'items': [
@@ -1644,17 +1816,22 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
             ],
-            'evals': evals2,
+            'evals': area_warns_from_acr(
+                prefer_keys=('area_change2',),
+                labels={'area_change2': 'TP抽'},
+            ),
         })
         # 普通抽
-        evals3 = area_warn(acr.get('area_change1'))
         sections.append({
             'key': 'normal', 'title': '4. 普通抽段',
             'items': [
                 {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
-            'evals': evals3,
+            'evals': area_warns_from_acr(
+                prefer_keys=('area_change1',),
+                labels={'area_change1': '普通抽'},
+            ),
         })
 
     elif method == '仅TP抽':
@@ -1665,21 +1842,22 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '小径 D3 (mm)', 'value': round2(get('D3')), 'key': 'D3', 'editable': False},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
             ],
-            'evals': area_warn(acr.get('area_change')) + length_warn('L2', L2),
+            'evals': area_warns_from_acr() + length_warn('L2', L2),
         })
 
     elif method == '普通抽+TP抽':
         # (1) 普通抽 (2) TP抽
-        evals1 = area_warn(acr.get('area_change1'))
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
-            'evals': evals1,
+            'evals': area_warns_from_acr(
+                prefer_keys=('area_change1',),
+                labels={'area_change1': '普通抽'},
+            ),
         })
-        evals2 = area_warn(acr.get('area_change2')) + length_warn('L2', L2)
         sections.append({
             'key': 'tp', 'title': '3. TP抽段',
             'items': [
@@ -1687,7 +1865,10 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '小径 D2 (mm)', 'value': round2(get('D2') or get('D3')), 'key': 'D2', 'editable': True},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': True},
             ],
-            'evals': evals2,
+            'evals': area_warns_from_acr(
+                prefer_keys=('area_change2',),
+                labels={'area_change2': 'TP抽'},
+            ) + length_warn('L2', L2),
         })
 
     elif method == '普通抽+扩口':
@@ -1695,15 +1876,21 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         D0v = get('D0')
         D3 = get('D3')
         flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
-        # 普通抽
-        rate = acr.get('area_change')
+        # 优化器输出 area_change1/2/3（对应 T1/T2/T3），不是 area_change
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
-            'evals': area_warn(rate, lo=20, hi=25),
+            'evals': area_warns_from_acr(
+                prefer_keys=('area_change1', 'area_change2', 'area_change3'),
+                labels={
+                    'area_change1': 'T1',
+                    'area_change2': 'T2',
+                    'area_change3': 'T3',
+                },
+            ),
         })
         # 扩口
         sections.append({
@@ -1741,7 +1928,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
             ],
-            'evals': area_warn(acr.get('area_change')) + length_warn('L2', L2),
+            'evals': area_warns_from_acr() + length_warn('L2', L2),
         })
 
     elif method in ('普通抽+Taper+扩口', '普通抽+Taper'):
@@ -1749,14 +1936,17 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         D0v = get('D0')
         D3 = get('D3')
         L3 = get('L3')
+        # 普通抽：多组截面积（1/2/3）或单值 area_change
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
-            'evals': area_warn(acr.get('area_change1')),
+            'evals': area_warns_from_acr(),
         })
+        # Taper：用外延伸率，不用截面积 change2（避免字段错配）
+        taper_evals = ext_warn(ext_map.get('outer')) + length_warn('L3', L3, hi=700)
         sections.append({
             'key': 'taper', 'title': '3. Taper段',
             'items': [
@@ -1764,7 +1954,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
                 {'label': '长度 L3 (mm)', 'value': round2(L3), 'key': 'L3', 'editable': False},
             ],
-            'evals': area_warn(acr.get('area_change2')) + length_warn('L3', L3),
+            'evals': taper_evals,
         })
         if method == '普通抽+Taper+扩口':
             flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
@@ -1811,33 +2001,82 @@ def _build_alldata_table(solution: dict, segments2: dict, total_length: float) -
     return out
 
 
-def _modified_wt_records(modified_df, original_wt) -> list:
-    """把 modify_thick 输出的 DataFrame 与原始 wall_thickness_data 合并成前端可显示的行列表。"""
+def _modified_wt_records(modified_df, original_wt, *, force_same_as_original: bool = False) -> list:
+    """把 modify_thick 输出的 DataFrame 与原始 wall_thickness_data 合并成前端可显示的行列表。
+
+    按中心线长度对齐，避免 DataFrame 与 list 行序不一致时「原壁厚 / 修改后」错位。
+    ``force_same_as_original``：仅TP抽等不改壁厚的工艺，强制两列相同。
+    """
+    rows = []
+    if isinstance(original_wt, list):
+        rows = [r for r in original_wt if isinstance(r, dict)]
+    elif original_wt is not None:
+        try:
+            import pandas as pd
+            if isinstance(original_wt, pd.DataFrame):
+                rows = original_wt.to_dict(orient='records')
+        except Exception:
+            rows = []
+
     if modified_df is None or len(modified_df) == 0:
-        return list(original_wt or [])
-    import pandas as pd
+        out = []
+        for row in rows:
+            wt = row.get('壁厚(mm)')
+            try:
+                wt_f = round(float(wt), 3) if wt is not None else None
+            except Exception:
+                wt_f = None
+            out.append({
+                '中心线长度(mm)': round(float(row.get('中心线长度(mm)', 0) or 0), 2),
+                '壁厚(mm)': wt_f,
+                '修改后壁厚(mm)': wt_f,
+                '外径周长(mm)': round(float(row.get('外径周长(mm)', 0) or 0), 3),
+            })
+        return out
+
     out = []
     try:
-        x1 = list(modified_df['中心线长度(mm)'].values)
-        x2 = list(modified_df['壁厚(mm)'].values)
-        # 周长按位置对齐
-        perim_map = {
-            round(float(row.get('中心线长度(mm)', 0) or 0), 2): float(row.get('外径周长(mm)', 0) or 0)
-            for row in (original_wt or [])
-            if isinstance(row, dict)
-        }
-        for i in range(len(x1)):
-            cl = float(x1[i])
-            perim = perim_map.get(round(cl, 2), 0.0)
-            wt_orig = float(original_wt[i].get('壁厚(mm)', 0)) if i < len(original_wt or []) else 0.0
+        mod_map = {}
+        for cl, wt in zip(
+            modified_df['中心线长度(mm)'].values,
+            modified_df['壁厚(mm)'].values,
+        ):
+            try:
+                mod_map[round(float(cl), 2)] = float(wt)
+            except Exception:
+                continue
+
+        for row in rows:
+            cl = round(float(row.get('中心线长度(mm)', 0) or 0), 2)
+            try:
+                wt_orig = float(row.get('壁厚(mm)')) if row.get('壁厚(mm)') is not None else None
+            except Exception:
+                wt_orig = None
+            if force_same_as_original or wt_orig is None:
+                wt_mod = wt_orig
+            elif cl in mod_map:
+                wt_mod = mod_map[cl]
+            else:
+                wt_mod = wt_orig
             out.append({
-                '中心线长度(mm)': round(cl, 2),
-                '壁厚(mm)': round(float(wt_orig), 3),
-                '修改后壁厚(mm)': round(float(x2[i]), 3),
-                '外径周长(mm)': round(float(perim), 3),
+                '中心线长度(mm)': cl,
+                '壁厚(mm)': round(wt_orig, 3) if wt_orig is not None else None,
+                '修改后壁厚(mm)': round(float(wt_mod), 3) if wt_mod is not None else None,
+                '外径周长(mm)': round(float(row.get('外径周长(mm)', 0) or 0), 3),
             })
     except Exception:
-        out = list(original_wt or [])
+        out = []
+        for row in rows:
+            try:
+                wt_f = round(float(row.get('壁厚(mm)')), 3) if row.get('壁厚(mm)') is not None else None
+            except Exception:
+                wt_f = None
+            out.append({
+                '中心线长度(mm)': round(float(row.get('中心线长度(mm)', 0) or 0), 2),
+                '壁厚(mm)': wt_f,
+                '修改后壁厚(mm)': wt_f,
+                '外径周长(mm)': round(float(row.get('外径周长(mm)', 0) or 0), 3),
+            })
     return out
 
 
@@ -1874,7 +2113,18 @@ def design_preview():
     results = sess['results']
 
     original_wt = results.get('wall_thickness_data') or []
-    seg_in = results.get('segments') or {}
+    # 从 manual_segments.boundaries 补全 TL（平台）与 TLM（过渡）；含已有 TL 但缺 TLM 的情况
+    seg_in = _build_segments_for_optimization(results)
+    # Tab2 手工 TL/T 参数优先（字段名已是总表语义）
+    manual_params = sess.get('manual_params') or results.get('manual_params') or {}
+    if isinstance(manual_params, dict) and any(
+        float(manual_params.get(k) or 0) > 0 for k in ('TLM1', 'TLM2', 'TLM3', 'TL1', 'TL2', 'TL3')
+    ):
+        merged = dict(seg_in)
+        merged.update({k: v for k, v in manual_params.items() if v is not None and v != ''})
+        seg_in = merged
+    # 回写，避免后续仍读到缺 TLM 的旧 segments
+    results['segments'] = seg_in
     total_length = float(
         results.get('actual_z_length')
         or results.get('centerline_length')
@@ -1893,7 +2143,11 @@ def design_preview():
         logger.error("design_preview 计算修改后壁厚失败: %s", exc, exc_info=True)
         modified_df, segments2 = None, dict(seg_in)
 
-    wt_table = _modified_wt_records(modified_df, original_wt)
+    # 仅TP抽 / 普通抽+TP抽：工艺不改壁厚，表格两列必须一致
+    no_thick_change = pp_method in ('仅TP抽', '普通抽+TP抽')
+    wt_table = _modified_wt_records(
+        modified_df, original_wt, force_same_as_original=no_thick_change,
+    )
     sections = _evaluate_segments_for_method(pp_method, solution)['sections']
     all_data = _build_alldata_table(solution, segments2 or {}, total_length)
 
@@ -1989,7 +2243,7 @@ def design_save():
     if seg:
         extra_params['原始segments'] = seg
 
-    new_id = save_pp_design(
+    new_id, err = save_pp_design(
         display_name=display_name,
         vehicle_spec=vehicle_spec,
         tube_number=tube_number,
@@ -2005,7 +2259,7 @@ def design_save():
         extra_params=extra_params,
     )
     if new_id < 0:
-        return jsonify({'success': False, 'message': '保存工艺设计失败'}), 500
+        return jsonify({'success': False, 'message': f'保存工艺设计失败：{err or "未知错误"}'}), 500
     return jsonify({
         'success': True,
         'design_id': new_id,

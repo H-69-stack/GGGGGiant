@@ -109,8 +109,8 @@ class BaseMoldClass:
         graph_no = self.parameters.get('图号', '')
         if '-' not in graph_no:
             return
-        # 'DC0128-ADBT0001' -> 'ADBT'
-        short_code = graph_no.split('-')[1][:-4]
+        # Prefer explicit dxf_code（图号前缀可与模板文件名分离，如夹模2：图号 AD01 + 模板 AD01_）
+        short_code = getattr(self, 'dxf_code', None) or graph_no.split('-')[1][:-4]
 
         template_path = os.path.join(_STANDARD_DXF_ROOT, short_code + '.dxf')
         self._file_name = template_path
@@ -267,7 +267,10 @@ class BaseMoldClass:
 
 
 class DC0128_AD01(BaseMoldClass):
-    """DC0128 裁剪夹模1 - Cutting Clip Mold 1 (大直径)."""
+    """DC0128 裁剪夹模1 - Cutting Clip Mold 1 (大直径，图号前缀 AD01)。"""
+
+    # 图号前缀 AD01；DXF 模板为 AD01.dxf
+    dxf_code = 'AD01'
 
     def __init__(self):
         super().__init__()
@@ -278,6 +281,7 @@ class DC0128_AD01(BaseMoldClass):
         L, D, Lx, Mx, Tx, T_D, T_L, T_LR = self._get_tp_params_from_tube(tube_df_params)
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = 'DC0128'
+        # external_params['图号'] 形如 AD010001（不含机床前缀）
         self.parameters['图号'] = 'DC0128-' + external_params['图号']
         self.parameters['%%CD'] = str(round(T_D, 2))
         self.parameters['件数'] = external_params.get('件数', 2)
@@ -288,7 +292,13 @@ class DC0128_AD01(BaseMoldClass):
 
 
 class DC0128_AD01_(BaseMoldClass):
-    """DC0128 裁剪夹模2 - Cutting Clip Mold 2 (小直径)."""
+    """DC0128 裁剪夹模2 - Cutting Clip Mold 2 (小直径)。
+
+    计算仍用成品外径 D；图号前缀与夹模1相同为 AD01，
+    同批计算时序号递增；DXF 模板仍用 AD01_.dxf。
+    """
+
+    dxf_code = 'AD01_'
 
     def __init__(self):
         super().__init__()

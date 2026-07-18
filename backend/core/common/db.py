@@ -265,6 +265,7 @@ _NORMAL_CREATE_SQL = {
 }
 
 # TP 模具表创建语句
+# 注意：ADIE/ADIE_ 使用老库列名 s_bore/b_bore/length/L，与 mold 参数 T_s/T_D/T_L/T_e 通过 col_map 映射
 _TP_CREATE_SQL = {
     'DC0128': {
         'AD01': """CREATE TABLE IF NOT EXISTS AD01 (
@@ -277,10 +278,22 @@ _TP_CREATE_SQL = {
             模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
         'ADIE': """CREATE TABLE IF NOT EXISTS ADIE (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
-            T_s TEXT NOT NULL, T_D TEXT NOT NULL, T_L TEXT NOT NULL,
-            T_e TEXT NOT NULL, line TEXT NOT NULL, 件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
+            s_bore TEXT NOT NULL, b_bore TEXT NOT NULL, length TEXT NOT NULL,
+            L TEXT NOT NULL, line TEXT NOT NULL, 件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
+            模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
+        'ADIE_': """CREATE TABLE IF NOT EXISTS ADIE_ (
+            图号 INTEGER PRIMARY KEY AUTOINCREMENT,
+            s_bore TEXT NOT NULL, b_bore TEXT NOT NULL, length TEXT NOT NULL,
+            line TEXT NOT NULL, 件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
             模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
         'ADBT': """CREATE TABLE IF NOT EXISTS ADBT (
+            图号 INTEGER PRIMARY KEY AUTOINCREMENT,
+            L1 TEXT NOT NULL, M1 TEXT NOT NULL, L2 TEXT NOT NULL, M2 TEXT NOT NULL,
+            L3 TEXT NOT NULL, IL TEXT NOT NULL, L4 TEXT NOT NULL,
+            '%%Cd1' TEXT NOT NULL, '%%Cd2' TEXT NOT NULL, '%%Cd3' TEXT NOT NULL, '%%Cd4' TEXT NOT NULL,
+            M TEXT NOT NULL, LT TEXT NOT NULL, 件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
+            模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
+        'ADBT_': """CREATE TABLE IF NOT EXISTS ADBT_ (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
             L1 TEXT NOT NULL, M1 TEXT NOT NULL, L2 TEXT NOT NULL, M2 TEXT NOT NULL,
             L3 TEXT NOT NULL, IL TEXT NOT NULL, L4 TEXT NOT NULL,
@@ -368,7 +381,52 @@ def _get_normal_col_map(machine_type: str, table_name: str) -> dict:
     return _NORMAL_COLUMN_MAPS.get(key, {})
 
 
-# ─── UserDB (unchanged) ────────────────────────────────────────────────────
+# ─── UserDB ────────────────────────────────────────────────────────────────
+
+def _user_row_to_dict(row):
+    """将 user 表查询行转为字典（列顺序与 SELECT 一致）。"""
+    from core.common.workrole_access import normalize_workrole
+
+    return {
+        'id': row[0],
+        'name': row[1],
+        'password': row[2],
+        'license': row[3],
+        'authority': row[4],
+        'workrole': normalize_workrole(row[5]),
+        'created_at': row[6] if len(row) > 6 else None,
+        'updated_at': row[7] if len(row) > 7 else None,
+        'expires_at': row[8] if len(row) > 8 else None,
+        'approval_status': row[9] if len(row) > 9 else 'approved',
+        'device_token': row[10] if len(row) > 10 else None,
+    }
+
+
+_USER_SELECT = (
+    'id, name, password, license, authority, workrole, '
+    'created_at, updated_at, expires_at, approval_status, device_token'
+)
+
+
+def _migrate_user_schema(conn):
+    """为已有 user 表补齐后续版本新增的列。"""
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(user)")
+    columns = [row[1] for row in cursor.fetchall()]
+    if 'created_at' not in columns:
+        conn.execute("ALTER TABLE user ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+    if 'updated_at' not in columns:
+        conn.execute("ALTER TABLE user ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+    if 'expires_at' not in columns:
+        conn.execute("ALTER TABLE user ADD COLUMN expires_at TEXT")
+    if 'approval_status' not in columns:
+        conn.execute("ALTER TABLE user ADD COLUMN approval_status TEXT DEFAULT 'approved'")
+        conn.execute("UPDATE user SET approval_status = 'approved' WHERE approval_status IS NULL")
+    if 'device_token' not in columns:
+        conn.execute("ALTER TABLE user ADD COLUMN device_token TEXT")
+    conn.execute("UPDATE user SET workrole = '硬模成型' WHERE workrole = '硬膜成型'")
+    conn.commit()
+
 
 class UserDB:
     """Unified user database operations."""
@@ -387,7 +445,10 @@ class UserDB:
                         authority TEXT NOT NULL DEFAULT 'user',
                         workrole TEXT NOT NULL,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TEXT,
+                        approval_status TEXT DEFAULT 'approved',
+                        device_token TEXT
                     )
                 """)
                 conn.execute("""
@@ -396,15 +457,7 @@ class UserDB:
                 """, (10000, 'admin', 'Admin@2027', 'Admin2027LicenseKey!', 'admin', 'ALL'))
                 conn.commit()
                 print('用户数据库创建成功，默认管理员: admin / Admin@2027')
-            else:
-                cursor = conn.cursor()
-                cursor.execute("PRAGMA table_info(user)")
-                columns = [row[1] for row in cursor.fetchall()]
-                if 'created_at' not in columns:
-                    conn.execute("ALTER TABLE user ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
-                if 'updated_at' not in columns:
-                    conn.execute("ALTER TABLE user ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
-                conn.commit()
+            _migrate_user_schema(conn)
 
     def query_user(self, user_id, password):
         with get_connection(USER_DB) as conn:
@@ -412,23 +465,18 @@ class UserDB:
             row = None
             try:
                 uid = int(user_id)
-                cursor.execute("SELECT * FROM user WHERE id = ?", (uid,))
+                cursor.execute(f"SELECT {_USER_SELECT} FROM user WHERE id = ?", (uid,))
                 row = cursor.fetchone()
             except (TypeError, ValueError):
                 row = None
             if not row:
-                cursor.execute("SELECT * FROM user WHERE name = ?", (str(user_id),))
+                cursor.execute(f"SELECT {_USER_SELECT} FROM user WHERE name = ?", (str(user_id),))
                 row = cursor.fetchone()
             if not row:
                 return False, '用户不存在'
             if password != row[2]:
                 return False, '密码错误'
-            return True, {
-                'id': row[0], 'name': row[1], 'license': row[3],
-                'authority': row[4], 'workrole': row[5],
-                'created_at': row[6] if len(row) > 6 else None,
-                'updated_at': row[7] if len(row) > 7 else None
-            }
+            return True, _user_row_to_dict(row)
 
     def register_user(self, data):
         with get_connection(USER_DB) as conn:
@@ -437,9 +485,15 @@ class UserDB:
             if cursor.fetchone():
                 return False, '用户已存在'
             cursor.execute(
-                "INSERT INTO user (id, name, password, license, authority, workrole) VALUES (?, ?, ?, ?, ?, ?)",
-                (int(data['id']), data['name'], data['password'],
-                 data['license'], data.get('authority', 'user'), data['workrole'])
+                "INSERT INTO user (id, name, password, license, authority, workrole, expires_at, "
+                "approval_status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(data['id']), data['name'], data['password'],
+                    data['license'], data.get('authority', 'user'), data['workrole'],
+                    data.get('expires_at'),
+                    data.get('approval_status', 'approved'),
+                )
             )
             conn.commit()
             return True, '用户注册成功'
@@ -447,16 +501,11 @@ class UserDB:
     def query_all_users(self):
         with get_connection(USER_DB) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, password, license, authority, workrole, created_at, updated_at FROM user")
+            cursor.execute(f"SELECT {_USER_SELECT} FROM user")
             rows = cursor.fetchall()
             if not rows:
                 return False, '没有用户'
-            return True, [
-                {'id': r[0], 'name': r[1], 'password': r[2],
-                 'license': r[3], 'authority': r[4], 'workrole': r[5],
-                 'created_at': r[6], 'updated_at': r[7]}
-                for r in rows
-            ]
+            return True, [_user_row_to_dict(r) for r in rows]
 
     def delete_user(self, user_id):
         with get_connection(USER_DB) as conn:
@@ -470,7 +519,10 @@ class UserDB:
 
     def update_user(self, data):
         user_id = int(data['id'])
-        allowed_fields = {'name', 'password', 'license', 'authority', 'workrole'}
+        allowed_fields = {
+            'name', 'password', 'license', 'authority', 'workrole', 'expires_at',
+            'approval_status', 'device_token',
+        }
         with get_connection(USER_DB) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id FROM user WHERE id = ?", (user_id,))
@@ -496,15 +548,14 @@ class UserDB:
     def get_user(self, user_id):
         with get_connection(USER_DB) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, password, license, authority, workrole, created_at, updated_at FROM user WHERE id = ?", (int(user_id),))
+            cursor.execute(
+                f"SELECT {_USER_SELECT} FROM user WHERE id = ?",
+                (int(user_id),),
+            )
             row = cursor.fetchone()
             if not row:
                 return False, '用户不存在'
-            return True, {
-                'id': row[0], 'name': row[1], 'password': row[2],
-                'license': row[3], 'authority': row[4], 'workrole': row[5],
-                'created_at': row[6], 'updated_at': row[7]
-            }
+            return True, _user_row_to_dict(row)
 
 
 # ─── MoldDB ────────────────────────────────────────────────────────────────
@@ -542,19 +593,33 @@ class MoldDB:
         if hasattr(self, '_create_sql') and self._create_sql is _NORMAL_CREATE_SQL:
             return _get_normal_col_map(machine_type, table_name)
         if hasattr(self, '_create_sql') and self._create_sql is _TP_CREATE_SQL:
+            # mold 参数名 → 现有 SQLite 列名（兼容老库 ADIE 的 s_bore/b_bore/...）
+            adie_map = {
+                'T_s': 's_bore', 'T_D': 'b_bore', 'T_L': 'length', 'T_e': 'L', 'line': 'line',
+                '件数': '件数', '日期': '日期', '模具名称': '模具名称',
+                '设计者': '设计者', '车种规格': '车种规格',
+            }
+            adie_form_map = {
+                'T_s': 's_bore', 'T_D': 'b_bore', 'T_L': 'length', 'line': 'line',
+                '件数': '件数', '日期': '日期', '模具名称': '模具名称',
+                '设计者': '设计者', '车种规格': '车种规格',
+            }
+            adbt_map = {
+                'L1': 'L1', 'M1': 'M1', 'L2': 'L2', 'M2': 'M2', 'L3': 'L3',
+                'IL': 'IL', 'L4': 'L4',
+                '%%Cd1': '%%Cd1', '%%Cd2': '%%Cd2', '%%Cd3': '%%Cd3', '%%Cd4': '%%Cd4',
+                'M': 'M', 'LT': 'LT', '件数': '件数', '日期': '日期',
+                '模具名称': '模具名称', '设计者': '设计者', '车种规格': '车种规格',
+            }
             return {
                 'AD01': {'%%CD': '%%CD', '件数': '件数', '日期': '日期', '模具名称': '模具名称',
                          '设计者': '设计者', '车种规格': '车种规格'},
                 'AD01_': {'%%CD': '%%CD', '件数': '件数', '日期': '日期', '模具名称': '模具名称',
                           '设计者': '设计者', '车种规格': '车种规格'},
-                'ADIE': {'T_s': 'T_s', 'T_D': 'T_D', 'T_L': 'T_L', 'T_e': 'T_e', 'line': 'line',
-                         '件数': '件数', '日期': '日期', '模具名称': '模具名称',
-                         '设计者': '设计者', '车种规格': '车种规格'},
-                'ADBT': {'L1': 'L1', 'M1': 'M1', 'L2': 'L2', 'M2': 'M2', 'L3': 'L3',
-                         'IL': 'IL', 'L4': 'L4',
-                         '%%Cd1': '%%Cd1', '%%Cd2': '%%Cd2', '%%Cd3': '%%Cd3', '%%Cd4': '%%Cd4',
-                         'M': 'M', 'LT': 'LT', '件数': '件数', '日期': '日期',
-                         '模具名称': '模具名称', '设计者': '设计者', '车种规格': '车种规格'},
+                'ADIE': adie_map,
+                'ADIE_': adie_form_map,
+                'ADBT': adbt_map,
+                'ADBT_': adbt_map,
                 'AD04': {'A': 'A', '件数': '件数', '日期': '日期', '模具名称': '模具名称',
                          '设计者': '设计者', '车种规格': '车种规格'},
             }.get(table_name, {})
@@ -605,6 +670,16 @@ class MoldDB:
             except Exception:
                 return 0
 
+    @staticmethod
+    def _ensure_columns(conn, table: str, columns):
+        """为已存在的旧表补齐缺失列（TEXT），避免 CREATE IF NOT EXISTS 无法改 schema。"""
+        cur = conn.execute(f"PRAGMA table_info([{table}])")
+        existing = {row[1] for row in cur.fetchall()}
+        for col in columns:
+            if not col or col == '图号' or col in existing:
+                continue
+            conn.execute(f'ALTER TABLE [{table}] ADD COLUMN [{col}] TEXT')
+
     def insert_data(self, machine_type, table_name, params_dict: dict):
         """Insert mold parameters into the database with correct column mapping.
 
@@ -612,7 +687,7 @@ class MoldDB:
           1. Ensure DB dir and file exist.
           2. Create table with fixed schema (if not exists).
           3. Map params_dict keys → SQL column names.
-          4. Insert with proper column names (fill missing with '/').
+          4. 对旧表补齐缺失列后插入（缺省填 '/'）。
         """
         db_path = self._get_db_path(machine_type)
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -623,23 +698,43 @@ class MoldDB:
         if create_sql:
             with get_connection(db_path) as conn:
                 conn.execute(create_sql)
+                conn.commit()
 
         # Step 2: Map parameter keys to SQL column names
         col_map = self._get_col_map(machine_type, table_name)
         if not col_map:
-            col_map = {}  # Fallback: use keys as-is
+            # Fallback: 写入除「图号」外的全部参数（图号多为 AUTOINCREMENT）
+            col_map = {
+                k: k for k in params_dict.keys()
+                if k and k != '图号'
+            }
+
+        if not col_map:
+            raise ValueError(f"无法映射表 {machine_type}.{table_name} 的列，且无可用参数")
 
         # Build row: sql_col → value
-        sql_cols = list(col_map.values())
+        sql_cols = list(dict.fromkeys(col_map.values()))  # 保序去重
         row = {}
         for param_key, sql_col in col_map.items():
-            row[sql_col] = params_dict.get(param_key, '/')
+            val = params_dict.get(param_key, '/')
+            if val is None or val == '':
+                val = '/'
+            row[sql_col] = val
 
-        # Step 3: Insert
-        placeholders = ', '.join(['?'] * len(sql_cols))
-        col_names = ', '.join([f'[{c}]' for c in sql_cols])
-        insert_sql = f"INSERT INTO [{table}] ({col_names}) VALUES ({placeholders})"
+        # Step 3: 补齐旧表缺失列；对旧表仍为 NOT NULL 但映射未覆盖的列填 '/'
         with get_connection(db_path) as conn:
+            self._ensure_columns(conn, table, sql_cols)
+            cur = conn.execute(f"PRAGMA table_info([{table}])")
+            for _cid, name, _ctype, notnull, dflt, pk in cur.fetchall():
+                if pk or name in row:
+                    continue
+                if int(notnull) == 1 and dflt is None:
+                    row[name] = '/'
+                    if name not in sql_cols:
+                        sql_cols.append(name)
+            placeholders = ', '.join(['?'] * len(sql_cols))
+            col_names = ', '.join([f'[{c}]' for c in sql_cols])
+            insert_sql = f"INSERT INTO [{table}] ({col_names}) VALUES ({placeholders})"
             conn.execute(insert_sql, [str(row.get(c, '/')) for c in sql_cols])
             conn.commit()
         return True

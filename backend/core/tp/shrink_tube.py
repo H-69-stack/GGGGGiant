@@ -30,7 +30,8 @@ TP_MOLDS = {
 }
 
 DRAWING_NUMBERS = {
-    '裁剪夹模1': 'AD01', '裁剪夹模2': 'AD01_',
+    # 裁剪夹模1/2 共用 AD01 前缀，同批计算内按序号递增（AD010001、AD010002…）
+    '裁剪夹模1': 'AD01', '裁剪夹模2': 'AD01',
     '抽套模': 'ADIE', '成型抽套模': 'ADIE_',
     '抽管芯轴': 'ADBT', '成型抽管芯轴': 'ADBT_',
     '抽管退料模': 'AD04',
@@ -68,10 +69,17 @@ class TPShrinkTubeCalculator:
         return df_to_dict(self.tube_df_params)
 
     def _get_next_graph_number(self, mold_name):
-        """Generate the next graph number."""
+        """Generate the next graph number.
+
+        同一 DRAWING 前缀在单次 calculate 内递增，避免裁剪夹模1/2 都取到库中的 max+1。
+        """
         base_number = DRAWING_NUMBERS.get(mold_name, 'XXXX')
-        current_max = self.db.query_max_graph_number('DC0128', base_number)
-        next_num = current_max + 1
+        if not hasattr(self, '_graph_counters') or self._graph_counters is None:
+            self._graph_counters = {}
+        if base_number not in self._graph_counters:
+            self._graph_counters[base_number] = self.db.query_max_graph_number('DC0128', base_number)
+        self._graph_counters[base_number] += 1
+        next_num = self._graph_counters[base_number]
         return f"{base_number}{str(next_num).zfill(4)}"
 
     def calculate(self, user_name, apply_taper, mold_list, special_thickness, interference_length=0):
@@ -89,6 +97,7 @@ class TPShrinkTubeCalculator:
             return None
 
         self.mold_objects = {}
+        self._graph_counters = {}
         tube_params = self.get_tube_params()
 
         ext_params = {

@@ -11,7 +11,9 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
@@ -38,6 +40,95 @@ except ImportError:  # pragma: no cover — handled at runtime
 
 
 _SLICE_STEP_MM = 1.0
+
+# 分析并行的硬性护栏：即便 worker 死锁也不能把整个分析线程拖死。
+# 单 chunk 超时后跳过；wall-clock 超时后放弃并行，回退串行；
+# executor 在超时/异常时都以 wait=False 关闭，避免 __exit__ 里 join 卡死。
+_POOL_CHUNK_TIMEOUT_S = 120.0
+_POOL_WALL_TIMEOUT_S = 300.0
+
+
+def _worker_stdio_init() -> None:  # pragma: no cover — runs in subprocess
+    """Worker 子进程初始化：把 stdout/stderr 指到 devnull。
+
+    pythonw 起的子进程默认 sys.stdout=None，任何依赖库里潜在的 print() 会
+    抛 AttributeError 直接干掉整个 worker，进而让主进程 as_completed()
+    死等，出现「一直没结果」的死锁。这里直接兜住。
+    """
+    import os as _os
+    import sys as _sys
+    try:
+        devnull = open(_os.devnull, 'w')
+        _sys.stdout = devnull
+        _sys.stderr = devnull
+    except Exception:
+        pass
+
+
+def _run_pool_with_timeout(
+    fn,
+    chunks: List,
+    *,
+    max_workers: int,
+    chunk_timeout: float = _POOL_CHUNK_TIMEOUT_S,
+    wall_timeout: float = _POOL_WALL_TIMEOUT_S,
+    stage: str = "pool",
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    progress_lo: int = 0,
+    progress_hi: int = 100,
+) -> Tuple[List, bool]:
+    """Run ``fn`` over ``chunks`` in a process pool with hard timeouts.
+
+    Returns ``(results, timed_out)``. On timeout the executor is shut down
+    with ``wait=False, cancel_futures=True`` so we never block the caller.
+    """
+    results: List = []
+    timed_out = False
+    start = time.monotonic()
+    futures: List = []
+
+    executor = ProcessPoolExecutor(max_workers=max_workers, initializer=_worker_stdio_init)
+    try:
+        futures = [executor.submit(fn, ch) for ch in chunks]
+        completed = 0
+        n = len(futures)
+        try:
+            for fut in as_completed(futures, timeout=wall_timeout):
+                elapsed_left = wall_timeout - (time.monotonic() - start)
+                if elapsed_left <= 0:
+                    raise FuturesTimeoutError
+                try:
+                    res = fut.result(timeout=min(chunk_timeout, max(1.0, elapsed_left)))
+                    results.append(res)
+                except FuturesTimeoutError:
+                    logger.warning("[%s] 单批超时 %.0fs，跳过该 chunk", stage, chunk_timeout)
+                except Exception as exc:
+                    logger.warning("[%s] 子进程失败: %s", stage, exc)
+                completed += 1
+                if progress_cb and n > 0:
+                    pct = progress_lo + int((completed / n) * (progress_hi - progress_lo))
+                    _progress(progress_cb, pct, f"{stage} {completed}/{n} 批")
+        except FuturesTimeoutError:
+            logger.warning(
+                "[%s] wall-clock 超时 %.0fs，取消剩余 futures，将回退串行",
+                stage, wall_timeout,
+            )
+            timed_out = True
+    except Exception as exc:
+        logger.warning("[%s] 并行调度异常: %s", stage, exc)
+        timed_out = True
+    finally:
+        for f in futures:
+            try:
+                f.cancel()
+            except Exception:
+                pass
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    return results, timed_out
 
 
 def _moving_average_smooth(arr: np.ndarray, window: int = 9) -> np.ndarray:
@@ -107,7 +198,10 @@ def _resample_to_integer_mm(
             outer_2d_per_idx, inner_2d_per_idx, outline_3d_per_idx,
         )
 
-    target_s = np.arange(0.0, math.floor(total_len) + 1.0, 1.0, dtype=float)
+    # 修复要点：旧的 `floor(total_len) + 1` 会让总长刚好整数的管件被切掉最后一段，
+    # 而 floor 后的 0.6 mm 尾数会被丢弃掉（例如 999.6 → 999）。改成 `total_len + 1e-9`
+    # 让端点能落在离它最近的整毫米上，且不会因为浮点累加多出一段零长度段。
+    target_s = np.arange(0.0, total_len + 1e-9, 1.0, dtype=float)
     if target_s.size < 2:
         target_s = np.array([0.0, total_len], dtype=float)
 
@@ -193,25 +287,30 @@ def _parallel_slice_z(
         return results
 
     mesh_bytes = _serialize_mesh(mesh)
-    chunks = [z_values[i: i + chunk_size].tolist() for i in range(0, n_total, chunk_size)]
+    chunks = [(mesh_bytes, z_values[i: i + chunk_size].tolist()) for i in range(0, n_total, chunk_size)]
 
+    chunk_results, timed_out = _run_pool_with_timeout(
+        stl_slice_z_chunk,
+        chunks,
+        max_workers=cpu,
+        stage="一次切割",
+        progress_cb=progress_cb,
+        progress_lo=progress_lo,
+        progress_hi=progress_hi,
+    )
     results: List[dict] = []
-    completed = 0
-    try:
-        with ProcessPoolExecutor(max_workers=cpu) as executor:
-            futures = [executor.submit(stl_slice_z_chunk, (mesh_bytes, chunk)) for chunk in chunks]
-            for fut in as_completed(futures):
-                try:
-                    chunk_res = fut.result()
-                    results.extend(chunk_res)
-                except Exception as exc:  # pragma: no cover
-                    logger.warning("一次切割子进程失败: %s", exc)
-                completed += 1
-                pct = progress_lo + int((completed / len(futures)) * (progress_hi - progress_lo))
-                _progress(progress_cb, pct, f"一次切割 {completed}/{len(futures)} 批")
-    except Exception as exc:
-        logger.warning("一次切割并行失败，回退串行: %s", exc)
+    for chunk_res in chunk_results:
+        if chunk_res:
+            results.extend(chunk_res)
+
+    # 超时或并行结果稀薄：兜底跑一次全量串行，保证一定有输出。
+    if timed_out or len(results) < len(z_values) * 0.5:
+        logger.warning(
+            "一次切割并行结果不足（%d/%d，timed_out=%s），回退串行",
+            len(results), len(z_values), timed_out,
+        )
         results = stl_slice_z_chunk((mesh_bytes, z_values.tolist()))
+        _progress(progress_cb, progress_hi, "一次切割（串行兜底）完成")
 
     results.sort(key=lambda r: r["z"])
     return results
@@ -248,28 +347,34 @@ def _parallel_secondary_cut(
         return placeholder
 
     mesh_bytes = _serialize_mesh(mesh)
-    chunks = [items[i: i + chunk_size] for i in range(0, n, chunk_size)]
+    chunks = [(mesh_bytes, items[i: i + chunk_size]) for i in range(0, n, chunk_size)]
 
-    completed = 0
-    try:
-        with ProcessPoolExecutor(max_workers=cpu) as executor:
-            futures = [executor.submit(stl_secondary_cut_chunk, (mesh_bytes, chunk)) for chunk in chunks]
-            for fut in as_completed(futures):
-                try:
-                    chunk_res = fut.result()
-                    for r in chunk_res:
-                        placeholder[r["idx"]] = r
-                except Exception as exc:  # pragma: no cover
-                    logger.warning("二次切割子进程失败: %s", exc)
-                completed += 1
-                pct = progress_lo + int((completed / len(futures)) * (progress_hi - progress_lo))
-                _progress(progress_cb, pct, f"二次切割 {completed}/{len(futures)} 批")
-    except Exception as exc:
-        logger.warning("二次切割并行失败，回退串行: %s", exc)
-        mesh_bytes = _serialize_mesh(mesh)
-        for chunk in chunks:
-            for r in stl_secondary_cut_chunk((mesh_bytes, chunk)):
-                placeholder[r["idx"]] = r
+    chunk_results, timed_out = _run_pool_with_timeout(
+        stl_secondary_cut_chunk,
+        chunks,
+        max_workers=cpu,
+        stage="二次切割",
+        progress_cb=progress_cb,
+        progress_lo=progress_lo,
+        progress_hi=progress_hi,
+    )
+    filled = 0
+    for chunk_res in chunk_results:
+        if not chunk_res:
+            continue
+        for r in chunk_res:
+            placeholder[r["idx"]] = r
+            filled += 1
+
+    # 覆盖率不足或超时：串行兜底把剩下的补齐（用完整 items 全跑一遍）。
+    if timed_out or filled < n * 0.5:
+        logger.warning(
+            "二次切割并行覆盖率不足（%d/%d，timed_out=%s），回退串行",
+            filled, n, timed_out,
+        )
+        for r in stl_secondary_cut_chunk((mesh_bytes, items)):
+            placeholder[r["idx"]] = r
+        _progress(progress_cb, progress_hi, "二次切割（串行兜底）完成")
 
     return placeholder
 
@@ -437,6 +542,9 @@ def _format_output(
         outline_3d_per_idx = list(reversed(outline_3d_per_idx))
 
     cum = np.asarray(cumulative_lengths(centerline_world.tolist()), dtype=float)
+    # 保留原始折线长（_resample_to_integer_mm 之后 cum 会被强制对齐到 1mm 整轴，
+    # 末位会被截到 floor，因此用原始 cum 计算 center_line_length 才是几何真值）。
+    pre_resample_total_length = float(cum[-1]) if len(cum) > 0 else 0.0
 
     # ----- backfill outer_2d / inner_2d / outline_3d at trimmed ends -----
     def _first_valid_idx(arr):
@@ -496,8 +604,9 @@ def _format_output(
         entry = {
             "position": centerline_world[i].tolist(),
             "perimeter": round(float(perim_arr[i]), 2),
-            # Integer-mm axis as requested: 0,1,2,3,...
-            "cumulative_length": float(int(round(cum[i]))),
+            # 修复要点：之前用 `float(int(round(cum[i])))` 把 999.6 截到 999。
+            # 与上面 sparse sections 保持一致，使用 round(_, 2) 保留小数位精度。
+            "cumulative_length": round(float(cum[i]), 2),
         }
         if np.isfinite(wt_vals[i]):
             entry["wall_thickness"] = round(float(wt_vals[i]), 2)
@@ -553,14 +662,41 @@ def _format_output(
             wt_vals=wt_vals,
         )
 
+    # center_line_length 用进入重采样前的折线末位，避免被 1mm 整轴的 floor 截短。
+    center_line_length = round(float(pre_resample_total_length), 2)
+
+    # ----- "管件长度" 的真正含义：中心线两端点的直线距离（end-to-end）-----
+    # 旧的 actual_z_length 用的是 mesh 包围盒 Z 跨度：
+    #   - 算法 A（PCA 主轴对齐）：旋转后 mesh 主轴方向 ≠ 端到端方向，弯管时会显著偏短；
+    #   - 算法 B（不旋转）：mesh 原始 Z 跨度对水平弯管也是错的。
+    # 这里把语义替换为 ||centerline[0] - centerline[-1]||，键名沿用 actual_z_length
+    # 以保持前端 / DB 兼容性。
+    centerline_endpoint_length = 0.0
+    if centerline_world is not None and len(centerline_world) >= 2:
+        try:
+            p0 = np.asarray(centerline_world[0], dtype=float)
+            pn = np.asarray(centerline_world[-1], dtype=float)
+            if np.all(np.isfinite(p0)) and np.all(np.isfinite(pn)):
+                centerline_endpoint_length = float(np.linalg.norm(pn - p0))
+                if not np.isfinite(centerline_endpoint_length) or centerline_endpoint_length < 0:
+                    centerline_endpoint_length = 0.0
+        except Exception:
+            centerline_endpoint_length = 0.0
+    actual_z_length = round(centerline_endpoint_length, 2)
+
+    # 保留 mesh 包围盒作为几何参考（前端不展示，但保留兼容）
+    bounding_box_for_output = bounding_box_world if bounding_box_world else []
+
     return {
         "sections": sections,
         "sections_full": sections_full,
         "center_line_points": centerline_world.tolist(),
-        "center_line_length": round(float(cum[-1]) if len(cum) > 0 else 0.0, 2),
-        "actual_z_length": round(float(cum[-1]) if len(cum) > 0 else 0.0, 2),
+        "center_line_length": center_line_length,
+        "actual_z_length": actual_z_length,
+        # 新增字段：明示"中心线两端点直线距离"，避免下游误用旧语义
+        "centerline_endpoint_length": actual_z_length,
         "wall_thickness_stats": wt_stats,
-        "bounding_box": bounding_box_world,
+        "bounding_box": bounding_box_for_output,
         "volume": round(float(volume_mm3), 2),
     }
 
@@ -575,9 +711,13 @@ def analyze_stl_tube(
     if trimesh is None:
         return {"error": "trimesh 未安装，无法分析 STL"}
 
+    t0 = time.monotonic()
+    logger.info("analyze_stl_tube 开始: file=%s algorithm=%s", file_path, algorithm)
     try:
         _progress(progress_callback, 2, "加载 STL 模型...")
         mesh = _load_mesh(file_path)
+        logger.info("mesh 加载完成: verts=%d faces=%d, +%.2fs",
+                    len(mesh.vertices), len(mesh.faces), time.monotonic() - t0)
 
         if algorithm.upper() == "A":
             _progress(progress_callback, 6, "PCA 主轴对齐...")
@@ -596,13 +736,15 @@ def analyze_stl_tube(
             inverse_translation = None
 
         bounds = work_mesh.bounds
-        z_min = float(bounds[0][2]) + 1.0
-        z_max = float(bounds[1][2]) - 1.0
+        z_min = float(bounds[0][2]) + 0.2
+        z_max = float(bounds[1][2]) - 0.2
         if z_max - z_min < 5.0:
             return {"error": f"模型 Z 方向范围太小: {z_max - z_min:.1f}mm"}
 
         z_values = np.arange(z_min, z_max + 1e-9, _SLICE_STEP_MM)
         _progress(progress_callback, 10, f"开始一次切割 ({len(z_values)} 个截面)...")
+        logger.info("开始一次切割: n=%d z_range=[%.2f, %.2f] +%.2fs",
+                    len(z_values), z_min, z_max, time.monotonic() - t0)
 
         primary = _parallel_slice_z(
             work_mesh,
@@ -611,12 +753,14 @@ def analyze_stl_tube(
             progress_lo=10,
             progress_hi=55,
         )
+        logger.info("一次切割完成: primary=%d 有效, +%.2fs", len(primary), time.monotonic() - t0)
         if len(primary) < 4:
             return {"error": f"有效一次切割截面太少: {len(primary)}"}
 
         _progress(progress_callback, 56, "构建中心线...")
         centerline_work, primary_filtered = _build_centerline_from_centroids(primary)
         tangents = centerline_tangents(centerline_work)
+        logger.info("中心线构建完成: n=%d, +%.2fs", len(centerline_work), time.monotonic() - t0)
 
         _progress(progress_callback, 60, "二次切割（垂直于中心线）...")
         secondary = _parallel_secondary_cut(
@@ -627,6 +771,7 @@ def analyze_stl_tube(
             progress_lo=60,
             progress_hi=88,
         )
+        logger.info("二次切割完成: +%.2fs", time.monotonic() - t0)
 
         _progress(progress_callback, 90, "构建输出...")
         # Translate centerline back to world coordinates.
@@ -676,9 +821,11 @@ def analyze_stl_tube(
         )
         out["algorithm"] = algorithm.upper()
         _progress(progress_callback, 95, "分析完成")
+        logger.info("analyze_stl_tube 完成: 总耗时 %.2fs", time.monotonic() - t0)
         return out
     except ValueError as exc:
+        logger.exception("STL 分析 ValueError（+%.2fs）", time.monotonic() - t0)
         return {"error": str(exc)}
     except Exception as exc:  # pragma: no cover
-        logger.exception("STL 分析失败")
+        logger.exception("STL 分析失败（+%.2fs）", time.monotonic() - t0)
         return {"error": f"STL 分析失败: {exc}"}

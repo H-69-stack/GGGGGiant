@@ -15,9 +15,25 @@ from .ga_opt import run_multiple_optimizations
 class OPT_Normal_TP:
     """管件成型工艺参数优化器，使用遗传算法求解最优工艺参数"""
 
-    def __init__(self, analysis_results: Dict[str, Any],d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10):
+    # 默认子目标权重（与原硬编码值保持一致）
+    DEFAULT_WEIGHTS = {
+        'expansion': 0.25,
+        'tp_extract': 0.25,
+        'pt_extract': 0.25,
+        'taper': 0.25,
+    }
+
+    def __init__(self, analysis_results: Dict[str, Any],d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10,
+                 weights=None):
 
         self.analysis_results = analysis_results
+        self.weights = dict(self.DEFAULT_WEIGHTS)
+        if isinstance(weights, dict):
+            for k, v in weights.items():
+                try:
+                    self.weights[k] = float(v)
+                except (TypeError, ValueError):
+                    pass
         self.df = analysis_results['wall_thickness_data']
         self.segments = analysis_results['segments']
         self.dD = self.df['外径周长(mm)'] / np.pi
@@ -237,18 +253,17 @@ class OPT_Normal_TP:
         # 适应度分数初始化为0
         fitness = 0
         max_up = 1
-        max_penlty = 3
+        max_penalty = 3
         # 检查工艺流程是否合理 - 正确的工艺顺序：素材 -> TP抽/普通抽 -> 直线段 -> TAPER(管端)，最后做扩口
 
         # 确定是否有锥度，决定使用TP抽还是普通抽
         has_taper = abs(D0 - D2) > 0.5  # 锥度阈值可根据实际情况调整
 
-        # 各子项的权重 - 总和为1
-        # 因此理论上最高适应度为 1
-        expansion_weight = 0.25  # 扩口段权重
-        tp_extract_weight = 0.25  # TP抽权重
-        pt_extract_weight = 0.25  # 普通抽段权重
-        taper_weight = 0.25  # TAPER段权重
+        # 各子项的权重 - 默认总和为1（可由前端自定义）
+        expansion_weight = self.weights.get('expansion', 0.25)
+        tp_extract_weight = self.weights.get('tp_extract', 0.25)
+        pt_extract_weight = self.weights.get('pt_extract', 0.25)
+        taper_weight = self.weights.get('taper', 0.25)
 
         # 存储内外延伸率，用于前端显示和评估
         self.outer_extension_ratio = 0
@@ -261,7 +276,7 @@ class OPT_Normal_TP:
             max_boundary = 0.8  # 最大边界值80%
             KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
             if flaring_ratio > 0.8:
-                fitness -= max_penlty  # 惩罚扩口率超过80%的情况
+                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
             else:
                 fitness += KKYHXS
         else:
@@ -279,7 +294,7 @@ class OPT_Normal_TP:
             self.area_change_ratio1 = (area_0 - area_2) / area_0
             fitness_tp = 0
             min_boundary = 0.2
-            max_boundary = 0.25
+            max_boundary = 0.5
             if min_boundary <= self.area_change_ratio1 <= max_boundary:
                 # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio1) * tp_extract_weight)
@@ -301,11 +316,11 @@ class OPT_Normal_TP:
         # 使用普通抽 (无锥度)
         if L2 > 0 and D0 > D2:
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # 素材初始截面积
-            area_2 = np.pi * ((D0/2)**2 - ((D0/2) - self.T3)**2)  # TP抽段初始截面积
+            area_2 = np.pi * ((D0/2)**2 - ((D0/2) - self.T3)**2)  # pt抽段初始截面积
             self.area_change_ratio2 = (area_0 - area_2) / area_0
             fitness_pt = 0
             min_boundary = 0.2
-            max_boundary = 0.25
+            max_boundary = 0.5
             if min_boundary <= self.area_change_ratio2 <= max_boundary:
                 # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * pt_extract_weight)
@@ -327,7 +342,7 @@ class OPT_Normal_TP:
             # 设置硬约束：如果内延伸率或外延伸率超过30%，大幅度降低适应度
             max_boundary = 0.3  # 30%的边界值
             if  outer_extension_ratio > max_boundary:
-                TPYHXS = -max_penlty
+                TPYHXS = -max_penalty
             else:
                 outer_score = min(max_up, max_boundary/outer_extension_ratio*taper_weight)
                 TPYHXS = outer_score
@@ -344,7 +359,7 @@ class OPT_Normal_TP:
             if abs(L1 - 100) <= 30:  # 允许30mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
-                penalty += max_penlty
+                penalty += max_penalty
             else:
                 penalty += (abs(L1 - 100) - 30) / 100 * 2
 
@@ -353,7 +368,7 @@ class OPT_Normal_TP:
             if abs(L2 - 100) <= 30:  # 允许30mm的误差
                 pass  # 不惩罚
             elif L2 > 150:
-                penalty += max_penlty
+                penalty += max_penalty
             else:
                 penalty += (abs(L2 - 100) - 30) / 100 * 2
 
@@ -372,19 +387,19 @@ class OPT_Normal_TP:
 
         # 4. D0 < D1, D0 > D3，降低惩罚力度
         if D0 >= self.D1 or D0 <= self.D3:
-            fitness -= max_penlty
+            fitness -= max_penalty
 
         if D2 > D0 or D2 <= self.D3:
-            fitness -= max_penlty
+            fitness -= max_penalty
 
         # 5. MAX(T1,T2,T3) <= T0 <= 2*MIN(T1,T2,T3)，降低惩罚力度
         if T0 < self.T1 or T0 > 2 * self.T2:
-            fitness -= max_penlty
+            fitness -= max_penalty
 
         # 6. 扩口段壁厚均匀为T1
         TL1 = self.segments.get('TL1', 0)
         if L1 > TL1:
-            fitness -= max_penlty
+            fitness -= max_penalty
 
         #Taper长度约束
         if L3 >700:
@@ -803,7 +818,8 @@ class OPT_Normal_TP:
 
 def opt_normal_parameters(analysis_results: Dict[str, Any], progress_callback=None,
                                 population_size=300, generations=200, repetitions=1,
-                                d_precision=1, t_precision=1, l_precision=0,add1=10,add2=10) -> Dict[str, Any]:
+                                d_precision=1, t_precision=1, l_precision=0,add1=10,add2=10,
+                                weights=None) -> Dict[str, Any]:
     """优化加工工艺参数
 
     参数:
@@ -821,7 +837,7 @@ def opt_normal_parameters(analysis_results: Dict[str, Any], progress_callback=No
     """
     try:
         # 创建优化器实例
-        optimizer = OPT_Normal_TP(analysis_results=analysis_results,d_precision=1,t_precision=1,l_precision=0, add1=10,add2=10)
+        optimizer = OPT_Normal_TP(analysis_results=analysis_results,d_precision=1,t_precision=1,l_precision=0, add1=10,add2=10, weights=weights)
 
         # 为了防止过高精度导致界面显示问题，限制精度范围
         d_precision = min(max(0, d_precision), 3)

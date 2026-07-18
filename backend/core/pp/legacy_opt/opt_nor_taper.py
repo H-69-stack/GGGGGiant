@@ -1,4 +1,5 @@
-# 普通抽+Taper
+# 普通抽+Taper,普通抽将外径抽到D1,Taper将外径抽到D3
+# 2026-07-13 优化普通抽段截面积变化率计算,增加T0搜索范围,增加T0搜索步长为0.1
 import numpy as np
 import random
 from typing import Dict, Any, List
@@ -10,7 +11,9 @@ import time
 class OPT_Nor_Taper:
     """【锥度管】管件成型工艺参数优化器，求解最优工艺参数"""
 
-    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3=0, L4=0):
+    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3=0, L4=0,
+                 weights=None):
+        self.weights = dict(weights) if isinstance(weights, dict) else {}
         """
         初始化工艺参数优化器
         参数:
@@ -161,7 +164,9 @@ class OPT_Nor_Taper:
     def _calculate_fitness(self, individual: Dict[str, float]) -> float:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
-        T0,L1= 0,0
+        T0 = round(individual['T0'], self.t_precision)
+        self.T0 = T0
+        L1= 0
         # L4 = self.L4  # 获取直线段长度
         if D0 >= self.D1 :
             self.L1 = 0
@@ -178,12 +183,7 @@ class OPT_Nor_Taper:
         self.L3 = max(0, self.L - L1)
         L3=self.L3
 
-        if 'T0' in individual:
-            self.T0 = individual['T0']
-            T0 = self.T0
-        else:
-            T0 = round(self.T1 * self.D1 / D0, 1)
-            self.T0 = T0
+
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
@@ -196,26 +196,10 @@ class OPT_Nor_Taper:
         # 检查工艺流程是否合理 - 正确的工艺顺序：素材 -> TP抽/普通抽 -> 直线段 -> TAPER(管端)，最后做扩口
 
         # 各子项的权重 - 总和为1，理论上最低适应度为 1，最高为3
-        pt_extract_weight = 1/2  # 普通抽段权重
-        taper_weight = 1/2 #taper权重
+        pt_extract_weight = float(self.weights.get('pt_extract', 1/2))  # 普通抽段权重
+        taper_weight = float(self.weights.get('taper', 1/2)) #taper权重
 
         self.area_change_ratio = 0  # 初始化截面积变化率
-
-        # 1. 计算扩口优化系数 (50%)
-        if L1 > 0 and D0 < self.D1:
-            # 扩口率 = (D1 - D0) / D0 * 100%
-            flaring_ratio = (self.D1 - D0) / D0
-            # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
-            max_boundary = 0.8  # 最大边界值80%
-            KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
-            if flaring_ratio > 0.8:
-                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
-                print('不满足扩口率约束')
-            else:
-                fitness += KKYHXS
-        else:
-            #无扩口或不合理扩口
-            fitness += 0
 
 
         # # 2. 计算普通抽优化系数
@@ -223,27 +207,56 @@ class OPT_Nor_Taper:
         if Ln > 0 and D0 > self.D3:
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # 素材初始截面积
             # 获取该位置的壁厚值
-            TT2 = self.T2
-            area_2 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - TT2) ** 2)  # TP抽段截面积
-            self.area_change_ratio = (area_0 - area_2) / area_0
+            area_1 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T1) ** 2)  # pt抽段截面积
+            area_2 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T2) ** 2)  # pt抽段截面积
+            area_3 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T3) ** 2)  # pt抽段截面积
+            self.area_change_ratio1 = (area_0 - area_1) / area_0
+            self.area_change_ratio2 = (area_0 - area_2) / area_0
+            self.area_change_ratio3 = (area_0 - area_3) / area_0
             # 判断截面积变化率是否满足约束
-            fitness_pt = 0
+            fitness_pt1 = 0
+            fitness_pt2 = 0
+            fitness_pt3 = 0
             min_boundary = 0.2
-            max_boundary = 0.25  # 最大边界值50%
-            if min_boundary <= self.area_change_ratio <= max_boundary:
-                # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
-                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio) * pt_extract_weight)
-                fitness_pt += TPCYHXS
-            elif self.area_change_ratio < min_boundary:
-                penalty_factor = (min_boundary - self.area_change_ratio) / min_boundary  # 归一化惩罚因子
+            max_boundary = 0.5  # 最大边界值50%
+            if min_boundary <= self.area_change_ratio1 <= max_boundary:
+                # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 权重
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio1) * pt_extract_weight)
+                fitness_pt1 += TPCYHXS
+            elif self.area_change_ratio1 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio1) / min_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
-                fitness_pt += - penalty
-            elif self.area_change_ratio > max_boundary:
-                penalty_factor = (self.area_change_ratio - max_boundary) / max_boundary  # 归一化惩罚因子
+                fitness_pt1 += - penalty
+            elif self.area_change_ratio1 > max_boundary:
+                penalty_factor = (self.area_change_ratio1 - max_boundary) / max_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
-                fitness_pt += - penalty
+                fitness_pt1 += - penalty
 
-            fitness += fitness_pt
+            if min_boundary <= self.area_change_ratio2 <= max_boundary:
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * pt_extract_weight)
+                fitness_pt2 += TPCYHXS
+            elif self.area_change_ratio2 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio2) / min_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt2 += - penalty
+            elif self.area_change_ratio2 > max_boundary:
+                penalty_factor = (self.area_change_ratio2 - max_boundary) / max_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt2 += - penalty
+
+            if min_boundary <= self.area_change_ratio3 <= max_boundary:
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio3) * pt_extract_weight)
+                fitness_pt3 += TPCYHXS
+            elif self.area_change_ratio3 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio3) / min_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt3 += - penalty
+            elif self.area_change_ratio3 > max_boundary:
+                penalty_factor = (self.area_change_ratio3 - max_boundary) / max_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt3 += - penalty
+
+            fitness += (fitness_pt1/3 + fitness_pt2/3 + fitness_pt3/3)
 
         # 3. 计算taper阶段的优化系数
         if L3 > 0 and D0 > self.D3:
@@ -266,17 +279,6 @@ class OPT_Nor_Taper:
 
         # 惩罚项：工艺参数超出合理范围
         penalty = 0
-        # 扩口段长度约束 - 减小惩罚
-        if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
-                pass  # 不惩罚
-            elif L1 > 150:
-                penalty += max_penalty
-                # print('不满足扩口段长度约束')
-            else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
-
-        fitness -= penalty
 
         # 4. D0 < D1, D0 > D3，降低惩罚力度
         if D0 <= self.D3:
@@ -299,12 +301,16 @@ class OPT_Nor_Taper:
         if L3 >700:
             fitness -= max_penalty
             print('不满足Taper长度约束')
+            
+        if self.D1 > D0-1:
+            fitness -= max_penalty
+            print('不满足抽管芯轴直径约束')
 
         return fitness
 
     def _calculate_fitness_change(self, individual: Dict[str, float]) -> float:
         """计算个体适应度变化（用于人工更改参数后适应度计算）"""
-        return self._calculate_fitness(individual), self.T0,self.L3, self.Ln, self.L0, self.area_change_ratio,self.outer_extension_ratio
+        return self._calculate_fitness(individual), self.T0,self.L3, self.Ln, self.L0, self.area_change_ratio1, self.area_change_ratio2, self.area_change_ratio3,self.outer_extension_ratio
 
     def _get_solution_description(self, index, fitness):
         """根据方案索引和适应度生成描述"""
@@ -343,7 +349,8 @@ class OPT_Nor_Taper:
         # 确定D0的搜索范围，取整数
         min_D0 = int(self.D1) + 1
         max_D0 = 150
-
+        min_T0 = round(self.T1, 1) + 0.1
+        max_T0 = 5.0
         # 确保搜索范围有效
         if min_D0 >= max_D0:
             raise ValueError("搜索范围太小：无法找到合适的D0值")
@@ -353,26 +360,26 @@ class OPT_Nor_Taper:
 
         # 遍历所有可能的D0值
         for D0 in range(min_D0, max_D0 + 1):
-            individual = {'D0': D0}
-
-            # 计算适应度
-            fitness = self._calculate_fitness(individual)
-
-            # 保存当前方案
-            all_solutions.append((D0, fitness))
+            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+                T0 = round(float(T0), 1)
+                individual = {'D0': D0, 'T0': T0}
+                # 计算适应度
+                fitness = self._calculate_fitness(individual)
+                # 保存当前方案
+                all_solutions.append((D0, T0, fitness))
 
         # 按适应度从高到低排序
-        all_solutions.sort(key=lambda x: x[1], reverse=True)
+        all_solutions.sort(key=lambda x: x[2], reverse=True)
 
         # 提取前三个最佳方案
         top_solutions = all_solutions[:3]
 
         # 构建最终结果
         results = []
-        for i, (D0, fitness) in enumerate(top_solutions):
+        for i, (D0, T0, fitness) in enumerate(top_solutions):
             # 使用当前D0重新计算所有参数
-            individual = {'D0': D0}
-            fitness, T0, L3, Ln, L0, area_change_ratio,outer_extension_ratio = self._calculate_fitness_change(individual)
+            individual = {'D0': D0, 'T0': T0}
+            fitness, T0, L3, Ln, L0, area_change_ratio1, area_change_ratio2, area_change_ratio3,outer_extension_ratio = self._calculate_fitness_change(individual)
 
             # 构建方案
             solution = {
@@ -387,7 +394,7 @@ class OPT_Nor_Taper:
 
                 # 工艺参数 - 固定为小数点后两位精度
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
-                'D2': round(D0,2),
+                'D2': 0,
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
 
                 'L1': 0,  # 扩口段长度
@@ -405,7 +412,10 @@ class OPT_Nor_Taper:
 
                 # 截面积变化率
                 'area_change_rate': {
-                    'area_change': round(area_change_ratio * 100, 2)},
+                    'area_change1': round(area_change_ratio1 * 100, 2),
+                    'area_change2': round(area_change_ratio2 * 100, 2),
+                    'area_change3': round(area_change_ratio3 * 100, 2),
+                },
                 'extension_ratio':{
                     'outer':round(outer_extension_ratio * 100,2)
                 },
@@ -433,7 +443,7 @@ class OPT_Nor_Taper:
                 'T2': round(self.T2, 2),
                 'T3': round(self.T3, 2),
                 'fitness': 0,
-                'area_change_rate': {'area_change': 0},
+                'area_change_rate': {'area_change1': 0, 'area_change2': 0, 'area_change3': 0},
                 'extension_ratio':{'outer':0}
             }
             results.append(default_solution)

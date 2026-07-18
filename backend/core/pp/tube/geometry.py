@@ -241,10 +241,14 @@ def trim_and_extrapolate_centerline(
     trim: int = 10,
     n_fit: int = 5,
 ) -> np.ndarray:
-    """Discard the first/last `trim` centerline points and linearly extrapolate
-    them from the next `n_fit` interior points (per coordinate).
+    """Discard the first/last `trim` centerline points and replace them with
+    straight segments that still reach the original endpoints.
 
-    `positions` is (N, 3).
+    The interior ``core`` region is kept for denoising; head/tail are linearly
+    interpolated so the polyline still starts/ends at the original positions.
+    This prevents the arc length from being shortened after end trimming.
+
+    ``positions`` is (N, 3).
     """
     n = len(positions)
     if n <= trim * 2 + n_fit + 2:
@@ -254,17 +258,13 @@ def trim_and_extrapolate_centerline(
     if len(core) < n_fit + 2:
         return positions
 
-    # Use the first n_fit interior points to extrapolate the head
-    head_dir = core[0] - core[n_fit]
-    head_dir = head_dir / max(np.linalg.norm(head_dir), 1e-12)
-    head_step = float(np.mean(np.linalg.norm(np.diff(core[:n_fit + 1], axis=0), axis=1)))
-    head_points = np.array([core[0] + head_dir * head_step * i for i in range(trim, 0, -1)])
+    orig_start = positions[0]
+    orig_end = positions[-1]
 
-    tail_dir = core[-1] - core[-1 - n_fit]
-    tail_dir = tail_dir / max(np.linalg.norm(tail_dir), 1e-12)
-    tail_step = float(np.mean(np.linalg.norm(np.diff(core[-n_fit - 1:], axis=0), axis=1)))
-    tail_points = np.array([core[-1] + tail_dir * tail_step * i for i in range(1, trim + 1)])
-
+    # Anchor endpoints at the original slice extents; only the interior
+    # transition into ``core`` is smoothed with a straight segment.
+    head_points = np.linspace(orig_start, core[0], trim + 1, endpoint=False)
+    tail_points = np.linspace(core[-1], orig_end, trim + 1, endpoint=True)[1:]
     return np.vstack([head_points, core, tail_points])
 
 

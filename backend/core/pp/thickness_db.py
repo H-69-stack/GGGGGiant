@@ -419,7 +419,7 @@ def save_full_analysis(
     file_hash: str,
     payload: dict,
     db_path: str = DEFAULT_DB_PATH,
-) -> int:
+):
     """Persist a full analysis session payload.
 
     ``payload`` is the entire ``sess['results']`` dict produced by the
@@ -428,7 +428,9 @@ def save_full_analysis(
     columns we still write (centerline_length, sections_count, algorithm,
     …) are there to power the list view without unpickling each record.
 
-    Returns the (new or updated) row id, or -1 on failure.
+    Returns a tuple ``(new_id, error_message)``:
+      - ``(row_id, None)`` on success (row_id > 0)
+      - ``(-1, str)`` on failure with a concise, user-facing error message
     """
     try:
         conn = init_database(db_path)
@@ -437,8 +439,8 @@ def save_full_analysis(
         try:
             blob = pickle.dumps(payload)
         except Exception as exc:
-            logger.error("序列化 payload 失败: %s", exc)
-            return -1
+            logger.exception("序列化 payload 失败")
+            return -1, f'序列化数据失败：{type(exc).__name__}: {exc}'
 
         centerline_length = float(
             payload.get('centerline_length')
@@ -451,8 +453,6 @@ def save_full_analysis(
         volume = float(payload.get('volume', 0.0))
         segments = payload.get('segments') or {}
 
-        # Every explicit "save" must create a brand-new record — uploading
-        # the same source file twice should leave two independent entries.
         cursor.execute(
             '''
             INSERT INTO tube_analysis
@@ -472,11 +472,17 @@ def save_full_analysis(
         conn.commit()
         new_id = cursor.lastrowid
         conn.close()
-        return int(new_id)
+        return int(new_id), None
+    except sqlite3.OperationalError as exc:
+        # 权限/只读/磁盘满等最常见错误，明确提示 db 路径。
+        logger.exception("save_full_analysis SQLite operational error")
+        return -1, (
+            f'数据库无法写入：{exc}. 路径: {db_path}. '
+            f'常见原因：安装目录只读、磁盘写保护、被杀软锁定。'
+        )
     except Exception as exc:
-        logger.error("save_full_analysis 失败: %s", exc)
-        logger.error(traceback.format_exc())
-        return -1
+        logger.exception("save_full_analysis 失败")
+        return -1, f'{type(exc).__name__}: {exc}'
 
 
 def get_full_analysis(tube_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | None:

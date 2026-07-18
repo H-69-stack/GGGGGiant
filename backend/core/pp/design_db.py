@@ -22,6 +22,24 @@ from config import PP_DESIGN_DB as DEFAULT_DB_PATH
 logger = logging.getLogger(__name__)
 
 
+_PP_DESIGN_COLUMNS = {
+    'display_name': 'TEXT',
+    'vehicle_spec': 'TEXT',
+    'tube_number': 'TEXT',
+    'pp_method': 'TEXT',
+    'source_tube_id': 'INTEGER',
+    'source_file_name': 'TEXT',
+    'source_file_path': 'TEXT',
+    'fitness': 'REAL',
+    'area_change_rate': 'TEXT',
+    'extension_ratio': 'TEXT',
+    'params_json': 'TEXT',
+    'centerline_perimeter_json': 'TEXT',
+    'raw_payload': 'BLOB',
+    'created_at': 'TEXT',
+}
+
+
 # 老项目 All_data 的所有参数（中文含义保持完全一致）。
 # 顺序影响下游 DataFrame 排版，故按老项目逐字保留。
 DESIGN_PARAM_META = [
@@ -65,6 +83,16 @@ def _ensure_dir() -> None:
     os.makedirs(os.path.dirname(DEFAULT_DB_PATH), exist_ok=True)
 
 
+def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(pp_design)")
+    existing = {row[1] for row in cursor.fetchall()}
+    for column, column_type in _PP_DESIGN_COLUMNS.items():
+        if column not in existing:
+            cursor.execute(f"ALTER TABLE pp_design ADD COLUMN {column} {column_type}")
+    conn.commit()
+
+
 def init_database(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     """初始化工艺设计数据库（不存在则创建）。"""
     _ensure_dir()
@@ -90,6 +118,7 @@ def init_database(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
         )
     ''')
     conn.commit()
+    _ensure_schema_columns(conn)
     return conn
 
 
@@ -231,11 +260,16 @@ def save_design(
         new_id = int(cursor.lastrowid)
         conn.close()
         logger.info("工艺设计已保存: id=%s, name=%s", new_id, display_name)
-        return new_id
+        return new_id, None
+    except sqlite3.OperationalError as exc:
+        logger.exception("save_design SQLite operational error")
+        return -1, (
+            f'数据库无法写入：{exc}. 路径: {db_path}. '
+            f'常见原因：安装目录只读、磁盘写保护、被杀软锁定。'
+        )
     except Exception as exc:
-        logger.error("save_design 失败: %s", exc)
-        logger.error(traceback.format_exc())
-        return -1
+        logger.exception("save_design 失败")
+        return -1, f'{type(exc).__name__}: {exc}'
 
 
 def list_designs(db_path: str = DEFAULT_DB_PATH) -> list:

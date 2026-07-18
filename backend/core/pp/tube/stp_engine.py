@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import time
 from typing import Callable, Optional
 
 import numpy as np
@@ -120,8 +121,18 @@ def analyze_stp_tube(
     progress_callback: Optional[Callable[[int, str], None]] = None,
     tessellation_tolerance: float = 0.3,
 ) -> dict:
+    t0 = time.monotonic()
+    try:
+        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    except OSError:
+        file_size_mb = -1.0
+    logger.info("analyze_stp_tube 开始: file=%s size=%.1fMB tol=%.3f",
+                file_path, file_size_mb, tessellation_tolerance)
+
     _progress(progress_callback, 2, "读取 STP 文件...")
     stl_path = _tessellate_step(file_path, tolerance=tessellation_tolerance)
+    logger.info("STP→STL tessellation 完成: stl=%s, +%.2fs",
+                bool(stl_path), time.monotonic() - t0)
     if stl_path is None:
         return {"error": "STP→STL 失败，请检查是否已安装 cadquery 或 OCP"}
 
@@ -136,6 +147,8 @@ def analyze_stp_tube(
         if "error" not in result:
             result["tessellation_tolerance"] = tessellation_tolerance
             result["source_format"] = "stp"
+        logger.info("analyze_stp_tube 完成: 总耗时 %.2fs error=%s",
+                    time.monotonic() - t0, result.get("error"))
         return result
     finally:
         try:

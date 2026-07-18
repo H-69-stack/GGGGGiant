@@ -1,4 +1,5 @@
 # 仅tp抽，根据需要判断是否需要增加普通抽
+# 2026-07-14 增加T0搜索范围,增加T0搜索步长为0.1
 import numpy as np
 import random
 from typing import Dict, Any, List
@@ -9,7 +10,9 @@ import math
 
 class OPT_TP:
 
-    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0,L4 = 500):
+    def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0,L4 = 500,
+                 weights=None):
+        self.weights = dict(weights) if isinstance(weights, dict) else {}
         """
         初始化工艺参数优化器
         参数:
@@ -33,6 +36,7 @@ class OPT_TP:
 
         # 提取已知参数
         self.D1 = 0  # 最大直径(扩口大径)
+        self.D2 = 0  # 素材直径
         self.D3 = 0  # 最小直径
         self.L4 = L4  # 直线段长度
         self.L = 0  # 成品管件总长度
@@ -203,7 +207,9 @@ class OPT_TP:
     def _calculate_fitness(self, individual: Dict[str, float]) -> float:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
-        T0,L1, L2 = 0, 0,0
+        T0 = round(individual['T0'], self.t_precision)
+        self.D2 = self.D3
+        L1, L2 = 0, 0
         self.L1 = L1
         L4 = self.L4  # 获取直线段长度
         L2 = max(0,self.L - L4)
@@ -211,13 +217,6 @@ class OPT_TP:
         #print(self.L,self.L1,self.L2,self.L4)
         # 确保L2 + L4  = L
 
-
-        if 'T0' in individual:
-            self.T0 = individual['T0']
-            T0 = self.T0
-        else:
-            T0 = round(self.T1 * self.D1 / D0, 1)
-            self.T0 = T0
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
@@ -227,8 +226,8 @@ class OPT_TP:
         max_up = 2
         max_penalty = 3  # 最大惩罚系数
 
-        # 各子项的权重 - 总和为1，理论上最低适应度为 1，最高为2
-        tp_extract_weight = 1
+        # 各子项的权重 - 默认总和为1（"仅TP抽"工艺只有 1 项，原默认 1.0）
+        tp_extract_weight = float(self.weights.get('tp_extract', 1))
 
         self.area_change_ratio1 = 0  # 初始化截面积变化率
         self.area_change_ratio2 = 0
@@ -242,7 +241,7 @@ class OPT_TP:
             self.area_change_ratio2 = (area_0 - area_2) / area_0
             fitness_tp = 0
             min_boundary = 0.2
-            max_boundary = 0.25  # 最大边界值50%
+            max_boundary = 0.5  # 最大边界值50%
             if min_boundary <= self.area_change_ratio2 <= max_boundary:
                 # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * tp_extract_weight)
@@ -273,10 +272,6 @@ class OPT_TP:
         if  T0 > 2 * self.T2:
             fitness -= max_penalty
             print('不满足壁厚约束')
-        TL1 = self.segments.get('TL1', 0)
-        if L1 > TL1:
-            fitness -= max_penalty
-            print('不满足扩口段壁厚要求')
 
         return fitness
 
@@ -286,19 +281,14 @@ class OPT_TP:
     def _calculate_fitness2(self, individual: Dict[str, float]) -> float:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
-        T0,L1, L2 = 0,0,0
+        T0 = round(individual['T0'], self.t_precision)
+        self.T0 = T0
+        self.D2 = self.D3
+        L1, L2 = 0, 0
         self.L1 = L1
         L4 = self.L4  # 获取直线段长度
         L2 = max(0, self.L - L4)
         self.L2 = L2
-        # 确保L2 + L4  = L
-
-        if 'T0' in individual:
-            self.T0 = individual['T0']
-            T0 = self.T0
-        else:
-            T0 = round(self.T1 * self.D1 / D0, 1)
-            self.T0 = T0
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.Ln = self.calculate_new_length(D0,T0,L0,D0,self.T3)
@@ -310,9 +300,9 @@ class OPT_TP:
         max_penalty = 3  # 最大惩罚系数
 
 
-        # 各子项的权重 - 总和为1，理论上最低适应度为 1，最高为2
-        pt_extract_weight = 1/2
-        tp_extract_weight = 1/2
+        # 各子项的权重 - 默认各 0.5（"普通抽+TP抽"工艺的 2 项）
+        pt_extract_weight = float(self.weights.get('pt_extract', 1/2))
+        tp_extract_weight = float(self.weights.get('tp_extract', 1/2))
 
         self.area_change_ratio1 = 0  # 初始化截面积变化率
         self.area_change_ratio2 = 0  # 初始化截面积变化率
@@ -326,7 +316,7 @@ class OPT_TP:
             print(self.area_change_ratio2)
             fitness_tp = 0
             min_boundary = 0.2
-            max_boundary = 0.25  # 最大边界值50%
+            max_boundary = 0.5  # 最大边界值50%
             if min_boundary <= self.area_change_ratio2 <= max_boundary:
                 # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * tp_extract_weight)
@@ -347,7 +337,7 @@ class OPT_TP:
             self.area_change_ratio1 = (area_0 - area_2) / area_0
             fitness_pt = 0
             min_boundary = 0.2
-            max_boundary = 0.25
+            max_boundary = 0.5
             if min_boundary <= self.area_change_ratio1 <= max_boundary:
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio1) * pt_extract_weight)
                 fitness_pt += TPCYHXS
@@ -377,10 +367,7 @@ class OPT_TP:
             fitness -= max_penalty
             # print(T0,self.T1,self.T2)
             print('不满足壁厚约束')
-        TL1 = self.segments.get('TL1', 0)
-        if L1 > TL1:
-            fitness -= max_penalty
-            print('不满足扩口段壁厚要求')
+
 
         return fitness
 
@@ -388,11 +375,11 @@ class OPT_TP:
 
     def _calculate_fitness_change(self, individual: Dict[str, float]) -> float:
         """计算个体适应度变化（用于人工更改参数后适应度计算）"""
-        return self._calculate_fitness(individual), self.T0, self.L1, self.L2,self.L0,self.area_change_ratio2
+        return self._calculate_fitness(individual), self.L1, self.L2,self.L0,self.area_change_ratio2
 
     def _calculate_fitness_change2(self, individual: Dict[str, float]) -> float:
         """计算个体适应度变化（用于人工更改参数后适应度计算）"""
-        return self._calculate_fitness2(individual), self.T0, self.Ln,self.L1, self.L2,self.L0, self.area_change_ratio1,self.area_change_ratio2
+        return self._calculate_fitness2(individual), self.T0,self.Ln,self.L1, self.L2,self.L0, self.area_change_ratio1,self.area_change_ratio2
 
 
     def _get_solution_description(self, index, fitness):
@@ -428,21 +415,24 @@ class OPT_TP:
 
         # 确定D0的搜索范围，取整数
         D0 = round(self.D1,self.d_precision)+1
+        min_T0 = round(self.T1, 1) + 0.1
+        max_T0 = 5.0
         all_solutions = []
-        individual = {'D0': D0}
-        # 计算适应度
-        fitness = self._calculate_fitness(individual)
-        # 保存当前方案
-        all_solutions.append((D0, fitness))
+        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+            T0 = round(float(T0), 1)
+            individual = {'D0': D0, 'T0': T0}
+            # 计算适应度
+            fitness = self._calculate_fitness(individual)
+            # 保存当前方案
+            all_solutions.append((D0, T0, fitness))
         # 按适应度从高到低排序
-        all_solutions.sort(key=lambda x: x[1], reverse=True)
+        all_solutions.sort(key=lambda x: x[2], reverse=True)
         # 构建最终结果
         results = []
-        for i, (D0, fitness) in enumerate(all_solutions):
+        for i, (D0, T0, fitness) in enumerate(all_solutions):
             # 使用当前D0重新计算所有参数
-            individual = {'D0': D0}
-            fitness, T0, L1, L2, L0, area_change_ratio2 = self._calculate_fitness_change(individual)
-
+            individual = {'D0': D0, 'T0': T0}
+            fitness,L1, L2, L0, area_change_ratio2 = self._calculate_fitness_change(individual)
             # 构建方案
             solution = {
                 # 方案名称
@@ -456,6 +446,7 @@ class OPT_TP:
 
                 # 工艺参数 - 固定为小数点后两位精度
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
+                'D2': round(self.D2, 2),  # 抽管段小径(已知)
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
 
                 'L1': round(L1, 2),  # 扩口段长度
@@ -485,6 +476,7 @@ class OPT_TP:
                 'T0': round(self.T1, self.t_precision),
                 'L0': 0,
                 'D1': round(self.D1, 2),
+                'D2': round(self.D2, 2),
                 'D3': round(self.D3, 2),
                 'L1': 0,
                 'L2': 0,
@@ -505,20 +497,24 @@ class OPT_TP:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
         # 确定D0的搜索范围，取整数
-        D0=self.D1
+        D0=round(self.D1,self.d_precision)+1
+        min_T0 = round(self.T1, 1) + 0.1
+        max_T0 = 5.0
         all_solutions = []
-        individual = {'D0': D0}
-        # 计算适应度
-        fitness = self._calculate_fitness2(individual)
-        # 保存当前方案
-        all_solutions.append((D0, fitness))
+        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+            T0 = round(float(T0), 1)
+            individual = {'D0': D0, 'T0': T0}
+            # 计算适应度
+            fitness = self._calculate_fitness2(individual)
+            # 保存当前方案
+            all_solutions.append((D0, T0, fitness))
         # 按适应度从高到低排序
-        all_solutions.sort(key=lambda x: x[1], reverse=True)
+        all_solutions.sort(key=lambda x: x[2], reverse=True)
         # 构建最终结果
         results = []
-        for i, (D0, fitness) in enumerate(all_solutions):
+        for i, (D0, T0, fitness) in enumerate(all_solutions):
             # 使用当前D0重新计算所有参数
-            individual = {'D0': D0}
+            individual = {'D0': D0, 'T0': T0}
             fitness, T0, Ln, L1, L2, L0, area_change_ratio1,area_change_ratio2 = self._calculate_fitness_change2(individual)
 
             # 构建方案
@@ -534,6 +530,7 @@ class OPT_TP:
 
                 # 工艺参数 - 固定为小数点后两位精度
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
+                'D2': round(self.D2, 2),
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
                 'Ln': round(self.Ln, 2),
                 'L1': round(L1, 2),  # 扩口段长度
@@ -562,6 +559,7 @@ class OPT_TP:
                 'T0': round(self.T1, self.t_precision),
                 'L0': 0,
                 'D1': round(self.D1, 2),
+                'D2': round(self.D2, 2),
                 'D3': round(self.D3, 2),
                 'L1': 0,
                 'L2': 0,
