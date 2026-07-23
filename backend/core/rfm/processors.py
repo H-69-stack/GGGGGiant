@@ -11,7 +11,44 @@ import io
 import numpy as np
 import trimesh
 from config import DATA_DIR
-from core.common.mesh_utils import mesh_to_step_bytes
+from core.common.cad_io import trimesh_to_step_bytes, rings_to_step_bspline_bytes
+
+
+def _mesh_or_nurbs_step(
+    mesh: "trimesh.Trimesh",
+    rings_3d,
+    *,
+    axial_subsample: int = 8,
+    angular_subsample: int = 2,
+    is_solid: bool = True,
+) -> bytes:
+    """Return CAD-loadable STEP bytes for ``mesh``.
+
+    Prefers a true NURBS build from aligned 3D rings — a few KB for a whole
+    revolved mold, continuous-curvature surfaces, opens in every CAD app.
+    Falls back to an OCP triangular B-rep (one ``TopoDS_Face`` per triangle),
+    which is also CAD-loadable but large for big meshes (~500 bytes/face).
+
+    Never returns a malformed POLYLOOP STEP: on total failure it raises
+    ``RuntimeError`` so the API surfaces a 500 instead of silently serving a
+    file no CAD application can parse.
+    """
+    if rings_3d:
+        try:
+            step_bytes = rings_to_step_bspline_bytes(
+                rings_3d,
+                axial_subsample=int(axial_subsample),
+                angular_subsample=int(angular_subsample),
+                is_solid=bool(is_solid),
+            )
+            if step_bytes:
+                return step_bytes
+        except Exception:
+            pass
+    step_bytes = trimesh_to_step_bytes(mesh)
+    if step_bytes is None:
+        raise RuntimeError("STEP 导出失败：OCP 不可用或构建失败")
+    return step_bytes
 
 
 # ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -638,9 +675,23 @@ class BellingProcessor:
         self.wall_thickness = 2.0      # mm
         self.length_allowance = 0.0    # mm
         self.resample_step_mm = 1.0    # axial sample spacing along revolve axis
-        self.revolve_segments = 128    # circumferential resolution
+        # Circumferential resolution — aligned with TPMoldProcessor (96) so the
+        # same class of revolved solid has consistent face counts, file sizes
+        # and build times across modules. 128 made RFM ~33% heavier than TP
+        # for no visible quality gain.
+        self.revolve_segments = 96
         self.mesh = None
         self.cavity_mesh = None
+        # 3D rings stashed by _build_revolved_mesh so the NURBS STEP exporter
+        # can build a true parametric B-rep (a few KB) instead of triangulating
+        # up to ~160k faces into an 80MB+ STEP. Each entry is an
+        # (n_angular, 3) array ordered along Z, aligned by polar angle.
+        self._last_rings_3d = None
+        self._mandrel_rings_3d = None
+        self._cavity_rings_3d = None
+        # NURBS STEP subsample factors (see ShapingProcessor).
+        self.step_axial_subsample = 8
+        self.step_angular_subsample = 2
 
     def set_session_data(self, centerline: np.ndarray, perimeter_data: list):
         self.centerline = centerline
@@ -709,10 +760,16 @@ class BellingProcessor:
 
         vertices, faces = [], []
         ring_starts = []
+        rings_3d = []
         for zi, ri in zip(z_grid, r_grid):
             ring_starts.append(len(vertices))
+            ring_pts = []
             for ct, st in zip(cos_t, sin_t):
-                vertices.append([ct * ri, st * ri, zi])
+                p = [ct * ri, st * ri, zi]
+                vertices.append(p)
+                ring_pts.append(p)
+            rings_3d.append(np.array(ring_pts, dtype=float))
+        self._last_rings_3d = rings_3d
 
         for k in range(len(ring_starts) - 1):
             a0 = ring_starts[k]
@@ -747,11 +804,13 @@ class BellingProcessor:
     def generate_model(self) -> trimesh.Trimesh:
         # 扩口芯轴按外径形状向内缩壁厚生成；扩口腔体保留原始外径轮廓。
         self.mesh = self._build_revolved_mesh(radius_offset=-float(self.wall_thickness or 0.0))
+        self._mandrel_rings_3d = self._last_rings_3d
         return self.mesh
 
     def generate_cavity_model(self) -> trimesh.Trimesh:
         """Generate 扩口腔体 from centerline length + outer perimeter data."""
         self.cavity_mesh = self._build_revolved_mesh(radius_offset=0.0, full_length=True)
+        self._cavity_rings_3d = self._last_rings_3d
         return self.cavity_mesh
 
     def export_stl(self, output_path=None):
@@ -764,16 +823,31 @@ class BellingProcessor:
         return output_path
 
     def get_step_bytes(self) -> bytes:
-        """Return the model as STEP file bytes."""
+        """Return the mandrel as CAD-loadable STEP bytes.
+
+        Builds a true NURBS solid from the revolve rings (a few KB) when OCP
+        is available; falls back to an OCP triangular B-rep otherwise. The
+        old POLYLOOP exporter produced files no CAD app could open.
+        """
         if self.mesh is None:
             raise ValueError("No mesh generated")
-        return mesh_to_step_bytes(self.mesh)
+        return _mesh_or_nurbs_step(
+            self.mesh, self._mandrel_rings_3d,
+            axial_subsample=self.step_axial_subsample,
+            angular_subsample=self.step_angular_subsample,
+            is_solid=True,
+        )
 
     def get_cavity_step_bytes(self) -> bytes:
-        """Return the cavity model as STEP file bytes."""
+        """Return the cavity model as CAD-loadable STEP bytes."""
         if self.cavity_mesh is None:
             raise ValueError("No cavity mesh generated")
-        return mesh_to_step_bytes(self.cavity_mesh)
+        return _mesh_or_nurbs_step(
+            self.cavity_mesh, self._cavity_rings_3d,
+            axial_subsample=self.step_axial_subsample,
+            angular_subsample=self.step_angular_subsample,
+            is_solid=True,
+        )
 
 
 # ─── Bending ─────────────────────────────────────────────────────────────────
@@ -888,7 +962,7 @@ class BendingProcessor:
     def get_step_bytes(self) -> bytes:
         if self.mesh is None:
             raise ValueError("No mesh generated")
-        return mesh_to_step_bytes(self.mesh)
+        return _mesh_or_nurbs_step(self.mesh, None, is_solid=True)
 
 
 # ─── Flattening ───────────────────────────────────────────────────────────────
@@ -1065,7 +1139,7 @@ class FlatteningProcessor:
     def get_step_bytes(self) -> bytes:
         if self.mesh is None:
             raise ValueError("No mesh generated")
-        return mesh_to_step_bytes(self.mesh)
+        return _mesh_or_nurbs_step(self.mesh, None, is_solid=True)
 
 
 # ─── Shaping ─────────────────────────────────────────────────────────────────
@@ -1739,10 +1813,10 @@ class ShapingProcessor:
         return output_path
 
     def get_step_bytes(self) -> bytes:
-        """Return outer mold as STEP bytes."""
+        """Return outer mold as CAD-loadable STEP bytes."""
         if self.mesh is None:
             raise ValueError("No mesh generated")
-        return mesh_to_step_bytes(self.mesh)
+        return _mesh_or_nurbs_step(self.mesh, None, is_solid=True)
 
     def export_inner_stl(self, output_path=None):
         if self.inner_mesh is None:
@@ -1754,30 +1828,22 @@ class ShapingProcessor:
         return output_path
 
     def get_inner_step_bytes(self) -> bytes:
-        """Return inner mold as STEP bytes.
+        """Return inner mold as CAD-loadable STEP bytes.
 
-        Prefers a true NURBS STEP built via OCP from the precise 3D rings —
+        Prefers a true NURBS solid built via OCP from the precise 3D rings —
         CAD software opens this as continuous-curvature parametric surfaces
-        with no facets and no orange-peel render artifacts. Falls back to
-        the legacy triangulated POLYLOOP STEP exporter when OCP is missing
-        or the NURBS build fails.
+        with no facets and no orange-peel render artifacts. Falls back to an
+        OCP triangular B-rep STEP (also CAD-loadable) when the NURBS build
+        fails or OCP is missing.
         """
         if self.inner_mesh is None:
             raise ValueError("No inner mold generated")
-        if self.inner_rings_3d:
-            try:
-                from core.common.cad_io import rings_to_step_bspline_bytes
-                step_bytes = rings_to_step_bspline_bytes(
-                    self.inner_rings_3d,
-                    axial_subsample=int(self.inner_step_axial_subsample),
-                    angular_subsample=int(self.inner_step_angular_subsample),
-                    is_ruled=False,
-                )
-                if step_bytes:
-                    return step_bytes
-            except Exception:
-                pass
-        return mesh_to_step_bytes(self.inner_mesh)
+        return _mesh_or_nurbs_step(
+            self.inner_mesh, self.inner_rings_3d,
+            axial_subsample=self.inner_step_axial_subsample,
+            angular_subsample=self.inner_step_angular_subsample,
+            is_solid=True,
+        )
 
 
 # ─── Factory ──────────────────────────────────────────────────────────────────

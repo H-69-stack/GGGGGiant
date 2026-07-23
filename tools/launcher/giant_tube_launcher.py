@@ -36,10 +36,19 @@ def main() -> None:
     runner = _find_runner(python_root)
     script = root / 'backend' / 'run_release.py'
     if runner is None or not script.is_file():
+        # Write the full diagnostic to a log file for support, but do NOT echo
+        # absolute install paths in the user-facing dialog — on dev/test
+        # machines that leaks the developer's install path.
+        try:
+            (root / 'install_error.log').write_text(
+                f'runner missing: {runner}\nscript: {script}\n', encoding='utf-8')
+        except OSError:
+            pass
         import ctypes
         ctypes.windll.user32.MessageBoxW(
             0,
-            f'安装不完整，未找到运行环境：\n{python_root}\n{script}',
+            '安装不完整：缺少运行环境或后端程序。\n请重新安装软件；如仍失败，请将安装目录下的 '
+            'install_error.log 发给供应商。',
             '自行车抽管软件',
             0x10,
         )

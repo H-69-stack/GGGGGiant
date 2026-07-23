@@ -17,6 +17,32 @@ Set-Location $Root
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+function Invoke-SmokeTest {
+  # Import every module the backend needs at runtime so a stale / missing
+  # dependency is caught NOW, not on the customer's first launch. Called in
+  # BOTH the fresh-venv path and the -SkipVenv reuse path — a reused portable
+  # Python that predates a new import (e.g. cadquery-ocp) would otherwise
+  # crash in the field with no clue back to the build.
+  param([string]$Python)
+  $smokePy = Join-Path $env:TEMP "gtapp_native_smoke.py"
+  Set-Content -Path $smokePy -Encoding UTF8 -Value @(
+    "import os, sys",
+    "os.add_dll_directory(os.path.join(os.path.dirname(sys.executable), 'Library', 'bin'))",
+    "import numpy; assert numpy.__version__=='1.26.4', numpy.__version__",
+    "import scipy, trimesh, shapely, cadquery, nlopt",
+    "from OCP.STEPControl import STEPControl_Reader",
+    "from cryptography.hazmat.primitives.asymmetric import ed25519",
+    "import xml.etree.ElementTree as _et; _et.fromstring('<a/>')",
+    "import flask, flask_socketio",
+    "print('smoke-test OK')"
+  )
+  $smokeOut = (& $Python $smokePy 2>&1 | Out-String)
+  if ($smokeOut -notmatch 'smoke-test OK') {
+    Write-Error "Smoke test failed (stale or missing deps): $smokeOut"
+  }
+  Write-Host "   $($smokeOut.Trim())" -ForegroundColor Green
+}
+
 function Get-IsccPath {
   $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -41,6 +67,12 @@ function Get-IsccPath {
 $AppVersion = (Get-Content "$Root\VERSION" -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
 if (-not $AppVersion) { $AppVersion = "0.0.0" }
 try { $GitCommit = (git rev-parse --short HEAD 2>$null).Trim() } catch { $GitCommit = "unknown" }
+
+# Capture the entire build log to dist/ so a failed 20-40 min run can be
+# diagnosed from more than the last stdout line.
+$LogPath = Join-Path $Root "dist\build_log_$AppVersion.txt"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Null
+Start-Transcript -Path $LogPath -Force | Out-Null
 
 $PkgName = "giant-tube-app-native"
 $Stage = Join-Path $Root "dist\$PkgName"
@@ -72,7 +104,15 @@ if (-not (Test-Path "$Root\frontend\dist\index.html")) {
 
 Write-Step "Staging directory: $Stage"
 if (-not $SkipVenv) {
-  if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
+  if (Test-Path $Stage) {
+    # Move the previous stage aside BEFORE rebuilding. A failed rebuild then
+    # leaves the last good stage recoverable at $Stage.old, and Move-Item
+    # fails on locked files — surfacing "stage in use" instead of nuking a
+    # stage some other process still has open.
+    $StageOld = "$Stage.old"
+    if (Test-Path $StageOld) { Remove-Item $StageOld -Recurse -Force -ErrorAction SilentlyContinue }
+    Move-Item $Stage $StageOld -Force
+  }
 }
 New-Item -ItemType Directory -Force -Path $Stage, "$Stage\backend", "$Stage\frontend\dist", "$Stage\license", "$Stage\tools" | Out-Null
 
@@ -84,6 +124,10 @@ $PortablePython = Join-Path $PythonDir "python.exe"
 
 if ($SkipVenv -and (Test-Path $PortablePython)) {
   Write-Step "Reusing existing portable Python at $PythonDir"
+  # Verify the reused venv still has every dep the current code expects.
+  # A stale portable Python (new imports added since the last build) would
+  # otherwise crash on the customer's first launch with no link back here.
+  Invoke-SmokeTest -Python $PortablePython
 } else {
   Write-Step "Building portable Python from $BasePythonDir (this may take 20-40 min on first run)..."
   if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
@@ -131,29 +175,13 @@ if ($SkipVenv -and (Test-Path $PortablePython)) {
   if ($LASTEXITCODE -ne 0) { Write-Error "pip install cadquery/nlopt failed" }
 
   Write-Step "Smoke test (importing critical modules)..."
-  $smokePy = Join-Path $env:TEMP "gtapp_native_smoke.py"
-  Set-Content -Path $smokePy -Encoding UTF8 -Value @(
-    "import os, sys",
-    "os.add_dll_directory(os.path.join(os.path.dirname(sys.executable), 'Library', 'bin'))",
-    "import numpy; assert numpy.__version__=='1.26.4', numpy.__version__",
-    "import scipy, trimesh, shapely, cadquery, nlopt",
-    "from OCP.STEPControl import STEPControl_Reader",
-    "from cryptography.hazmat.primitives.asymmetric import ed25519",
-    "import xml.etree.ElementTree as _et; _et.fromstring('<a/>')",
-    "import flask, flask_socketio",
-    "print('smoke-test OK')"
-  )
-  $smokeOut = (& $PortablePython $smokePy 2>&1 | Out-String)
-  if ($smokeOut -notmatch 'smoke-test OK') {
-    Write-Error "Smoke test failed: $smokeOut"
-  }
-  Write-Host "   $($smokeOut.Trim())" -ForegroundColor Green
+  Invoke-SmokeTest -Python $PortablePython
 }
 
 Write-Step "Copying backend..."
 # NOTE: /XF license.dat license.json — 交付给客户的安装包绝不能带任何许可证/激活数据，
 # 否则客户装完后会显示为其它客户的授权，或跳过激活页。
-robocopy "$Root\backend" "$Stage\backend" /E /XD data __pycache__ .pytest_cache /XF *.pyc license.dat license.json /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+robocopy "$Root\backend" "$Stage\backend" /E /XD data __pycache__ .pytest_cache dist build .tox .mypy_cache .git /XF *.pyc license.dat license.json /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
 if ($LASTEXITCODE -ge 8) { Write-Error "robocopy backend failed: exit $LASTEXITCODE" }
 
 # 双保险：确保 stage 中不残留任何 license/激活数据（防止本地测试文件被打包）
@@ -316,3 +344,37 @@ Write-Host "DONE. Output:" -ForegroundColor Green
 Write-Host "  Stage: $Stage"
 Write-Host "  Zip:   dist\$PkgName.zip"
 Write-Host "  Setup: dist\GiantTubeAppSetup_$AppVersion.exe (if ISCC ran)"
+
+# Manifest: map this build's exe -> git commit + contents, so testers can
+# tell which .exe corresponds to which code without installing it first.
+$manifest = Join-Path $Root "dist\manifest_$AppVersion.txt"
+$exePath = Join-Path $Root "dist\GiantTubeAppSetup_$AppVersion.exe"
+$mLines = @(
+  "GiantTubeApp build manifest",
+  "==========================",
+  "Version:     $AppVersion",
+  "Git commit:  $GitCommit",
+  "Built:       $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+)
+if (Test-Path $exePath) {
+  $sz = (Get-Item $exePath).Length
+  $mLines += "Setup exe:   dist\GiantTubeAppSetup_$AppVersion.exe"
+  $mLines += "Setup size:  $([math]::Round($sz/1MB,1)) MB"
+}
+if (Test-Path $Stage) {
+  $stageFiles = @(Get-ChildItem $Stage -Recurse -File -ErrorAction SilentlyContinue)
+  $stageBytes = ($stageFiles | Measure-Object Length -Sum).Sum
+  $mLines += "Stage:       $Stage"
+  $mLines += "Stage files: $($stageFiles.Count)"
+  $mLines += "Stage size:  $([math]::Round(($stageBytes/1MB),1)) MB"
+}
+$mLines | Set-Content $manifest -Encoding UTF8
+Write-Host "  Manifest: dist\manifest_$AppVersion.txt" -ForegroundColor Green
+
+# Successful build — safe to drop the previous stage we moved aside at the
+# top. (On failure this line is never reached, so $Stage.old survives for
+# recovery — that is the "build new, delete old only on success" guarantee.)
+$StageOld = "$Stage.old"
+if (Test-Path $StageOld) { Remove-Item $StageOld -Recurse -Force -ErrorAction SilentlyContinue }
+
+Stop-Transcript | Out-Null
