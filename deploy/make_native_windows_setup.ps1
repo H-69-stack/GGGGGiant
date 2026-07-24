@@ -188,11 +188,14 @@ Write-Step "Copying backend..."
 # future silent failure aborts the build instead of shipping a broken exe.
 $ErrorActionPreference = "Continue"
 try {
+  # Brief settle after the 16-min venv build so any lingering handle / FS
+  # state from the smoke-test python child is released before robocopy.
+  Start-Sleep -Seconds 2
   foreach ($attempt in 1..2) {
     robocopy "$Root\backend" "$Stage\backend" /E /XD data __pycache__ .pytest_cache dist build .tox .mypy_cache .git /XF *.pyc license.dat license.json /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
     $rcExit = $LASTEXITCODE
     $pyCount = @(Get-ChildItem "$Stage\backend" -Recurse -Filter *.py -File -ErrorAction SilentlyContinue).Count
-    Write-Host "   robocopy attempt $attempt: exit=$rcExit staged .py=$pyCount" -ForegroundColor Cyan
+    Write-Host "   robocopy attempt ${attempt}: exit=$rcExit staged .py=$pyCount" -ForegroundColor Cyan
     if ($rcExit -lt 8 -and $pyCount -ge 50) { break }
   }
 } finally {
