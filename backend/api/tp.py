@@ -409,52 +409,7 @@ def search():
 
 # ─── 3D Mold Generation (抽套模) ─────────────────────────────────────────────
 
-_tp_mold_sessions = {}  # session_id -> dict with mesh_bytes, step_bytes, viz_html
-
-
-def _mesh_to_plotly_html(mesh) -> str:
-    """Render a trimesh mesh as interactive Plotly HTML for iframe preview."""
-    import plotly.graph_objects as go
-
-    verts = np.asarray(mesh.vertices, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int32)
-
-    x = verts[:, 0]
-    y = verts[:, 1]
-    z = verts[:, 2]
-
-    fig = go.Figure()
-    fig.add_trace(go.Mesh3d(
-        x=x, y=y, z=z,
-        i=faces[:, 0], j=faces[:, 1], k=faces[:, 2],
-        color='#5B8DEE',
-        opacity=0.85,
-        flatshading=True,
-        lighting=dict(
-            ambient=0.5,
-            diffuse=0.8,
-            specular=0.3,
-        ),
-        lightposition=dict(x=0, y=0, z=10),
-    ))
-
-    # Auto-scale camera
-    fig.update_layout(
-        margin=dict(l=0, r=0, b=0, t=30),
-        scene=dict(
-            aspectmode='data',
-            camera=dict(eye=dict(x=1.5, y=1.5, z=1.5)),
-            xaxis_title='X (mm)',
-            yaxis_title='Y (mm)',
-            zaxis_title='Z (mm)',
-        ),
-        height=500,
-        title=dict(
-            text='抽套模3D预览<br><sub>拖拽旋转 · 滚轮缩放</sub>',
-            font=dict(size=14),
-        ),
-    )
-    return fig.to_html(full_html=False, include_plotlyjs='cdn')
+_tp_mold_sessions = {}  # session_id -> dict with step_path, stl_path, vertices, faces
 
 
 @tp_bp.route('/generate-mold', methods=['POST'])
@@ -528,9 +483,6 @@ def generate_mold():
 
         mesh = proc.generate_model()
 
-        # Generate preview HTML
-        viz_html = _mesh_to_plotly_html(mesh)
-
         # Generate files
         stl_bytes = proc.get_stl_bytes()
         step_bytes = proc.get_step_bytes()
@@ -549,7 +501,6 @@ def generate_mold():
         _tp_mold_sessions[session_id] = {
             'step_path': step_path,
             'stl_path': stl_path,
-            'viz_html': viz_html,
             'vertices': len(mesh.vertices),
             'faces': len(mesh.faces),
         }
@@ -559,7 +510,6 @@ def generate_mold():
             'session_id': session_id,
             'vertices': len(mesh.vertices),
             'faces': len(mesh.faces),
-            'viz_html': viz_html,
             'step_download_url': f'/api/tp/download-mold/{session_id}',
             'stl_download_url': f'/api/tp/download-mold/{session_id}?format=stl',
         })

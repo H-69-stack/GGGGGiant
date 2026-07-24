@@ -103,8 +103,8 @@
           <el-button type="primary" :loading="loadingViz3d" @click="generateMold">
             生成套模
           </el-button>
-          <div v-if="moldVizHtml" class="viz3d-container" style="margin-top:12px;">
-            <iframe :srcdoc="moldVizHtml" class="viz3d-frame" sandbox="allow-scripts allow-same-origin" />
+          <div v-if="moldPreviewUrl" class="viz3d-container" style="margin-top:12px;">
+            <StlViewer :url="moldPreviewUrl" :key="moldSessionId" height="500" color="#5B8DEE" />
           </div>
           <div v-if="moldSessionId" style="margin-top:8px; display:flex; gap:8px;">
             <el-button type="success" size="small" :loading="loadingMoldDownload" @click="downloadMold('step')">
@@ -168,6 +168,7 @@ import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
 import { saveBlob } from '@/utils/download'
+import StlViewer from '@/components/StlViewer.vue'
 
 const allMoldsMap = ref({})
 const allMolds = ref([])
@@ -196,7 +197,7 @@ const loadingSave = ref(false)
 const loadingExport = ref(false)
 const viz3dHtml = ref('')
 const loadingViz3d = ref(false)
-const moldVizHtml = ref('')
+const moldPreviewUrl = ref('')
 const moldSessionId = ref('')
 
 function applyProfileResponse(data) {
@@ -217,7 +218,7 @@ function applyProfileResponse(data) {
     if (data.session_id) sessionId.value = data.session_id
     // Reset 3D preview when new profile is loaded
     viz3dHtml.value = ''
-    moldVizHtml.value = ''
+    moldPreviewUrl.value = ''
     moldSessionId.value = ''
     return true
   }
@@ -264,7 +265,7 @@ async function generateMold() {
       D_diam: profileMeta.value.D_diam,
     })
     if (res.data.success) {
-      moldVizHtml.value = res.data.viz_html
+      moldPreviewUrl.value = res.data.stl_download_url
       moldSessionId.value = res.data.session_id
       ElMessage.success(`套模已生成：${res.data.vertices}顶点 ${res.data.faces}面`)
     } else {
@@ -384,7 +385,7 @@ async function handleLoad() {
         profileReady.value = false
         profileData.value = []
         viz3dHtml.value = ''
-        moldVizHtml.value = ''
+        moldPreviewUrl.value = ''
         moldSessionId.value = ''
       }
       ElMessage.success('管件参数加载成功')
