@@ -181,8 +181,27 @@ if ($SkipVenv -and (Test-Path $PortablePython)) {
 Write-Step "Copying backend..."
 # NOTE: /XF license.dat license.json — 交付给客户的安装包绝不能带任何许可证/激活数据，
 # 否则客户装完后会显示为其它客户的授权，或跳过激活页。
-robocopy "$Root\backend" "$Stage\backend" /E /XD data __pycache__ .pytest_cache dist build .tox .mypy_cache .git /XF *.pyc license.dat license.json /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
-if ($LASTEXITCODE -ge 8) { Write-Error "robocopy backend failed: exit $LASTEXITCODE" }
+# robocopy writes its summary to stderr; under $ErrorActionPreference=Stop that
+# can abort the copy mid-way and leave the stage with NO backend source — a
+# silently broken installer (the 2.0.1.2.0724 build shipped an empty backend
+# this way). Run it under Continue, retry once, and VERIFY the .py count so a
+# future silent failure aborts the build instead of shipping a broken exe.
+$ErrorActionPreference = "Continue"
+try {
+  foreach ($attempt in 1..2) {
+    robocopy "$Root\backend" "$Stage\backend" /E /XD data __pycache__ .pytest_cache dist build .tox .mypy_cache .git /XF *.pyc license.dat license.json /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+    $rcExit = $LASTEXITCODE
+    $pyCount = @(Get-ChildItem "$Stage\backend" -Recurse -Filter *.py -File -ErrorAction SilentlyContinue).Count
+    Write-Host "   robocopy attempt $attempt: exit=$rcExit staged .py=$pyCount" -ForegroundColor Cyan
+    if ($rcExit -lt 8 -and $pyCount -ge 50) { break }
+  }
+} finally {
+  $ErrorActionPreference = "Stop"
+}
+if ($rcExit -ge 8) { Write-Error "robocopy backend failed: exit $rcExit" }
+if ($pyCount -lt 50) {
+  Write-Error "robocopy backend copied only $pyCount .py files (expected 50+). Stage backend is empty — installer would ship with NO backend code. Aborting."
+}
 
 # 双保险：确保 stage 中不残留任何 license/激活数据（防止本地测试文件被打包）
 Remove-Item "$Stage\backend\static\license.dat" -Force -ErrorAction SilentlyContinue
@@ -246,13 +265,14 @@ Copy-Item "$Root\deploy\windows\assets\app_icon.png" (Join-Path $iconDir "app_ic
 $env:PYTHONNOUSERSITE = "1"
 # 用临时抑制 ErrorAction 的方式跑 pip：pip 的诊断 WARNING 会走 stderr，
 # 而 PowerShell 严格模式会把 native stderr 视作错误。这里显式忽略退出码之外的所有噪音。
-$prevEA = $ErrorActionPreference
+# 直接显式 Stop 恢复（不保存 $prevEA）—— 之前 $prevEA 在某些上下文为 $null，
+# 赋值回 EAP 会抛 ArgumentTransformationMetadataException（见 build_log）。
 $ErrorActionPreference = "Continue"
 try {
   $pipLog = & $PortablePython -m pip install --upgrade --target "$PythonDir\Lib\site-packages" pyinstaller 2>&1 | Out-String
   $pipExit = $LASTEXITCODE
 } finally {
-  $ErrorActionPreference = $prevEA
+  $ErrorActionPreference = "Stop"
 }
 if ($pipExit -ne 0 -and -not (Test-Path "$PythonDir\Lib\site-packages\PyInstaller")) {
   Write-Host $pipLog
