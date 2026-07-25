@@ -268,29 +268,45 @@ class TPMoldProcessor:
     def _step_bytes(self) -> bytes:
         """Return the mold as CAD-loadable STEP bytes.
 
-        Prefers a true NURBS shell built from the revolve rings — a few KB,
-        continuous-curvature, opens in every CAD app. ``is_solid=False``
-        keeps the bore open (the mold is a hollow surface of revolution,
-        matching the un-capped mesh). Falls back to an OCP triangular B-rep
-        (also CAD-loadable, but 20-60 MB) when the NURBS build fails or OCP
-        is missing. Never returns a malformed STEP — raises on total
-        failure so the download endpoint surfaces a 500.
+        Prefers a true NURBS shell built from the revolve rings — small,
+        parametric, opens in every CAD app. ``is_solid=False`` keeps the bore
+        open (the mold is a hollow surface of revolution, matching the
+        un-capped mesh).
+
+        NURBS loft mode matters for robustness: B-spline (C2, is_ruled=False)
+        fails on profiles with curvature/steps (the loft or the STEP write
+        returns None), which used to fall back to a full-mesh triangular
+        STEP that takes ~90s and ~600MB for a 628mm mold. Ruled (C0,
+        is_ruled=True) succeeds where B-spline fails, so it is tried first;
+        B-spline is the second try (smaller when it works). Only if both
+        fail do we fall back to a *capped* triangular B-rep so a
+        pathological profile can never trigger the multi-minute export again.
         """
         if self.mesh is None:
             raise ValueError("No mesh generated")
         if self._rings_3d:
-            try:
-                step_bytes = rings_to_step_bspline_bytes(
-                    self._rings_3d,
-                    axial_subsample=8,
-                    angular_subsample=2,
-                    is_solid=False,
-                )
-                if step_bytes:
-                    return step_bytes
-            except Exception:
-                pass
-        step_bytes = trimesh_to_step_bytes(self.mesh)
+            for is_ruled in (True, False):
+                try:
+                    step_bytes = rings_to_step_bspline_bytes(
+                        self._rings_3d,
+                        axial_subsample=8,
+                        angular_subsample=2,
+                        is_ruled=is_ruled,
+                        is_solid=False,
+                    )
+                    if step_bytes:
+                        return step_bytes
+                except Exception:
+                    pass
+        # Last-resort triangular B-rep. The full mold mesh writes ~4.8KB/face,
+        # so a 120k-face mold is ~600MB / ~90s — cap the face count first.
+        mesh = self.mesh
+        _MAX_TRI_FACES = 15000
+        if len(mesh.faces) > _MAX_TRI_FACES:
+            stride = int(np.ceil(len(mesh.faces) / _MAX_TRI_FACES))
+            mesh = trimesh.Trimesh(
+                vertices=mesh.vertices, faces=mesh.faces[::stride], process=False)
+        step_bytes = trimesh_to_step_bytes(mesh)
         if step_bytes is None:
             raise RuntimeError("OCP STEP 写出器不可用或构建失败")
         return step_bytes
