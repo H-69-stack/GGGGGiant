@@ -2,7 +2,7 @@
   <div class="login-container">
     <div class="login-card">
       <h1 class="login-title">{{ APP_NAME }}</h1>
-      <p class="login-subtitle">版本：{{ APP_VERSION }}</p>
+      <p class="login-subtitle">版本：{{ buildVersion }}</p>
 
       <el-form :model="form" :rules="rules" ref="formRef" @submit.prevent="handleLogin">
         <el-form-item prop="id">
@@ -53,16 +53,27 @@
 </template>
 
 <script setup>
-import { ref, reactive } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { APP_NAME, APP_VERSION } from '../config/brand'
 import { ElMessage } from 'element-plus'
+import axios from 'axios'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const formRef = ref(null)
 const loading = ref(false)
+const buildVersion = ref(APP_VERSION)
+
+onMounted(async () => {
+  // brand.js hardcodes a version that drifts from the real build; fetch the
+  // running backend's build_info so the login page shows the true version.
+  try {
+    const res = await axios.get('/api/version')
+    if (res.data?.version) buildVersion.value = res.data.version
+  } catch { /* pre-login, best-effort — fall back to APP_VERSION */ }
+})
 
 const form = reactive({
   id: '',

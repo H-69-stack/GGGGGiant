@@ -155,6 +155,19 @@ def create_app():
     app.register_blueprint(rfm_bp, url_prefix='/api/rfm')
     app.register_blueprint(rotation_bp, url_prefix='/api/rotation')
 
+    @app.route('/api/version')
+    def _api_version():
+        # Public (no auth): the login page shows the real build version before
+        # the user authenticates. brand.js used to hardcode '2.0.0.8' so every
+        # build mis-reported its version.
+        from core.common import build_info
+        return jsonify({
+            'version': build_info.get_version(),
+            'channel': build_info.BUILD_CHANNEL,
+            'commit': build_info.GIT_COMMIT,
+            'release': build_info.is_release(),
+        })
+
     _register_frontend_routes(app)
     _print_startup_banner()
     return app
