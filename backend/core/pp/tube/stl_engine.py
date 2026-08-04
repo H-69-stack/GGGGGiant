@@ -396,8 +396,20 @@ def _filter_outlier_sections(raw: List[dict]) -> List[dict]:
 def _build_centerline_from_centroids(
     raw_sections: List[dict],
 ) -> Tuple[np.ndarray, List[dict]]:
-    """Take the per-slice centroids (rotated coordinates) and return a clean
-    centerline together with the (already filtered) source sections.
+    """Build a clean centerline from the per-slice centroids.
+
+    Strategy:
+      1.  Each primary section contributes its ``centroid_2d`` (cx, cy) in
+          the *rotated* (PCA-aligned) frame and its ``z``.
+      2.  The (cx, cy) at the very ends is unreliable when the end face is
+          chamfered, bevelled, or flanged — its shoelace centroid drifts
+          away from the geometric rotation axis. We snap the head/tail
+          centroid offsets to the *stable core* mean (the middle 50% of
+          slices) so the centerline endpoints land on the symmetry axis
+          instead of the drifted local centroid.
+      3.  The middle section keeps the original (cx, cy) — that is what
+          captures a real bend in the tube.
+      4.  Finally Savitzky–Golay smooth to denoise.
     """
     raw_sections = _filter_outlier_sections(raw_sections)
     if len(raw_sections) < 4:
@@ -407,6 +419,33 @@ def _build_centerline_from_centroids(
         [[r["centroid_2d"][0], r["centroid_2d"][1], r["z"]] for r in raw_sections],
         dtype=float,
     )
+    n = len(centroids)
+
+    # Head/tail trim window: drop the first/last 10% of slices on each side
+    # (a flanged/chamfered end can span the last 30–50 mm of a 600 mm tube)
+    # and snap (cx, cy) there to the stable core mean. The z coordinate
+    # is preserved — the end *is* at that z, only its lateral offset is
+    # being corrected.
+    trim_frac = 0.10
+    trim_head = max(5, int(n * trim_frac))
+    trim_tail = max(5, int(n * trim_frac))
+    core_start = trim_head
+    core_end = n - trim_tail
+    if core_end <= core_start + 2:
+        # too short to form a core — fall back to using everything
+        core_start = n // 4
+        core_end = 3 * n // 4
+        trim_head = core_start
+        trim_tail = n - core_end
+
+    cx_core = float(np.mean(centroids[core_start:core_end, 0]))
+    cy_core = float(np.mean(centroids[core_start:core_end, 1]))
+
+    centroids[:trim_head, 0] = cx_core
+    centroids[:trim_head, 1] = cy_core
+    centroids[core_end:, 0] = cx_core
+    centroids[core_end:, 1] = cy_core
+
     centroids = trim_and_extrapolate_centerline(centroids, trim=10, n_fit=5)
     centroids = smooth_centerline_savgol(centroids, window=11, poly=3)
     return centroids, raw_sections
