@@ -63,8 +63,11 @@ def _tp_params_from_design(design: dict) -> list[dict]:
             return default
 
     vehicle = str(params.get('车种规格') or design.get('vehicle_spec') or '/')
+    dn = f('Dn')
+    d0 = f('D0')
+    t_d = dn if dn != 0 else d0
     mapped = [
-        {'参数': 'T_D', '值': f('D0')},
+        {'参数': 'T_D', '值': t_d},
         {'参数': 'T1', '值': f('T1')},
         {'参数': 'T2', '值': f('T2')},
         {'参数': 'T3', '值': f('T3')},

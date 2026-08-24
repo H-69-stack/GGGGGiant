@@ -140,22 +140,13 @@ class OPT_TP:
 
     def _calculate_material_length(self, D0, T0) -> float:
         """计算素材长度，考虑加工余量"""
-        # 基于体积守恒原则计算素材长度
-
-        # 1. 计算素材的截面积（空心圆柱体的截面）
         material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
-
-        # 2. 如果截面积为0或者体积为0，直接报错
         if material_cross_section_area <= 0:
             raise ValueError(
                 f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
-
         if self.tube_volume <= 0:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
-
-        # 3. 基于体积不变原则计算理论长度
-        # 体积 = 截面积 × 长度
         material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
         L0 = material_theoretical_length
 
@@ -282,6 +273,8 @@ class OPT_TP:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
         T0 = round(individual['T0'], self.t_precision)
+        Dn = self.D1
+        self.Dn = Dn
         self.T0 = T0
         self.D2 = self.D3
         L1, L2 = 0, 0
@@ -291,7 +284,7 @@ class OPT_TP:
         self.L2 = L2
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
-        self.Ln = self.calculate_new_length(D0,T0,L0,D0,self.T3)
+        self.Ln = self.calculate_new_length(D0,T0,L0,self.Dn,self.T3)
         self.L0 = L0
 
         # 适应度分数初始化为0
@@ -306,50 +299,82 @@ class OPT_TP:
 
         self.area_change_ratio1 = 0  # 初始化截面积变化率
         self.area_change_ratio2 = 0  # 初始化截面积变化率
+        self.area_change_ratio3 = 0  # 初始化截面积变化率
+        self.area_change_ratio4 = 0  # 初始化截面积变化率
 
         #TP抽优化度
         if L2 > 0 and D0 > self.D3:
-            area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - self.T3) ** 2)  # 素材初始截面积
+            area_0 = np.pi * ((self.Dn / 2) ** 2 - ((self.Dn / 2) - self.T3) ** 2)  # 素材初始截面积
             TT2 = self.T2
             area_2 = np.pi * ((self.D3 / 2) ** 2 - ((self.D3 / 2) - TT2) ** 2)  # TP抽段截面积
-            self.area_change_ratio2 = (area_0 - area_2) / area_0
-            print(self.area_change_ratio2)
+            self.area_change_ratio4 = (area_0 - area_2) / area_0
+            #print(self.area_change_ratio2)
             fitness_tp = 0
             min_boundary = 0.2
             max_boundary = 0.5  # 最大边界值50%
-            if min_boundary <= self.area_change_ratio2 <= max_boundary:
-                # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
-                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * tp_extract_weight)
+            if min_boundary <= self.area_change_ratio4 <= max_boundary:
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio4) * tp_extract_weight)
                 fitness_tp += TPCYHXS
-            elif self.area_change_ratio2 < min_boundary:
-                penalty_factor = (min_boundary - self.area_change_ratio2) / min_boundary  # 归一化惩罚因子
+            elif self.area_change_ratio4 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio4) / min_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
                 fitness_tp += - penalty
-            elif self.area_change_ratio2 > max_boundary:
-                penalty_factor = (self.area_change_ratio2 - max_boundary) / max_boundary  # 归一化惩罚因子
+            elif self.area_change_ratio4 > max_boundary:
+                penalty_factor = (self.area_change_ratio4 - max_boundary) / max_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
                 fitness_tp += - penalty
             fitness += fitness_tp
 
-        if L2 > 0 and D0 > self.D3:
+        if L2 > 0 and D0 > self.Dn:
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # 素材初始截面积
-            area_2 = np.pi * ((D0/2)**2 - ((D0/2) - self.T3)**2)  # TP抽段初始截面积
+            area_2 = np.pi * ((self.Dn/2)**2 - ((self.Dn/2) - self.T1)**2)  # pt抽段初始截面积
+            area_3 = np.pi * ((self.Dn/2)**2 - ((self.Dn/2) - self.T2)**2)  # pt抽段初始截面积
+            area_4 = np.pi * ((self.Dn/2)**2 - ((self.Dn/2) - self.T3)**2)  # pt抽段初始截面积
             self.area_change_ratio1 = (area_0 - area_2) / area_0
-            fitness_pt = 0
+            self.area_change_ratio2 = (area_0 - area_3) / area_0
+            self.area_change_ratio3 = (area_0 - area_4) / area_0
+            fitness_pt1 = 0
+            fitness_pt2 = 0
+            fitness_pt3 = 0
             min_boundary = 0.2
             max_boundary = 0.5
             if min_boundary <= self.area_change_ratio1 <= max_boundary:
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio1) * pt_extract_weight)
-                fitness_pt += TPCYHXS
+                fitness_pt1 += TPCYHXS
             elif self.area_change_ratio1 < min_boundary:
                 penalty_factor = (min_boundary - self.area_change_ratio1) / min_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
-                fitness_pt += - penalty
+                fitness_pt1 += - penalty
             elif self.area_change_ratio1 > max_boundary:
                 penalty_factor = (self.area_change_ratio1 - max_boundary) / max_boundary  # 归一化惩罚因子
                 penalty = 5 * penalty_factor
-                fitness_pt += - penalty
-            fitness += fitness_pt
+                fitness_pt1 += - penalty
+
+            if min_boundary <= self.area_change_ratio2 <= max_boundary:
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio2) * pt_extract_weight)
+                fitness_pt2 += TPCYHXS
+            elif self.area_change_ratio2 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio2) / min_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt2 += - penalty
+            elif self.area_change_ratio2 > max_boundary:
+                penalty_factor = (self.area_change_ratio2 - max_boundary) / max_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt2 += - penalty
+
+            if min_boundary <= self.area_change_ratio3 <= max_boundary:
+                TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio3) * pt_extract_weight)
+                fitness_pt3 += TPCYHXS
+            elif self.area_change_ratio3 < min_boundary:
+                penalty_factor = (min_boundary - self.area_change_ratio3) / min_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt3 += - penalty
+            elif self.area_change_ratio3 > max_boundary:
+                penalty_factor = (self.area_change_ratio3 - max_boundary) / max_boundary  # 归一化惩罚因子
+                penalty = 5 * penalty_factor
+                fitness_pt3 += - penalty
+
+            fitness += (fitness_pt1/3 + fitness_pt2/3 + fitness_pt3/3)
 
         # 惩罚项：工艺参数超出合理范围
         penalty = 0
@@ -366,7 +391,7 @@ class OPT_TP:
         if T0 > 2 * self.T2:
             fitness -= max_penalty
             # print(T0,self.T1,self.T2)
-            print('不满足壁厚约束')
+            #print('不满足壁厚约束')
 
 
         return fitness
@@ -379,7 +404,7 @@ class OPT_TP:
 
     def _calculate_fitness_change2(self, individual: Dict[str, float]) -> float:
         """计算个体适应度变化（用于人工更改参数后适应度计算）"""
-        return self._calculate_fitness2(individual), self.T0,self.Ln,self.L1, self.L2,self.L0, self.area_change_ratio1,self.area_change_ratio2
+        return self._calculate_fitness2(individual), self.T0,self.Ln,self.L1,self.L2,self.L0, self.area_change_ratio1,self.area_change_ratio2,self.area_change_ratio3,self.area_change_ratio4
 
 
     def _get_solution_description(self, index, fitness):
@@ -496,26 +521,32 @@ class OPT_TP:
         if self.D1 <= self.D3:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
+        self.Dn = self.D1
         # 确定D0的搜索范围，取整数
-        D0=round(self.D1,self.d_precision)+1
+        min_D0 = int(self.Dn) + 1
+        max_D0 = 150
         min_T0 = round(self.T1, 1) + 0.1
         max_T0 = 5.0
         all_solutions = []
-        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
-            T0 = round(float(T0), 1)
-            individual = {'D0': D0, 'T0': T0}
-            # 计算适应度
-            fitness = self._calculate_fitness2(individual)
-            # 保存当前方案
-            all_solutions.append((D0, T0, fitness))
-        # 按适应度从高到低排序
+        for D0 in range(min_D0, max_D0 + 1):
+            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+                T0 = round(float(T0), 1)
+                individual = {'D0': D0, 'T0': T0}
+                # 计算适应度
+                fitness = self._calculate_fitness2(individual)
+                # 保存当前方案
+                all_solutions.append((D0, T0, fitness))
+                # 按适应度从高到低排序
         all_solutions.sort(key=lambda x: x[2], reverse=True)
+
+        # 提取前三个最佳方案
+        top_solutions = all_solutions[:3]
+        results=[]
         # 构建最终结果
-        results = []
-        for i, (D0, T0, fitness) in enumerate(all_solutions):
+        for i, (D0, T0, fitness) in enumerate(top_solutions):
             # 使用当前D0重新计算所有参数
             individual = {'D0': D0, 'T0': T0}
-            fitness, T0, Ln, L1, L2, L0, area_change_ratio1,area_change_ratio2 = self._calculate_fitness_change2(individual)
+            fitness, T0, Ln, L1, L2, L0, area_change_ratio1,area_change_ratio2,area_change_ratio3,area_change_ratio4 = self._calculate_fitness_change2(individual)
 
             # 构建方案
             solution = {
@@ -529,10 +560,11 @@ class OPT_TP:
                 'L0': round(L0, self.l_precision),  # 素材长度
 
                 # 工艺参数 - 固定为小数点后两位精度
+                'Dn': round(self.Dn, 2),
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
                 'D2': round(self.D2, 2),
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
-                'Ln': round(self.Ln, 2),
+                'Ln': round(Ln, 2),
                 'L1': round(L1, 2),  # 扩口段长度
                 'L2': round(L2, 2),  # tp抽段长度
                 'L4': round(self.L4, 2),
@@ -544,6 +576,8 @@ class OPT_TP:
                 'area_change_rate': {
                     'area_change1': round(area_change_ratio1 * 100, 2),
                     'area_change2': round(area_change_ratio2 * 100, 2),
+                    'area_change3': round(area_change_ratio3 * 100, 2),
+                    'area_change4': round(area_change_ratio4 * 100, 2),
                 },
                 'is_feasible': False
             }
@@ -558,9 +592,11 @@ class OPT_TP:
                 'D0': round((self.D1 + self.D3) / 2, self.d_precision),
                 'T0': round(self.T1, self.t_precision),
                 'L0': 0,
+                'Dn': 0,
                 'D1': round(self.D1, 2),
                 'D2': round(self.D2, 2),
                 'D3': round(self.D3, 2),
+                'Ln': 0,
                 'L1': 0,
                 'L2': 0,
                 'L4': 0,
@@ -570,7 +606,9 @@ class OPT_TP:
                 'fitness': 0,
                 'area_change_rate': {
                     'area_change1': 0,
-                    'area_change2': 0
+                    'area_change2': 0,
+                    'area_change3': 0,
+                    'area_change4': 0,
                 },
                 'is_feasible': False
             }

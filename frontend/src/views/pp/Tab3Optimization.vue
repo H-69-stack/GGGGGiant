@@ -400,6 +400,48 @@
           />
         </div>
 
+        <!-- 修改后壁厚截面积变化率验算（Dn、Ln 有效时可开关） -->
+        <div v-if="showAreaCheckSection" class="wt-area-checks">
+          <div class="wt-area-checks-header">
+            <h3 class="block-title">修改后壁厚截面积变化率验算</h3>
+            <div class="wt-area-check-toggle">
+              <span class="meta-label">启用验算</span>
+              <el-switch
+                v-model="modifiedWtAreaCheckEnabled"
+                :loading="areaCheckToggleLoading"
+                @change="onModifiedWtAreaCheckToggle"
+              />
+            </div>
+          </div>
+          <template v-if="modifiedWtAreaCheckEnabled">
+          <div class="wt-hint">
+            原截面积按素材 D0={{ areaCheckBase.d0 }} mm、T0={{ areaCheckBase.t0 }} mm 计算；
+            修改后各档按 Dn={{ areaCheckBase.dn }} mm、Ln={{ areaCheckBase.ln }} mm 与修改后壁厚 T1/T2/T3 计算（理想 20% ~ 50%）。
+          </div>
+          <template v-if="modifiedWtAreaChecks.length">
+            <el-alert
+              v-for="(item, idx) in modifiedWtAreaChecks"
+              :key="item.key || idx"
+              :type="evalType(item.level)"
+              :title="item.text"
+              :closable="false"
+              show-icon
+              size="small"
+              style="margin-top: 6px"
+            />
+          </template>
+          <el-alert
+            v-else
+            type="info"
+            title="验算数据加载中，请稍候或点击「刷新表格」"
+            :closable="false"
+            show-icon
+            size="small"
+            style="margin-top: 6px"
+          />
+          </template>
+        </div>
+
         <!-- 总参数表 All_data (30 项) -->
         <h3 class="block-title" style="margin-top: 16px">总参数表（All_data）</h3>
         <div class="wt-hint">所有参数均可编辑；保存设计时以此表的最终值为准。</div>
@@ -823,8 +865,11 @@ function buildWeightsPayload() {
 const saving = ref(false)
 const previewing = ref(false)
 const taperThick = ref(false)
+const modifiedWtAreaCheckEnabled = ref(true)
+const areaCheckToggleLoading = ref(false)
 const previewSections = ref([])
 const modifiedWtData = ref([])
+const previewSegments2 = ref({})
 const allDataRows = ref([])
 const wtPage = ref(1)
 const wtPageSize = ref(100)
@@ -839,6 +884,86 @@ const recommendedMethod = ref('')
 const modifiedWtView = computed(() => {
   const start = (wtPage.value - 1) * wtPageSize.value
   return modifiedWtData.value.slice(start, start + wtPageSize.value)
+})
+
+function allDataNum(key, fallback = 0) {
+  const row = allDataRows.value.find(r => r['参数'] === key)
+  const v = row?.['值']
+  if (v === '' || v == null) return fallback
+  const n = Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function ringCrossSectionArea(d, t) {
+  if (d <= 0 || t <= 0) return 0
+  const r = d / 2
+  return Math.PI * (r * r - Math.max(r - t, 0) ** 2)
+}
+
+function resolveSolutionParam(key, sol = {}) {
+  const fromAll = allDataNum(key, NaN)
+  if (Number.isFinite(fromAll) && fromAll > 0) return fromAll
+  const fromSol = Number(sol[key])
+  return Number.isFinite(fromSol) && fromSol > 0 ? fromSol : 0
+}
+
+const areaCheckContext = computed(() => {
+  const sol = selectedSolution.value || {}
+  const dn = resolveSolutionParam('Dn', sol)
+  const ln = resolveSolutionParam('Ln', sol)
+  return { dn, ln, ready: dn > 0 && ln > 0 }
+})
+
+const showAreaCheckSection = computed(() => !!selectedSolution.value && areaCheckContext.value.ready)
+
+const areaCheckBase = computed(() => {
+  const sol = selectedSolution.value || {}
+  return {
+    d0: allDataNum('D0', Number(sol.D0 || 0)),
+    t0: allDataNum('T0', Number(sol.T0 || 0)),
+    dn: areaCheckContext.value.dn,
+    ln: areaCheckContext.value.ln,
+  }
+})
+
+const modifiedWtAreaChecks = computed(() => {
+  if (!areaCheckContext.value.ready || !modifiedWtAreaCheckEnabled.value) return []
+  const { d0, t0, dn } = areaCheckBase.value
+  const seg = previewSegments2.value || {}
+  const sol = selectedSolution.value || {}
+  const area0 = ringCrossSectionArea(d0, t0)
+  if (area0 <= 0) {
+    return [{ level: 'info', text: '- 无法验算：素材截面积无效（请检查 D0、T0）' }]
+  }
+  const pickT = (key) => {
+    const fromAll = allDataNum(key, NaN)
+    if (Number.isFinite(fromAll) && fromAll > 0) return fromAll
+    const fromSeg = Number(seg[key])
+    if (Number.isFinite(fromSeg) && fromSeg > 0) return fromSeg
+    const fromSol = Number(sol[key])
+    if (Number.isFinite(fromSol) && fromSol > 0) return fromSol
+    return 0
+  }
+  const checks = []
+  ;['T1', 'T2', 'T3'].forEach((tk) => {
+    const t = pickT(tk)
+    if (t <= 0) {
+      checks.push({ key: tk, level: 'info', text: `- ${tk}：无有效修改后壁厚，跳过验算` })
+      return
+    }
+    const rate = ((area0 - ringCrossSectionArea(dn, t)) / area0) * 100
+    let level = 'success'
+    let text = `✅ ${tk} 修改后壁厚截面积变化率正常 (${rate.toFixed(2)}%，理想 20% ~ 50%)`
+    if (rate < 20) {
+      level = 'warning'
+      text = `⚠️ ${tk} 修改后壁厚截面积变化率 (${rate.toFixed(2)}%) 小于20%，成型可能不稳定`
+    } else if (rate > 50) {
+      level = 'warning'
+      text = `⚠️ ${tk} 修改后壁厚截面积变化率 (${rate.toFixed(2)}%) 大于50%，成型难度较大`
+    }
+    checks.push({ key: tk, level, text, rate: Number(rate.toFixed(2)) })
+  })
+  return checks
 })
 
 function evalType(level) {
@@ -1224,6 +1349,38 @@ async function applyRecalc() {
   }
 }
 
+async function loadDesignFeatureFlags() {
+  try {
+    const res = await ppApi.designFeatureFlagsGet()
+    if (res.data.success && res.data.flags) {
+      modifiedWtAreaCheckEnabled.value = res.data.flags.modified_wt_area_check !== false
+    }
+  } catch (_) {
+    /* 保持默认开启 */
+  }
+}
+
+async function onModifiedWtAreaCheckToggle(enabled) {
+  areaCheckToggleLoading.value = true
+  try {
+    const res = await ppApi.designFeatureFlagsSet({ modified_wt_area_check: enabled })
+    if (res.data.success && res.data.flags) {
+      modifiedWtAreaCheckEnabled.value = !!res.data.flags.modified_wt_area_check
+      if (enabled && selectedSolution.value && confirmedMethod.value) {
+        await refreshPreview()
+      }
+    } else {
+      modifiedWtAreaCheckEnabled.value = !enabled
+      ElMessage.warning(res.data.message || '设置失败')
+    }
+  } catch (e) {
+    modifiedWtAreaCheckEnabled.value = !enabled
+    ElMessage.error(e.response?.data?.message || '设置失败')
+  } finally {
+    areaCheckToggleLoading.value = false
+  }
+}
+
 async function refreshPreview() {
   if (!props.sessionId || !selectedSolution.value || !confirmedMethod.value) return
   previewing.value = true
@@ -1240,7 +1397,11 @@ async function refreshPreview() {
     if (res.data.success) {
       previewSections.value = res.data.sections || []
       modifiedWtData.value = res.data.modified_wt_data || []
+      previewSegments2.value = res.data.segments2 || {}
       allDataRows.value = res.data.all_data || []
+      if (res.data.modified_wt_area_check_enabled !== undefined) {
+        modifiedWtAreaCheckEnabled.value = !!res.data.modified_wt_area_check_enabled
+      }
       wtPage.value = 1
     } else {
       ElMessage.warning(res.data.message || '刷新表格失败')
@@ -1310,11 +1471,16 @@ watch(selectedSolutionIdx, () => {
   refreshPreview()
 })
 
+watch(confirmedMethod, () => {
+  if (solutions.value.length > 0) refreshPreview()
+})
+
 watch(() => solutions.value.length, (n) => {
   if (n > 0) refreshPreview()
 })
 
 onMounted(() => {
+  loadDesignFeatureFlags()
   if (props.sessionId) loadRecommend()
 })
 
@@ -1322,6 +1488,7 @@ watch(() => props.sessionId, (sid) => {
   if (!sid) {
     resetOptimizationState()
     previewSections.value = []
+    previewSegments2.value = {}
     modifiedWtData.value = []
     allDataRows.value = []
     recommendInfo.value = null
@@ -1802,6 +1969,24 @@ watch(() => props.sessionId, (sid) => {
   margin-top: 6px;
   display: flex;
   justify-content: flex-end;
+}
+.wt-area-checks {
+  margin-top: 16px;
+}
+.wt-area-checks-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.wt-area-checks-header .block-title {
+  margin: 0;
+}
+.wt-area-check-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .save-actions {

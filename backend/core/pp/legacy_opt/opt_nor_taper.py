@@ -79,7 +79,10 @@ class OPT_Nor_Taper:
         self.optimization_results = None
 
         # 初始化截面积变化率相关属性
-        self.area_change_radio = 0.0  # 截面积变化率
+        self.area_change_radio1 = 0.0  # 截面积变化率
+        self.area_change_radio2 = 0.0  # 截面积变化率
+        self.area_change_radio3 = 0.0  # 截面积变化率
+        self.outer_extension_ratio = 0.0  # 外延伸率
 
     def _extract_diameters(self):
         """从分析结果中提取直径信息"""
@@ -119,53 +122,47 @@ class OPT_Nor_Taper:
 
     def _calculate_total_length(self):
         """计算管件总长度"""
-
-        # 必须使用actual_z_length获取真实Z轴长度
         def get_actual_length(analysis_results):
             """获取管件的实际长度，必须使用actual_z_length（真实Z轴长度）"""
             if analysis_results is None:
                 raise ValueError("分析结果为空，无法获取管件长度")
-
-            # 必须使用actual_z_length (真实Z轴长度)
             if 'actual_z_length' in analysis_results and analysis_results['actual_z_length'] is not None:
                 return analysis_results['actual_z_length']
-
-            # 如果没有actual_z_length，抛出错误
             raise ValueError(
                 "缺少actual_z_length（真实Z轴长度）数据，无法进行工艺优化。请确保管件分析完成并包含实际Z轴长度信息。")
-
-        # 使用get_actual_length函数获取实际长度
         self.L = get_actual_length(self.analysis_results)
-
-        # 直线段长度
-        # self.L4 = self.segments.get('TL4', 0)  # 假设第4段为直线段    #?
 
     def _calculate_material_length(self, D0, T0) -> float:
         """计算素材长度，考虑加工余量"""
-        # 基于体积守恒原则计算素材长度
-        # 1. 计算素材的截面积（空心圆柱体的截面）
         material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
-        # 2. 如果截面积为0或者体积为0，直接报错
         if material_cross_section_area <= 0:
             raise ValueError(
                 f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
-
         if self.tube_volume <= 0:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
-
-        # 3. 基于体积不变原则计算理论长度
-        # 体积 = 截面积 × 长度
         material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
         L0 = material_theoretical_length
-
         return float(L0)
+    
+    def _calculate_Ln_length(self, D0, T0, L0, T2, Dn, T1,L1) -> float:
+        """计算pt抽段长度,减去扩口段长度后使用T2估算最大长度"""
+        material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
+        if material_cross_section_area <= 0:
+            raise ValueError(
+                f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
+        Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2) # pt抽段截面积
+        V_kuo = (L1+self.add3) * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
+        Ln = round((L0 * material_cross_section_area-V_kuo)/Ln_cross_section_area, self.l_precision) #加上L1
+        return float(Ln)
 
     def _calculate_fitness(self, individual: Dict[str, float]) -> float:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
         T0 = round(individual['T0'], self.t_precision)
         self.T0 = T0
+        self.Dn = self.D1
+        Dn = self.Dn
         L1= 0
         # L4 = self.L4  # 获取直线段长度
         if D0 >= self.D1 :
@@ -178,8 +175,7 @@ class OPT_Nor_Taper:
                     self.L1 = length
                     break
         L1 = self.L1
-        Ln = max(0, self.L - L1) + self.add3
-        self.Ln = Ln
+
         self.L3 = max(0, self.L - L1)
         L3=self.L3
 
@@ -187,6 +183,8 @@ class OPT_Nor_Taper:
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
+        Ln = self._calculate_Ln_length(D0, T0, L0, self.T2, Dn, self.T1, L1)
+        self.Ln = Ln
 
         # 适应度分数初始化为0
         fitness = 0
@@ -199,7 +197,7 @@ class OPT_Nor_Taper:
         pt_extract_weight = float(self.weights.get('pt_extract', 1/2))  # 普通抽段权重
         taper_weight = float(self.weights.get('taper', 1/2)) #taper权重
 
-        self.area_change_ratio = 0  # 初始化截面积变化率
+
 
 
         # # 2. 计算普通抽优化系数
@@ -207,9 +205,9 @@ class OPT_Nor_Taper:
         if Ln > 0 and D0 > self.D3:
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # 素材初始截面积
             # 获取该位置的壁厚值
-            area_1 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T1) ** 2)  # pt抽段截面积
-            area_2 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T2) ** 2)  # pt抽段截面积
-            area_3 = np.pi * ((self.D1 / 2) ** 2 - ((self.D1 / 2) - self.T3) ** 2)  # pt抽段截面积
+            area_1 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T1) ** 2)  # pt抽段截面积
+            area_2 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T2) ** 2)  # pt抽段截面积
+            area_3 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T3) ** 2)  # pt抽段截面积
             self.area_change_ratio1 = (area_0 - area_1) / area_0
             self.area_change_ratio2 = (area_0 - area_2) / area_0
             self.area_change_ratio3 = (area_0 - area_3) / area_0
@@ -259,9 +257,9 @@ class OPT_Nor_Taper:
             fitness += (fitness_pt1/3 + fitness_pt2/3 + fitness_pt3/3)
 
         # 3. 计算taper阶段的优化系数
-        if L3 > 0 and D0 > self.D3:
+        if L3 > 0 and Dn > self.D3:
             # 计算外延伸率 - 外径变化率
-            outer_extension_ratio = (self.D1 - self.D3) / self.D1
+            outer_extension_ratio = (Dn - self.D3) / Dn
             self.outer_extension_ratio = outer_extension_ratio
 
             max_boundary = 0.3  # 30%的边界值
@@ -283,28 +281,18 @@ class OPT_Nor_Taper:
         # 4. D0 < D1, D0 > D3，降低惩罚力度
         if D0 <= self.D3:
             fitness -= max_penalty
-            # print('不满足素材直径约束')
-
         # 5. MAX(T1,T2,T3) <= T0 <= 2*MIN(T1,T2,T3)，降低惩罚力度
         if T0 < round(self.T1, 1) or T0 > 2 * self.T2:
             fitness -= max_penalty
-            # print(T0,self.T1,self.T2)
-            print('不满足壁厚约束')
-
         # 6. 扩口段壁厚均匀为T1
         TL1 = self.segments.get('TL1', 0)
         if L1 > TL1:
             fitness -= max_penalty
-            print('不满足扩口段壁厚要求')
-
         #Taper长度约束
         if L3 >700:
-            fitness -= max_penalty
-            print('不满足Taper长度约束')
-            
+            fitness -= max_penalty          
         if self.D1 > D0-1:
             fitness -= max_penalty
-            print('不满足抽管芯轴直径约束')
 
         return fitness
 
@@ -393,8 +381,9 @@ class OPT_Nor_Taper:
                 'L0': round(L0, self.l_precision),  # 素材长度
 
                 # 工艺参数 - 固定为小数点后两位精度
+                'Dn': round(self.Dn, 2),  # 抽管外径(已知)
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
-                'D2': 0,
+                'D2': round(self.D1, 2),
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
 
                 'L1': 0,  # 扩口段长度
@@ -431,8 +420,9 @@ class OPT_Nor_Taper:
                 'D0': round((self.D1 + self.D3) / 2, self.d_precision),
                 'T0': round(self.T1, self.t_precision),
                 'L0': 0,
+                'Dn': 0,
                 'D1': round(self.D1, 2),
-                'D2': 0,
+                'D2': round(self.D1, 2),
                 'D3': round(self.D3, 2),
                 'L1': 0,
                 'L2': 0,
