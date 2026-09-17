@@ -10,9 +10,53 @@ import hashlib
 import json
 import logging
 import traceback
+from datetime import datetime, timedelta, timezone
 from config import PP_TUBE_DB as DEFAULT_DB_PATH
 
 logger = logging.getLogger(__name__)
+
+try:
+    from zoneinfo import ZoneInfo
+    _APP_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover
+    _APP_TZ = timezone(timedelta(hours=8))
+
+_CREATED_AT_LOCAL_META_KEY = "tube_created_at_local_plus8"
+
+
+def _now_local_sql() -> str:
+    """Wall-clock timestamp for 创建时间 (Asia/Shanghai, UTC+8)."""
+    return datetime.now(_APP_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ensure_created_at_local(conn: sqlite3.Connection) -> None:
+    """Shift legacy UTC CURRENT_TIMESTAMP values to local time once."""
+    cursor = conn.cursor()
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS pp_schema_meta (key TEXT PRIMARY KEY, value TEXT)"
+    )
+    cursor.execute(
+        "SELECT value FROM pp_schema_meta WHERE key = ?",
+        (_CREATED_AT_LOCAL_META_KEY,),
+    )
+    row = cursor.fetchone()
+    if row and str(row[0]) == "1":
+        return
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='tube_analysis'"
+    )
+    if cursor.fetchone():
+        cursor.execute(
+            "UPDATE tube_analysis "
+            "SET created_at = datetime(created_at, '+8 hours') "
+            "WHERE created_at IS NOT NULL AND TRIM(CAST(created_at AS TEXT)) != ''"
+        )
+    cursor.execute(
+        "INSERT OR REPLACE INTO pp_schema_meta (key, value) VALUES (?, '1')",
+        (_CREATED_AT_LOCAL_META_KEY,),
+    )
+    conn.commit()
+    logger.info("tube_analysis.created_at 已校正为北京时间")
 
 
 def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
@@ -156,6 +200,7 @@ def init_database(db_path=DEFAULT_DB_PATH):
         )
         ''')
         conn.commit()
+        _ensure_created_at_local(conn)
         return conn
     except Exception as e:
         logger.error(f"初始化数据库失败: {e}")
@@ -403,6 +448,10 @@ def list_database_tubes(db_path=DEFAULT_DB_PATH):
                 '中心线长度(mm)', '截面数', '算法', '文件类型', '创建时间',
             ],
         )
+        if not df.empty:
+            df['创建时间'] = df['创建时间'].map(
+                lambda v: '' if v is None else str(v).replace('T', ' ')[:19]
+            )
         conn.close()
         return df
     except Exception as e:
@@ -460,13 +509,13 @@ def save_full_analysis(
                  segments, volume, display_name, source_file_path,
                  source_file_type, analysis_payload, sections_count, algorithm,
                  created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 file_name, file_hash, centerline_length, actual_z_length,
                 json.dumps(segments, ensure_ascii=False) if segments else None,
                 volume, display_name, source_file_path, source_file_type,
-                blob, sections_count, algorithm,
+                blob, sections_count, algorithm, _now_local_sql(),
             ),
         )
         conn.commit()

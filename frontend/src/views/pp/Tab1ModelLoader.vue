@@ -116,6 +116,12 @@
       </el-button>
     </template>
 
+    <PpDevQaPanel
+      v-if="isDevBuild"
+      @restore="onDevRestore"
+      @refreshed="onDevRefreshed"
+    />
+
     <!-- ═══════════ ANALYSIS RESULTS (shown after successful analysis or DB load) ═══════════ -->
     <template v-if="sessionId && infoReady">
       <el-divider />
@@ -155,14 +161,12 @@
           <el-card>
             <template #header><span>3D 模型预览</span></template>
             <Pp3dViewer
-              v-if="stlFileUrl"
+              v-if="sessionId && infoReady"
               ref="viewer3dRef"
-              :url="stlFileUrl"
               :height="500"
               color="#409EFF"
               @section-hover="onSectionHover"
               @section-click="onSectionClick"
-              @model-loaded="display3dOverlays"
             />
             <el-empty v-else description="加载3D模型中..." :image-size="60" />
           </el-card>
@@ -194,6 +198,14 @@
         </el-col>
       </el-row>
 
+      <PpQaPanel
+        v-if="sessionId && infoReady"
+        ref="qaPanelRef"
+        :session-id="sessionId"
+        @update="onQaUpdate"
+        @display="onQaDisplay"
+      />
+
       <!-- Data tabs (perimeter / thickness / formline) -->
       <el-card style="margin-bottom: 20px">
         <el-tabs v-model="dataTab" type="border-card">
@@ -201,7 +213,16 @@
             <PpChart
               v-if="sectionsFull.length"
               type="perimeter"
-              :sections="sectionsFull"
+              :sections="chartSections"
+              :suspect-segments="['QA_LOCAL_ANOMALY', 'QA_MANUAL_REQUIRED', 'QA_RECHECK_FAILED'].includes(qa?.status) ? (qa?.suspect_segments || []) : []"
+              :straight-segments="chartStraightSegments"
+              :raw-diameters="qa?.raw_profile?.outer_diameter_mm || []"
+              :preview-diameters="qa?.processed_profile?.outer_diameter_mm || []"
+              :show-raw="qaShowRaw"
+              :show-preview="qaShowPreview"
+              :anomaly-indices="qa?.anomaly_indices || []"
+              :profile-source="qa?.profile_source || ''"
+              :qa-status="qa?.status || ''"
               @hover-section="onSectionHover"
               @click-section="onSectionClick"
             />
@@ -276,7 +297,7 @@
       <div style="display: flex; gap: 12px; margin-bottom: 20px">
         <el-button @click="handleReanalyze">重新分析</el-button>
         <el-button type="primary" @click="handleSaveToDb">保存到数据库</el-button>
-        <el-button type="primary" @click="handleApplyToOptimization">
+        <el-button type="primary" :disabled="!qa?.profile_choice" @click="handleApplyToOptimization">
           应用数据到工艺优化
         </el-button>
       </div>
@@ -285,14 +306,18 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onUnmounted, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
 import { ppApi } from '../../api/pp'
 import Pp3dViewer from '../../components/Pp3dViewer.vue'
 import PpChart from '../../components/PpChart.vue'
+import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
+import PpQaPanel from '../../components/PpQaPanel.vue'
 
 const emit = defineEmits(['ready'])
+const isDevBuild = import.meta.env.DEV
+const qaPanelRef = ref(null)
 
 // ── Load mode ──
 const loadMode = ref('upload')
@@ -327,7 +352,6 @@ const bendLabel = computed(() =>
     ? (engineerDecision.value ? '弯管 (工程师决定)' : '直管 (工程师决定)')
     : (isBended.value ? '是否弯管' : '是否弯管')
 )
-const stlFileUrl = ref('')
 const dataTab = ref('perimeter')
 const sectionsFull = ref([])
 const thicknessSamples = ref([])
@@ -351,11 +375,58 @@ const csCanvasRef = ref(null)
 
 const formlineSegments = ref([])
 const formlineTotal = ref(0)
+const qa = ref(null)
+const qaShowRaw = ref(true)
+const qaShowPreview = ref(false)
+const xlsxErrors = ref([])
 
 // Computed: check if any section has wall_thickness data
 const hasThicknessData = computed(() =>
   sectionsFull.value.some(s => s.wall_thickness != null && s.wall_thickness !== undefined)
 )
+const chartSections = computed(() => {
+  const base = sectionsFull.value || []
+  const qaObj = qa.value
+  let profile = qaObj?.working_profile
+  if (qaObj?.profile_choice === 'manual') profile = qaObj.manual_profile
+  else if (qaObj?.profile_choice === 'auto' || qaObj?.status === 'QA_PASS') {
+    profile = qaObj.final_profile || qaObj.auto_profile || qaObj.working_profile
+  }
+  const circ = profile?.outer_circumference_mm
+  const s = profile?.s_mm
+  if (!circ?.length || !base.length) return base
+  if (circ.length === base.length) {
+    return base.map((sec, i) => ({
+      ...sec,
+      perimeter: circ[i] != null ? circ[i] : sec.perimeter,
+    }))
+  }
+  if (!s?.length || s.length !== circ.length) return base
+  const xs = s.map(Number)
+  const ys = circ.map(Number)
+  const lerp = (x) => {
+    if (x <= xs[0]) return ys[0]
+    if (x >= xs[xs.length - 1]) return ys[ys.length - 1]
+    let lo = 0
+    let hi = xs.length - 1
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1
+      if (xs[mid] <= x) lo = mid
+      else hi = mid
+    }
+    const t = (x - xs[lo]) / Math.max(1e-12, xs[hi] - xs[lo])
+    return ys[lo] + t * (ys[hi] - ys[lo])
+  }
+  return base.map((sec) => ({
+    ...sec,
+    perimeter: lerp(Number(sec.cumulative_length || 0)),
+  }))
+})
+const chartStraightSegments = computed(() => {
+  const segs = qa.value?.straight_segments || []
+  if (qa.value?.status === 'QA_PASS') return segs.filter((s) => s.status === 'confirmed')
+  return segs.filter((s) => s.status !== 'cancelled')
+})
 
 // Polling timer
 let pollTimer = null
@@ -377,7 +448,6 @@ async function handleAnalyze() {
   progressMsg.value = '开始分析...'
   progressDone.value = false
   elapsedSec.value = 0
-  stlFileUrl.value = ''
   infoReady.value = false
 
   const formData = new FormData()
@@ -456,8 +526,8 @@ async function loadSessionInfo() {
       thicknessStats.value = thickRes.data.stats || null
     }
 
-    // Set STL file URL for 3D viewer
-    stlFileUrl.value = `/api/pp/stl-file/${sessionId.value}`
+    await nextTick()
+    display3dOverlays()
 
     // Load formline
     await loadFormline()
@@ -630,6 +700,16 @@ async function loadFormline() {
   } catch (e) { /* ignore */ }
 }
 
+function onQaUpdate(next) {
+  qa.value = next || null
+  xlsxErrors.value = qa.value?.details || qa.value?.xlsx_errors || []
+}
+
+function onQaDisplay({ showRaw, showPreview } = {}) {
+  if (showRaw != null) qaShowRaw.value = showRaw
+  if (showPreview != null) qaShowPreview.value = showPreview
+}
+
 // ── 3D-Chart Linkage ──
 function onSectionHover(idx) {
   hoveredSectionIdx.value = idx
@@ -684,8 +764,9 @@ async function handleReanalyze() {
   } catch (e) { /* ignore */ }
   sessionId.value = ''
   infoReady.value = false
-  stlFileUrl.value = ''
   formlineSegments.value = []
+  qa.value = null
+  xlsxErrors.value = []
   progressDone.value = false
   progressPct.value = 0
   progressMsg.value = ''
@@ -695,7 +776,12 @@ async function handleReanalyze() {
 // ── Save to DB ──
 async function handleSaveToDb() {
   try {
-    const res = await ppApi.saveTube(sessionId.value)
+    const choice = qa.value?.profile_choice
+    if (!choice) {
+      ElMessage.warning('请先选择采用自动读取形线或人工测量形线')
+      return
+    }
+    const res = await ppApi.saveTube(sessionId.value, '', null, choice)
     if (res.data.success) ElMessage.success('保存成功')
     else ElMessage.error(res.data.message || '保存失败')
   } catch (e) {
@@ -708,17 +794,23 @@ async function handleSaveToDb() {
 // ── Apply to optimization ──
 async function handleApplyToOptimization() {
   try {
-    const res = await ppApi.applyToOptimization(sessionId.value)
+    const choice = qa.value?.profile_choice
+    if (!choice) {
+      ElMessage.warning('请先选择采用自动读取形线或人工测量形线')
+      return
+    }
+    const res = await ppApi.applyToOptimization(sessionId.value, choice)
     if (res.data.success) {
-      ElMessage.success('已解锁工艺优化')
+      ElMessage.success(`已解锁工艺优化（L4=${res.data.L4 ?? qa.value?.L4} mm，形线段=${res.data.formline_length ?? qa.value?.formline_length} mm）`)
       emit('ready', {
         sessionId: sessionId.value,
-        // 优先 centerline_length（折线弧长，几何上正确），actual_z_length 是中心线两端点直线距离（兜底）
-        modelLength: sessionInfo.value?.centerline_length || sessionInfo.value?.actual_z_length || 0,
+        modelLength: centerlineLength.value || 0,
       })
+    } else {
+      ElMessage.error(res.data.message || '尚未通过形线质量确认')
     }
   } catch (e) {
-    ElMessage.error('操作失败')
+    ElMessage.error(e.response?.data?.message || '操作失败')
   }
 }
 
@@ -787,7 +879,8 @@ async function handleLoadTube() {
         thicknessStats.value = thickRes.data.stats || null
       }
 
-      stlFileUrl.value = `/api/pp/stl-file/${sessionId.value}`
+      await nextTick()
+      display3dOverlays()
       await loadFormline()
 
       ElMessage.success('加载成功')
@@ -801,6 +894,20 @@ async function handleLoadTube() {
     }
   } catch (e) {
     ElMessage.error('加载失败')
+  }
+}
+
+async function onDevRestore(payload) {
+  if (!payload?.session_id) return
+  sessionId.value = payload.session_id
+  await loadSessionInfo()
+}
+
+async function onDevRefreshed(payload) {
+  if (payload?.qa) {
+    qaPanelRef.value?.applyQa(payload.qa)
+  } else if (sessionId.value) {
+    await qaPanelRef.value?.loadQa()
   }
 }
 

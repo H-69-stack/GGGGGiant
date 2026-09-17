@@ -37,22 +37,39 @@
             @click="selectedTubeId = tube.ID"
           >
             <div class="tube-main">
-              <div class="tube-name">{{ tube.显示名称 || tube.文件名 }}</div>
+              <div class="tube-name-row">
+                <div class="tube-name">{{ tube.显示名称 || tube.文件名 }}</div>
+                <el-tag v-if="tube['创建时间']" size="small" type="info" effect="plain" class="tube-time-tag">
+                  {{ formatSavedAt(tube['创建时间']) }}
+                </el-tag>
+              </div>
               <div class="tube-meta">
+                <span>#{{ tube.ID }}</span>
                 <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
                 <span>{{ tube.截面数 || 0 }} 截面</span>
                 <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
                 <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
               </div>
             </div>
-            <el-button
-              size="small"
-              type="primary"
-              :loading="loadingTubeId === tube.ID"
-              @click.stop="loadTubeIntoOptimization(tube)"
-            >
-              加载
-            </el-button>
+            <div class="tube-actions" @click.stop>
+              <el-button
+                size="small"
+                type="primary"
+                :loading="loadingTubeId === tube.ID"
+                @click="loadTubeIntoOptimization(tube)"
+              >
+                加载
+              </el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :disabled="deletingTubeId === tube.ID"
+                @click="deleteTube(tube)"
+              >
+                删除
+              </el-button>
+            </div>
           </div>
         </div>
         <el-empty v-else description="数据库中暂无可用记录" :image-size="90" />
@@ -63,7 +80,7 @@
         type="success"
         :closable="false"
         style="margin-bottom: 12px"
-        :title="`已加载会话：${sessionId}`"
+        :title="loadedAlertTitle"
       />
       <el-alert
         v-else
@@ -81,7 +98,7 @@
 
 <script setup>
 import { computed, ref, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import Tab3Optimization from './Tab3Optimization.vue'
 import { ppApi } from '@/api/pp'
 
@@ -90,7 +107,22 @@ const dbSearch = ref('')
 const dbSortKey = ref('created_desc')
 const dbTubes = ref([])
 const loadingTubeId = ref(null)
+const deletingTubeId = ref(null)
 const selectedTubeId = ref(null)
+const loadedTube = ref(null)
+
+function formatSavedAt(value) {
+  if (!value) return ''
+  return String(value).replace('T', ' ').slice(0, 19)
+}
+
+const loadedAlertTitle = computed(() => {
+  const name = loadedTube.value?.显示名称 || loadedTube.value?.文件名
+  const when = formatSavedAt(loadedTube.value?.['创建时间'])
+  if (name && when) return `已加载：${name}（保存于 ${when}）`
+  if (name) return `已加载：${name}`
+  return `已加载会话：${sessionId.value}`
+})
 
 const sortedTubes = computed(() => {
   const arr = [...dbTubes.value]
@@ -109,10 +141,21 @@ const sortedTubes = computed(() => {
   return arr
 })
 
-onMounted(() => {
+onMounted(async () => {
   sessionId.value = sessionStorage.getItem('pp_session_id') || ''
-  loadTubes()
+  await loadTubes()
+  restoreLoadedTubeFromSession()
 })
+
+function restoreLoadedTubeFromSession() {
+  const match = /^db_(\d+)$/.exec(sessionId.value || '')
+  if (!match) return
+  const id = Number(match[1])
+  const tube = dbTubes.value.find((t) => Number(t.ID) === id)
+  if (!tube) return
+  loadedTube.value = tube
+  selectedTubeId.value = tube.ID
+}
 
 async function loadTubes() {
   try {
@@ -135,11 +178,49 @@ async function loadTubeIntoOptimization(tube) {
     }
     sessionId.value = res.data.session_id
     sessionStorage.setItem('pp_session_id', sessionId.value)
-    ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}`)
+    loadedTube.value = tube
+    selectedTubeId.value = tubeId
+    ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}（${formatSavedAt(tube['创建时间']) || '无保存时间'}）`)
   } catch (e) {
     ElMessage.error(e.response?.data?.message || '加载失败')
   } finally {
     loadingTubeId.value = null
+  }
+}
+
+async function deleteTube(tube) {
+  const tubeId = tube?.ID
+  if (!tubeId) return
+  const name = tube.显示名称 || tube.文件名 || `#${tubeId}`
+  const when = formatSavedAt(tube['创建时间'])
+  try {
+    await ElMessageBox.confirm(
+      `确定删除「${name}」${when ? `（保存于 ${when}）` : ''}？此操作不可撤销。`,
+      '删除确认',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  deletingTubeId.value = tubeId
+  try {
+    const res = await ppApi.deleteTubes([tubeId])
+    if (!res.data?.success) {
+      ElMessage.error(res.data?.message || '删除失败')
+      return
+    }
+    ElMessage.success('已删除')
+    if (selectedTubeId.value === tubeId) selectedTubeId.value = null
+    if (sessionId.value === `db_${tubeId}` || loadedTube.value?.ID === tubeId) {
+      sessionId.value = ''
+      loadedTube.value = null
+      sessionStorage.removeItem('pp_session_id')
+    }
+    await loadTubes()
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '删除失败')
+  } finally {
+    deletingTubeId.value = null
   }
 }
 </script>
@@ -200,6 +281,12 @@ async function loadTubeIntoOptimization(tube) {
 .tube-main {
   min-width: 0;
 }
+.tube-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .tube-name {
   font-size: 14px;
   font-weight: 600;
@@ -208,6 +295,9 @@ async function loadTubeIntoOptimization(tube) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tube-time-tag {
+  flex-shrink: 0;
+}
 .tube-meta {
   margin-top: 3px;
   display: flex;
@@ -215,5 +305,10 @@ async function loadTubeIntoOptimization(tube) {
   gap: 6px;
   font-size: 12px;
   color: #909399;
+}
+.tube-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
 }
 </style>

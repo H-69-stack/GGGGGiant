@@ -90,7 +90,11 @@ def _tessellate_to_stl_via_ocp(stp_path: str, stl_path: str, tolerance: float = 
         return False
 
     writer = StlAPI_Writer()
-    writer.SetASCIIMode(False)
+    # cadquery-ocp 7.7+ exposes ASCIIMode as a property; older bindings used SetASCIIMode().
+    if hasattr(writer, "SetASCIIMode"):
+        writer.SetASCIIMode(False)
+    elif hasattr(writer, "ASCIIMode"):
+        writer.ASCIIMode = False
     return bool(writer.Write(shape, stl_path))
 
 

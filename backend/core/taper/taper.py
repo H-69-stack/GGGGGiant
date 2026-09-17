@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import Alignment
 
 from core.common.db import MoldDB
-from core.common.file_utils import ensure_dir
+from core.common.file_utils import ensure_dir, export_zip_path, safe_export_stem
 from core.common.params import df_to_dict
 from core.taper.molds.taper_molds import (
     EC0120_B000, EC0121_B000, C000, J000, E000, I000, H000
@@ -171,7 +171,7 @@ class TaperCalculator:
         Mirrors the old ``output_zip_from_cache`` workflow.
         """
         tube_params = self.get_tube_params()
-        vehicle = tube_params.get('车种规格', 'taper_output')
+        vehicle = safe_export_stem(tube_params.get('车种规格'), 'taper_output')
         output_dir = os.path.join(EXPORTS_DIR, vehicle)
 
         # Clean & recreate
@@ -211,7 +211,7 @@ class TaperCalculator:
         wb.close()
 
         # ── 3. Bundle into ZIP ────────────────────────────────────────────────
-        zip_path = os.path.join(EXPORTS_DIR, f'{vehicle}_taper.zip')
+        zip_path = export_zip_path(vehicle, '_taper')
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(output_dir):
                 for file in files:

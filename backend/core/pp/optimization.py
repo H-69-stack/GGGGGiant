@@ -492,7 +492,14 @@ class ProcessOptimizer:
         L3 = max(0, self.L - L1 - L2 - L4)
         self.L3 = L3
 
-        T0 = round(self.T1 * self.D1 / D0, 1)
+        raw_t0 = individual.get('T0')
+        if raw_t0 is not None and raw_t0 != '':
+            try:
+                T0 = round(float(raw_t0), self.t_precision)
+            except (TypeError, ValueError):
+                T0 = round(self.T1 * self.D1 / D0, 1)
+        else:
+            T0 = round(self.T1 * self.D1 / D0, 1)
         self.T0 = T0
 
         try:
@@ -985,24 +992,41 @@ def recalc_solution_by_method(
             }
         if pp_method == "普通抽+TP抽+Taper+扩口":
             optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
-            fit, T0, L1, L2, L3, L0, Ln, area1, area2, ext = optimizer._calculate_fitness_change(params)
+            fit, T0, L1, L2, L3, L0, Ln, area1, area2, area3, area4, ext = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
                 "updates": {
                     "T0": T0, "L1": L1, "L2": L2, "L3": L3, "L0": L0, "Ln": Ln,
-                    "area_change_rate": {"area_change1": area1 * 100, "area_change2": area2 * 100},
-                    "extension_ratio": {"outer": ext * 100},
+                    "area_change_rate": {
+                        "area_change1": float(area1) * 100,
+                        "area_change2": float(area2) * 100,
+                        "area_change3": float(area3) * 100,
+                        "area_change4": float(area4) * 100,
+                    },
+                    "extension_ratio": {"outer": float(ext) * 100},
                 },
             }
         if pp_method == "加长Taper+TP抽+扩口":
             optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
-            fit, T0, L1, L2, L3, L0, area, outer1, outer2 = optimizer._calculate_fitness_change(params)
+            safe_params = dict(params or {})
+            if safe_params.get("D20") in (None, ""):
+                try:
+                    d0 = float(safe_params.get("D0") or 0)
+                    d2 = float(safe_params.get("D2") or 0)
+                except (TypeError, ValueError):
+                    d0, d2 = 0.0, 0.0
+                if d0 > 0 and d2 > 0:
+                    safe_params["D20"] = (d0 + d2) / 2.0
+                elif d0 > 0:
+                    safe_params["D20"] = d0
+            fit, T0, L1, L2, L3, L0, area, outer1, outer2 = optimizer._calculate_fitness_change(safe_params)
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
                 "updates": {
                     "T0": T0, "L1": L1, "L2": L2, "L3": L3, "L0": L0,
+                    "D20": safe_params.get("D20"),
                     "area_change_rate": {"area_change": area * 100},
                     "extension_ratio": {"outer1": outer1 * 100, "outer2": outer2 * 100},
                 },
@@ -1013,13 +1037,14 @@ def recalc_solution_by_method(
                 fit, L1, L2, L0, area = optimizer._calculate_fitness_change(params)
                 updates = {"L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}
             else:
-                # OPT_TP._calculate_fitness_change2 → T0, Ln, L1, L2, L0, area1, area2
-                fit, T0, Ln, L1, L2, L0, area1, area2 = optimizer._calculate_fitness_change2(params)
+                fit, T0, Ln, L1, L2, L0, area1, area2, area3, area4 = optimizer._calculate_fitness_change2(params)
                 updates = {
                     "T0": T0, "Ln": Ln, "L1": L1, "L2": L2, "L0": L0,
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
                         "area_change2": float(area2) * 100,
+                        "area_change3": float(area3) * 100,
+                        "area_change4": float(area4) * 100,
                     },
                 }
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
@@ -1044,13 +1069,19 @@ def recalc_solution_by_method(
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}}
         if pp_method == "普通抽+Taper+扩口":
             optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            safe_params = dict(params or {})
+            # 前端编辑项只有 D0/T0；Dn 是搜索变量，须沿用当前方案。缺 Dn 时 D2==Dn。
+            if safe_params.get("Dn") in (None, ""):
+                if safe_params.get("D2") not in (None, ""):
+                    safe_params["Dn"] = safe_params["D2"]
             # → T0, L1, L3, Ln, L0, a1, a2, a3, outer_ext
-            fit, T0, L1, L3, Ln, L0, area1, area2, area3, ext = optimizer._calculate_fitness_change(params)
+            fit, T0, L1, L3, Ln, L0, area1, area2, area3, ext = optimizer._calculate_fitness_change(safe_params)
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
                 "updates": {
                     "T0": T0, "L1": L1, "L3": L3, "Ln": Ln, "L0": L0,
+                    "Dn": safe_params.get("Dn"),
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
                         "area_change2": float(area2) * 100,

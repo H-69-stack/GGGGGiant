@@ -2,10 +2,10 @@
 壁厚修改（按工艺方案重算"修改后壁厚"曲线）。
 完整移植自老项目 ``bin/pp_bin/modify_thick.py`` 与 ``modify_thick_pt.py``。
 
-两个类的对外接口保持与老项目一致：
-    Modify_thick(thicknesses, D1, D0, D2, D3, L1, L2, Taper_thick).modify_thick(segments)
-    Modify_thick_pt(thicknesses, D1, D0, D3, L1=0, L3=0, Taper_thick=False).modify_thick(segments)
-    Modify_thick_pt(...).no_modify_thick(segments)
+扩口段壁厚：T1×D1/Dn；无 Dn 时用 D0。
+Taper 段壁厚：有 D2 用 D3/D2，无 D2 时用 D0。
+勾选 Taper 作过渡后，总表 TLM 优先写方案 L3。
+完整逻辑见 docs/WALL_THICKNESS_MODIFY_LOGIC.md。
 """
 import numpy as np
 import pandas as pd
@@ -97,6 +97,25 @@ def _safe_get(lst, idx, default=0):
     return lst[idx] if 0 <= idx < len(lst) else default
 
 
+def _kuo_diameter(Dn, D0):
+    """扩口段缩放用径：有 Dn（>0）用 Dn，否则 D0。"""
+    try:
+        dn = float(Dn) if Dn not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        dn = 0.0
+    if dn > 0:
+        return dn
+    try:
+        return float(D0 or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _taper_diameter(D2, D0):
+    """Taper 段缩放用径：有 D2（>0）用 D2，否则 D0。"""
+    return _kuo_diameter(D2, D0)
+
+
 def _build_segments2(thick_num2, TL_seg2, TLM_seg2):
     return {
         'T1': round(_safe_get(thick_num2, 0), 1),
@@ -113,10 +132,51 @@ def _build_segments2(thick_num2, TL_seg2, TLM_seg2):
     }
 
 
+def _fill_taper_transition_tlm(segments2, x1, TL_sec, L3=0):
+    """勾选「Taper 段壁厚作过渡」后补写过渡段长度。
+
+    平台检测只把常值平台之间的空隙记为 TLM；线性 Taper 构不成第二平台，
+    末段过渡会被丢掉。若 TLM 仍全空，且最后平台未接到管尾（或整管线性），
+    把 L3（否则剩余长度）写入 TLM1。已有 TLM 不覆盖。
+    """
+    if not segments2 or x1 is None:
+        return segments2
+    n = len(x1)
+    if n == 0:
+        return segments2
+    already = any(float(segments2.get(k) or 0) > 0 for k in ('TLM1', 'TLM2', 'TLM3'))
+    if already:
+        return segments2
+    last_s = float(x1[-1])
+    first_s = float(x1[0])
+    last_platform_end = float(TL_sec[-1]) if TL_sec else first_s
+    remaining = last_s - last_platform_end
+    if remaining <= 0.5:
+        if TL_sec:
+            return segments2
+        remaining = last_s - first_s
+    try:
+        l3 = float(L3 or 0)
+    except (TypeError, ValueError):
+        l3 = 0.0
+    tlm = l3 if l3 > 0 else remaining
+    if tlm <= 0:
+        return segments2
+    segments2['TLM1'] = round(float(tlm), 2)
+    return segments2
+
+
+def _segments2_after_modify(thick_num2, TL_seg2, TLM_seg2, x1, TL_sec2, *, Taper_thick, L3=0):
+    segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+    if Taper_thick:
+        _fill_taper_transition_tlm(segments2, x1, TL_sec2, L3)
+    return segments2
+
+
 class Modify_thick:
     """Taper+TP抽+扩口 / 普通抽+TP抽+Taper+扩口 / 加长Taper+TP抽+扩口 用。"""
 
-    def __init__(self, thicknesses, D1, D0, D2, D3, L1, L2, Taper_thick):
+    def __init__(self, thicknesses, D1, D0, D2, D3, L1, L2, Taper_thick, Dn=0, L3=0):
         self.thicknesses = thicknesses
         self.x1 = np.asarray(thicknesses['中心线长度(mm)'].values, dtype=float)
         self.x2 = np.asarray(thicknesses['壁厚(mm)'].values, dtype=float).copy()
@@ -124,8 +184,10 @@ class Modify_thick:
         self.D0 = D0
         self.D2 = D2
         self.D3 = D3
+        self.Dn = Dn
         self.L1 = L1
         self.L2 = L2
+        self.L3 = L3
         self.Taper_thick = bool(Taper_thick)
         if self.L2 <= 5:
             self.L2 = 50
@@ -135,17 +197,22 @@ class Modify_thick:
         x2 = self.x2
         D1, D0, D2, D3 = self.D1, self.D0, self.D2, self.D3
         L1, L2 = self.L1, self.L2
+        D_kuo = _kuo_diameter(self.Dn, D0)
         thick_num = _find_duplicates(x2)
         if not thick_num:
             df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
             return df_output, _build_segments2([], [], [])
+        if D_kuo <= 0:
+            df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+            return df_output, _build_segments2([], [], [])
+        T_kuo = thick_num[0] * D1 / D_kuo
 
         TL_sec, TL_sec_index, TL_seg, TLM_seg = _find_segments_numeric(thick_num, x1, x2)
         L1_index = _find_nearest_smaller(x1, L1)
         L2_index = _find_nearest_smaller(x1, L1 + L2)
 
         for i in range(L1_index + 1):
-            x2[i] = thick_num[0] * D1 / D0
+            x2[i] = T_kuo
 
         n = len(thick_num)
 
@@ -159,8 +226,8 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
             elif len(TL_sec) > 3 and (L1 + L2) < TL_sec[3]:
                 if self.Taper_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
@@ -170,8 +237,8 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, L2_index):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (L2_index - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (L2_index - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
             elif len(TL_sec) > 4 and L1 + L2 < TL_sec[4]:
                 if self.Taper_thick:
                     for i in range(TL_sec_index[4], TL_sec_index[-1] + 1):
@@ -181,8 +248,8 @@ class Modify_thick:
                     for i in range(TL_sec_index[4], TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[3], TL_sec_index[4]):
                     x2[i] = (thick_num[1] - ((i - TL_sec_index[3]) / (TL_sec_index[4] - TL_sec_index[3])) * (
                         thick_num[1] - thick_num[2] * D3 / D2))
@@ -195,8 +262,8 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[3], L2_index):
                     x2[i] = thick_num[1] - ((i - TL_sec_index[3]) / (L2_index - TL_sec_index[3])) * (
                         thick_num[1] - thick_num[2] * D3 / D2)
@@ -204,8 +271,8 @@ class Modify_thick:
                 for i in range(TL_sec_index[6], TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[5], TL_sec_index[6]):
                     x2[i] = (thick_num[2] - ((i - TL_sec_index[5]) / (TL_sec_index[6] - TL_sec_index[5])) * (
                         thick_num[2] - thick_num[3] * D3 / D2))
@@ -213,8 +280,8 @@ class Modify_thick:
                 for i in range(L2_index, TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[5], L2_index):
                     x2[i] = (thick_num[2] - ((i - TL_sec_index[5]) / (L2_index - TL_sec_index[5])) * (
                         thick_num[2] - thick_num[3] * D3 / D2))
@@ -229,8 +296,8 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, L2_index):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (L2_index - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[0] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (L2_index - L1_index)) * (
+                        T_kuo - thick_num[0] * D3 / D2)
             elif len(TL_sec) > 2 and (L1 + L2) < TL_sec[2]:
                 if self.Taper_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
@@ -240,8 +307,8 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
             elif len(TL_sec) > 3 and (L1 + L2) < TL_sec[3]:
                 if self.Taper_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
@@ -251,14 +318,14 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, L2_index):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (L2_index - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (L2_index - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
             elif len(TL_sec) > 4 and L1 + L2 < TL_sec[4]:
                 for i in range(TL_sec_index[4], TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[3], TL_sec_index[4]):
                     x2[i] = (thick_num[1] - ((i - TL_sec_index[3]) / (TL_sec_index[4] - TL_sec_index[3])) * (
                         thick_num[1] - thick_num[2] * D3 / D2))
@@ -266,8 +333,8 @@ class Modify_thick:
                 for i in range(L2_index, TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1])
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1])
                 for i in range(TL_sec_index[3], L2_index):
                     x2[i] = thick_num[1] - ((i - TL_sec_index[3]) / (L2_index - TL_sec_index[3])) * (
                         thick_num[1] - thick_num[2] * D3 / D2)
@@ -282,20 +349,20 @@ class Modify_thick:
                     for i in range(L2_index, TL_sec_index[-1] + 1):
                         x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, L2_index):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (L2_index - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[0] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (L2_index - L1_index)) * (
+                        T_kuo - thick_num[0] * D3 / D2)
             elif len(TL_sec) > 2 and (L1 + L2) < TL_sec[2]:
                 for i in range(L2_index, TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, TL_sec_index[2]):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (TL_sec_index[2] - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
             elif len(TL_sec) > 3 and (L1 + L2) < TL_sec[3]:
                 for i in range(L2_index, TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
                 for i in range(L1_index, L2_index):
-                    x2[i] = thick_num[0] * D1 / D0 - ((i - L1_index) / (L2_index - L1_index)) * (
-                        thick_num[0] * D1 / D0 - thick_num[1] * D3 / D2)
+                    x2[i] = T_kuo - ((i - L1_index) / (L2_index - L1_index)) * (
+                        T_kuo - thick_num[1] * D3 / D2)
 
         elif n == 1:
             if self.Taper_thick:
@@ -306,13 +373,16 @@ class Modify_thick:
                 for i in range(L2_index, TL_sec_index[-1] + 1):
                     x2[i] = x2[i] * D3 / D2
             for i in range(L1_index, L2_index):
-                x2[i] = (thick_num[0] * D1 / D0 -
-                         ((i - L1_index) / (L2_index - L1_index)) * (thick_num[0] * D1 / D0 - thick_num[0] * D3 / D2))
+                x2[i] = (T_kuo -
+                         ((i - L1_index) / (L2_index - L1_index)) * (T_kuo - thick_num[0] * D3 / D2))
 
         x2 = np.around(x2, decimals=3)
         thick_num2 = _find_duplicates(x2)
         _TL_sec2, _TL_sec_index2, TL_seg2, TLM_seg2 = _find_segments_numeric(thick_num2, x1, x2)
-        segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+        segments2 = _segments2_after_modify(
+            thick_num2, TL_seg2, TLM_seg2, x1, _TL_sec2,
+            Taper_thick=self.Taper_thick, L3=self.L3,
+        )
         df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
         return df_output, segments2
 
@@ -320,13 +390,15 @@ class Modify_thick:
 class Modify_thick_pt:
     """普通抽+TP抽 / 普通抽+扩口 / TP抽+扩口 / 普通抽+Taper+扩口 / 普通抽+Taper 用。"""
 
-    def __init__(self, thicknesses, D1, D0, D3, L1=0, L3=0, Taper_thick=False):
+    def __init__(self, thicknesses, D1, D0, D3, L1=0, L3=0, Taper_thick=False, Dn=0, D2=0):
         self.thicknesses = thicknesses
         self.x1 = np.asarray(thicknesses['中心线长度(mm)'].values, dtype=float)
         self.x2 = np.asarray(thicknesses['壁厚(mm)'].values, dtype=float).copy()
         self.D1 = D1
         self.D3 = D3
         self.D0 = D0
+        self.Dn = Dn
+        self.D2 = D2
         self.L1 = L1
         self.L3 = L3
         self.Taper_thick = bool(Taper_thick)
@@ -372,11 +444,11 @@ class Modify_thick_pt:
         return (TL_sec_index[-1] + 1) if TL_sec_index else n_points
 
     @staticmethod
-    def _taper_target_thick(thick_num, D3, D0):
-        """无扩口 Taper：末端目标壁厚按 D3/D0 缩放最后一档平台壁厚。"""
-        if D0 == 0:
-            raise ValueError("参数D0不能为0，会导致除以0错误")
-        return float(thick_num[-1]) * D3 / D0
+    def _taper_target_thick(thick_num, D3, D_taper):
+        """Taper 末端目标壁厚：T末 × D3 / D_taper（D_taper 为 D2，无 D2 时为 D0）。"""
+        if D_taper == 0:
+            raise ValueError("Taper 缩放直径不能为0，会导致除以0错误")
+        return float(thick_num[-1]) * D3 / D_taper
 
     def modify_thick_taper_only(self, segments):
         """普通抽+Taper（无扩口）：整段壁厚按 L3/Taper 处理，不保留 50mm 过渡段。"""
@@ -384,8 +456,12 @@ class Modify_thick_pt:
         x2 = self.x2
         x2_orig = np.asarray(x2, dtype=float).copy()
         D0, D3 = self.D0, self.D3
+        D_taper = _taper_diameter(self.D2, D0)
         thick_num = _find_duplicates(x2)
         if not thick_num:
+            df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+            return df_output, _build_segments2([], [], [])
+        if D_taper <= 0:
             df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
             return df_output, _build_segments2([], [], [])
 
@@ -395,19 +471,22 @@ class Modify_thick_pt:
 
         if self.Taper_thick:
             thick = float(thick_num[0])
-            thick2 = self._taper_target_thick(thick_num, D3, D0)
+            thick2 = self._taper_target_thick(thick_num, D3, D_taper)
             x2 = self._calculate_x2_values(
                 start_idx, end_idx, thick, thick2, D0, self.D1, D3, self.L3, x2
             )
         else:
-            scale = D3 / D0 if D0 else 1.0
+            scale = D3 / D_taper
             for i in range(start_idx, end_idx):
                 x2[i] = x2_orig[i] * scale
 
         x2 = np.around(x2, decimals=3)
         thick_num2 = _find_duplicates(x2)
         _TL_sec2, _TL_sec_index2, TL_seg2, TLM_seg2 = _find_segments_numeric(thick_num2, x1, x2)
-        segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+        segments2 = _segments2_after_modify(
+            thick_num2, TL_seg2, TLM_seg2, x1, _TL_sec2,
+            Taper_thick=self.Taper_thick, L3=self.L3,
+        )
         df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
         return df_output, segments2
 
@@ -416,11 +495,17 @@ class Modify_thick_pt:
         x2 = self.x2
         D1, D0, D3 = self.D1, self.D0, self.D3
         L1, L3 = self.L1, self.L3
+        D_kuo = _kuo_diameter(self.Dn, D0)
+        D_taper = _taper_diameter(self.D2, D0)
         x2_orig = np.asarray(x2, dtype=float).copy()
         thick_num = _find_duplicates(x2)
         if not thick_num:
             df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
             return df_output, _build_segments2([], [], [])
+        if D_kuo <= 0:
+            df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+            return df_output, _build_segments2([], [], [])
+        T_kuo = thick_num[0] * D1 / D_kuo
 
         TL_sec, TL_sec_index, TL_seg, TLM_seg = _find_segments_numeric(thick_num, x1, x2)
         L1_index = _find_nearest_smaller(x1, L1)
@@ -428,12 +513,12 @@ class Modify_thick_pt:
             L1_index = 0
 
         for i in range(L1_index + 1):
-            x2[i] = thick_num[0] * D1 / D0
+            x2[i] = T_kuo
 
         n = len(thick_num)
         if n == 4:
             if L3 == 0:
-                thick = thick_num[0] * D1 / D0
+                thick = T_kuo
                 end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                 # 目标壁厚：过渡终点处的原壁厚（第二平台或 L1 之后实际值）
                 j = min(end_idx, len(x2_orig) - 1)
@@ -441,72 +526,75 @@ class Modify_thick_pt:
                 x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[3] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[3] * D3 / D_taper
                     x2 = self._calculate_x2_values(L1_index, TL_sec_index[-1] + 1, thick, thick2, D0, D1, D3, L3, x2)
                 else:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[1] * D3 / D_taper
                     if len(TL_sec_index) > 2:
                         end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                         x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
                         for i in range(end_idx, TL_sec_index[-1] + 1):
-                            x2[i] = x2_orig[i] * D3 / D0
+                            x2[i] = x2_orig[i] * D3 / D_taper
         elif n == 3:
             if L3 == 0:
                 # 普通抽+扩口 / TP抽+扩口：扩口段 [0,L1] 缩放后，平滑接到后方原壁厚
-                thick = thick_num[0] * D1 / D0
+                thick = T_kuo
                 end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                 j = min(end_idx, len(x2_orig) - 1)
                 thick2 = float(x2_orig[j]) if j >= 0 else thick_num[1]
                 x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[2] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[2] * D3 / D_taper
                     x2 = self._calculate_x2_values(L1_index, TL_sec_index[-1] + 1, thick, thick2, D0, D1, D3, L3, x2)
                 else:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[1] * D3 / D_taper
                     if len(TL_sec_index) > 2:
                         end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                         x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
                         for i in range(end_idx, TL_sec_index[-1] + 1):
-                            x2[i] = x2_orig[i] * D3 / D0
+                            x2[i] = x2_orig[i] * D3 / D_taper
         elif n == 2:
             if L3 == 0:
-                thick = thick_num[0] * D1 / D0
+                thick = T_kuo
                 end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                 j = min(end_idx, len(x2_orig) - 1)
                 thick2 = float(x2_orig[j]) if j >= 0 else thick_num[1]
                 x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[1] * D3 / D_taper
                     x2 = self._calculate_x2_values(L1_index, TL_sec_index[-1] + 1, thick, thick2, D0, D1, D3, L3, x2)
                 else:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[1] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[1] * D3 / D_taper
                     if len(TL_sec_index) > 2:
                         end_idx = self._resolve_blend_end(L1_index, TL_sec_index, len(x2))
                         x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
                         for i in range(end_idx, TL_sec_index[-1] + 1):
-                            x2[i] = x2_orig[i] * D3 / D0
+                            x2[i] = x2_orig[i] * D3 / D_taper
         elif n == 1:
             if L3 == 0:
-                thick, thick2 = thick_num[0] * D1 / D0, thick_num[0]
+                thick, thick2 = T_kuo, thick_num[0]
                 end_idx = min(L1_index + 50, len(x2))
                 x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
             else:
                 if self.Taper_thick:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[0] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[0] * D3 / D_taper
                     x2 = self._calculate_x2_values(L1_index, TL_sec_index[-1] + 1, thick, thick2, D0, D1, D3, L3, x2)
                 else:
-                    thick, thick2 = thick_num[0] * D1 / D0, thick_num[0] * D3 / D0
+                    thick, thick2 = T_kuo, thick_num[0] * D3 / D_taper
                     end_idx = min(L1_index + 50, len(x2))
                     x2 = self._calculate_x2_values(L1_index, end_idx, thick, thick2, D0, D1, D3, L3, x2)
                     for i in range(end_idx, TL_sec_index[-1] + 1):
-                        x2[i] = x2_orig[i] * D3 / D0
+                        x2[i] = x2_orig[i] * D3 / D_taper
 
         x2 = np.around(x2, decimals=3)
         thick_num2 = _find_duplicates(x2)
         _TL_sec2, _TL_sec_index2, TL_seg2, TLM_seg2 = _find_segments_numeric(thick_num2, x1, x2)
-        segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+        segments2 = _segments2_after_modify(
+            thick_num2, TL_seg2, TLM_seg2, x1, _TL_sec2,
+            Taper_thick=self.Taper_thick, L3=self.L3,
+        )
         df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
         return df_output, segments2
 
@@ -563,6 +651,7 @@ def apply_modify_thick(wall_thickness_data, solution, pp_method, Taper_thick=Fal
     D1 = float(solution.get('D1') or 0)
     D2 = float(solution.get('D2') or 0)
     D3 = float(solution.get('D3') or 0)
+    Dn = float(solution.get('Dn') or 0)
     L1 = float(solution.get('L1') or 0)
     L2 = float(solution.get('L2') or 0)
     L3 = float(solution.get('L3') or 0)
@@ -573,19 +662,19 @@ def apply_modify_thick(wall_thickness_data, solution, pp_method, Taper_thick=Fal
     method = (pp_method or '').strip()
     try:
         if method in ('Taper+TP抽+扩口', '普通抽+TP抽+Taper+扩口', '加长Taper+TP抽+扩口'):
-            mt = Modify_thick(thicknesses, D1, D0, D2, D3, L1, L2, Taper_thick)
+            mt = Modify_thick(thicknesses, D1, D0, D2, D3, L1, L2, Taper_thick, Dn=Dn, L3=L3)
             return mt.modify_thick(segments)
         elif method in ('仅TP抽', '普通抽+TP抽'):
             mt = Modify_thick_pt(thicknesses, D1, D0, D3)
             return mt.no_modify_thick(segments)
         elif method in ('普通抽+扩口', 'TP抽+扩口'):
-            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1)
+            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1, Dn=Dn)
             return mt.modify_thick(segments)
         elif method == '普通抽+Taper':
-            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1=0, L3=L3, Taper_thick=Taper_thick)
+            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1=0, L3=L3, Taper_thick=Taper_thick, D2=D2)
             return mt.modify_thick_taper_only(segments)
         elif method == '普通抽+Taper+扩口':
-            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1, L3, Taper_thick)
+            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1, L3, Taper_thick, Dn=Dn, D2=D2)
             return mt.modify_thick(segments)
         else:
             return thicknesses, segments

@@ -1312,10 +1312,17 @@ async function applyRecalc() {
   if (!selectedSolution.value || !editing.value) return
   recalcing.value = true
   try {
+    const params = {}
+    ;['D0', 'D2', 'D20', 'Dn', 'T0'].forEach(k => {
+      if (hasKey(selectedSolution.value, k) && selectedSolution.value[k] != null && selectedSolution.value[k] !== '') {
+        params[k] = Number(selectedSolution.value[k])
+      }
+    })
+    Object.assign(params, editModel)
     const res = await ppApi.optimizeRecalc({
       session_id: props.sessionId,
       pp_method: toBackendMethod(confirmedMethod.value),
-      params: { ...editModel },
+      params,
       d_precision: Number(configForm.dPrecision),
       t_precision: Number(configForm.tPrecision),
       l_precision: Number(configForm.lPrecision),
@@ -1335,8 +1342,6 @@ async function applyRecalc() {
       target.fitness = res.data.fitness
       target.is_feasible = Number(res.data.fitness || 0) >= feasibleThreshold.value - 1e-6
       isFeasible.value = solutions.value.some(s => Number(s.fitness || 0) >= feasibleThreshold.value - 1e-6)
-      solutions.value = normalizeSolutions(solutions.value)
-      selectedSolutionIdx.value = 0
       if (displayIsFeasible.value) warningText.value = ''
     }
     editing.value = false

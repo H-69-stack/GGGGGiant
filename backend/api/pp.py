@@ -210,6 +210,14 @@ def _estimate_volume_from_wt(results: dict) -> float:
     vol = float(np.sum(avg * ds))
     return max(0.0, vol)
 
+def _qa_summary_safe(qa):
+    try:
+        from core.pp.profile_qa.pipeline import qa_summary
+        return qa_summary(qa)
+    except Exception:
+        return {'present': bool(qa), 'status': (qa or {}).get('status')}
+
+
 # In-memory sessions (follows rfm.py / normal.py pattern)
 _pp_sessions = {}
 _session_lock = threading.Lock()
@@ -296,6 +304,7 @@ def upload():
                         sess['progress'] = {'pct': pct, 'message': msg, 'done': False, 'error': None}
 
             file_type = 'stp' if is_stp else 'stl'
+            t_stp = time.perf_counter()
             analysis = analyze_tube(
                 save_path,
                 file_type=file_type,
@@ -303,6 +312,7 @@ def upload():
                 sparse_step_mm=sparse_step_mm,
                 progress_callback=progress_cb,
             )
+            stp_elapsed_s = time.perf_counter() - t_stp
 
             if 'error' in analysis:
                 with _session_lock:
@@ -366,6 +376,7 @@ def upload():
             session_results['from_database'] = False
 
             # Build wall_thickness_data for optimization compatibility
+            from core.pp.profile_qa.key_section import xy_from_section_row
             sections_full = session_results.get('sections_full', [])
             wt_data = []
             for sf in sections_full:
@@ -374,19 +385,39 @@ def upload():
                     '外径周长(mm)': sf.get('perimeter', 0),
                     '壁厚(mm)': sf.get('wall_thickness'),
                 }
-                if sf.get('x_length') is not None:
-                    entry['x_length'] = sf['x_length']
-                    entry['y_length'] = sf['y_length']
+                size = xy_from_section_row(sf)
+                if size:
+                    entry['x_length'] = round(float(size[0]), 4)
+                    entry['y_length'] = round(float(size[1]), 4)
                 wt_data.append(entry)
             session_results['wall_thickness_data'] = wt_data
             session_results['centerline_perimeter_data'] = wt_data
+
+            # Formline QA (monotonic / straight / manual). Never overwrites raw records.
+            try:
+                from core.pp.profile_qa.pipeline import initialize_qa_from_records
+                session_results['qa'] = initialize_qa_from_records(
+                    wt_data,
+                    centerline_length=session_results.get('centerline_length'),
+                    profile_source='stp_raw',
+                    original_filename=file.filename,
+                )
+            except Exception as qa_exc:
+                logger.warning("PP profile QA failed (analysis kept): %s", qa_exc, exc_info=True)
+                session_results['qa'] = {
+                    'status': 'QA_INVALID_INPUT',
+                    'reason': 'qa_internal_error',
+                    'warnings': ['形线质量检查内部异常，请重试或改用手工数据。'],
+                    'raw_profile': None,
+                }
 
             # Formline analysis
             fl_result = analyze_formline_from_data(
                 wt_data, tolerance=1.0, min_segment_length=50.0,
                 trend_tolerance=0.01, min_point_count=30
             )
-            session_results['L4'] = fl_result.get('statistics', {}).get('total_length', 0.0) if fl_result.get('has_segments') else 0.0
+            session_results['L4'] = 0.0
+            session_results['formline_length'] = session_results.get('centerline_length') or session_results.get('actual_z_length') or 0.0
             session_results['segments'] = {}
 
             progress_cb(100, '分析完成')
@@ -395,6 +426,15 @@ def upload():
                 sess = _pp_sessions[session_id]
                 sess['results'] = session_results
                 sess['progress'] = {'pct': 100, 'message': '分析完成', 'done': True, 'error': None}
+                try:
+                    from core.pp.dev_cache import persist_from_session
+                    persist_from_session(
+                        session_id, sess,
+                        stp_elapsed_s=stp_elapsed_s,
+                        increment_stp=True, increment_qa=True,
+                    )
+                except Exception:
+                    logger.debug("DEV STP cache persist skipped", exc_info=True)
 
         except Exception as e:
             logger.error(f"PP analysis error: {e}", exc_info=True)
@@ -470,6 +510,7 @@ def session_info():
         'engineer_bending_decision': r.get('engineer_bending_decision'),
         'final_bending_decision': r.get('final_bending_decision', 'program'),
         'L4': r.get('L4', 0),
+        'formline_length': r.get('formline_length'),
         'segments': r.get('segments', {}),
         'center_line': r.get('center_line', {'points': [], 'total_length': 0}),
         'sections': r.get('sections', []),
@@ -479,6 +520,7 @@ def session_info():
         'mesh_data': r.get('mesh_data'),
         'manual_segments': r.get('manual_segments'),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
+        'qa_summary': _qa_summary_safe(r.get('qa')),
     })
 
 
@@ -588,8 +630,14 @@ def formline():
         min_point_count=data.get('min_point_count', 30),
     )
 
-    # Update L4 in session
-    if fl.get('has_segments'):
+    # Update L4 in session only when QA has not already confirmed straight segments.
+    qa = sess['results'].get('qa') or {}
+    confirmed = [s for s in (qa.get('straight_segments') or []) if s.get('status') == 'confirmed']
+    if confirmed:
+        sess['results']['L4'] = float(qa.get('L4') or 0)
+        cl = float(sess['results'].get('centerline_length') or sess['results'].get('actual_z_length') or 0)
+        sess['results']['formline_length'] = max(0.0, cl - sess['results']['L4'])
+    elif fl.get('has_segments'):
         sess['results']['L4'] = fl['statistics']['total_length']
     else:
         sess['results']['L4'] = 0.0
@@ -727,7 +775,7 @@ def viz_3d():
 
 @pp_bp.route('/apply-to-optimization', methods=['POST'])
 def apply_to_optimization():
-    """Mark session ready for TAB2."""
+    """Mark session ready for TAB2. Requires an explicit non-empty formline choice."""
     data = request.get_json(silent=True) or {}
     session_id = data.get('session_id')
     if not session_id:
@@ -736,8 +784,59 @@ def apply_to_optimization():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
+    qa = sess['results'].get('qa')
+    if not qa:
+        try:
+            from core.pp.profile_qa.pipeline import initialize_qa_from_records
+            wt = sess['results'].get('wall_thickness_data') or sess['results'].get('centerline_perimeter_data') or []
+            qa = initialize_qa_from_records(
+                wt,
+                centerline_length=sess['results'].get('centerline_length'),
+                profile_source='stp_raw',
+            )
+            sess['results']['qa'] = qa
+        except Exception as qa_exc:
+            logger.warning("QA before apply-to-optimization failed: %s", qa_exc)
+            return jsonify({
+                'success': False,
+                'code': 'QA_INTERNAL_ERROR',
+                'message': '形线质量检查失败，不能进入工艺优化。',
+            }), 409
+    try:
+        from core.pp.profile_qa.pipeline import (
+            apply_qa_lengths_to_results,
+            choose_profile,
+            working_to_wall_thickness_records,
+        )
+        clen = sess['results'].get('centerline_length') or sess['results'].get('actual_z_length')
+        choice = data.get('profile_choice') or qa.get('profile_choice')
+        qa = choose_profile(qa, choice, centerline_length=clen)
+        overlay = working_to_wall_thickness_records(qa, sess['results'].get('wall_thickness_data') or [])
+        if not overlay:
+            return jsonify({
+                'success': False,
+                'code': 'QA_PROFILE_EMPTY',
+                'message': '所选形线为空，不能传入后续工艺规划。',
+            }), 409
+        sess['results']['qa'] = qa
+        sess['results']['wall_thickness_data'] = overlay
+        sess['results']['centerline_perimeter_data'] = overlay
+        apply_qa_lengths_to_results(sess['results'], qa)
+        sess['results']['qa_final_ready'] = True
+    except Exception as exc:
+        from core.pp.profile_qa.state import QaStateError
+        if isinstance(exc, QaStateError):
+            return jsonify({'success': False, **exc.as_dict()}), 409
+        logger.exception("apply-to-optimization profile commit failed")
+        return jsonify({'success': False, 'code': 'QA_INTERNAL_ERROR', 'message': str(exc)}), 500
     sess['ready_for_tab2'] = True
-    return jsonify({'success': True, 'message': '已解锁工艺优化'})
+    return jsonify({
+        'success': True,
+        'message': '已解锁工艺优化',
+        'L4': sess['results']['L4'],
+        'formline_length': sess['results']['formline_length'],
+        'profile_choice': qa.get('profile_choice'),
+    })
 
 
 # ─────────────────────────── Clear mesh cache ───────────────────────────
@@ -852,6 +951,19 @@ def tubes_load():
                 'tube_id': int(tube_id),
             }
 
+        try:
+            if not results.get('qa'):
+                from core.pp.profile_qa.pipeline import initialize_qa_from_records
+                wt = results.get('wall_thickness_data') or results.get('centerline_perimeter_data') or []
+                results['qa'] = initialize_qa_from_records(
+                    wt,
+                    centerline_length=results.get('centerline_length'),
+                    profile_source='stp_raw',
+                    original_filename=record.get('display_name') or record.get('file_name') or '',
+                )
+        except Exception as qa_exc:
+            logger.warning("PP QA on DB load failed: %s", qa_exc)
+
         return jsonify({
             'success': True,
             'session_id': session_id,
@@ -927,6 +1039,36 @@ def tubes_save():
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
 
     results = sess['results']
+
+    qa = results.get('qa')
+    if qa:
+        try:
+            from core.pp.profile_qa.pipeline import (
+                apply_qa_lengths_to_results,
+                choose_profile,
+                working_to_wall_thickness_records,
+            )
+            clen = results.get('centerline_length') or results.get('actual_z_length')
+            choice = data.get('profile_choice') or qa.get('profile_choice')
+            qa = choose_profile(qa, choice, centerline_length=clen)
+            overlay = working_to_wall_thickness_records(qa, results.get('wall_thickness_data') or [])
+            if not overlay:
+                return jsonify({
+                    'success': False,
+                    'code': 'QA_PROFILE_EMPTY',
+                    'message': '所选形线为空，不能保存到后续工艺规划。',
+                }), 409
+            results['qa'] = qa
+            results['wall_thickness_data'] = overlay
+            results['centerline_perimeter_data'] = overlay
+            apply_qa_lengths_to_results(results, qa)
+            sess['results'] = results
+        except Exception as exc:
+            from core.pp.profile_qa.state import QaStateError
+            if isinstance(exc, QaStateError):
+                return jsonify({'success': False, **exc.as_dict()}), 409
+            logger.exception("tubes_save profile commit failed")
+            return jsonify({'success': False, 'code': 'QA_INTERNAL_ERROR', 'message': str(exc)}), 500
 
     # Bundle the user-confirmed wall-thickness segmentation alongside the
     # auto-analysis. This is what "把长度-壁厚对应关系" actually persists.
@@ -1165,9 +1307,17 @@ def save_manual_params():
         or 0.0
     )
     errors = []
-    if tl_t_values['TL1'] <= 0:
-        errors.append('TL1 长度必须大于 0')
-    if tl_t_values['T1'] <= 0:
+    try:
+        from core.pp.profile_qa.wall_thickness_confirm import validate_wall_thickness
+        wt_check = validate_wall_thickness(tl_t_values)
+        if not wt_check.get('ok'):
+            errors.extend(wt_check.get('errors') or [wt_check.get('message') or '壁厚确认数据不完整'])
+    except Exception:
+        if tl_t_values['TL1'] <= 0:
+            errors.append('请填写壁厚 T1 对应的长度 TL1。')
+        if tl_t_values['T1'] <= 0:
+            errors.append('T1 壁厚必须大于 0')
+    if tl_t_values['T1'] <= 0 and 'T1 壁厚必须大于 0' not in errors:
         errors.append('T1 壁厚必须大于 0')
     if tl_t_values['TLM1'] > 0 and tl_t_values['T2'] <= 0:
         errors.append('当 TLM1 ≠ 0 时，T2 必须有值')

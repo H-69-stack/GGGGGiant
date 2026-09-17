@@ -647,8 +647,8 @@ async function handleSave() {
   // Validate
   const v = tlTValues.value
   const errs = []
-  if (v.TL1 <= 0 && v.TL4 <= 0) errs.push('TL1 / TL4 至少有一个大于 0')
-  if (v.T1 <= 0 && v.TL1 > 0) errs.push('TL1 > 0 时 T1 必须 > 0')
+  if (v.T1 > 0 && !(v.TL1 > 0)) errs.push('请填写壁厚 T1 对应的长度 TL1。')
+  if (v.T1 <= 0) errs.push('T1 壁厚必须大于 0')
   if (v.TLM1 > 0 && v.T2 <= 0) errs.push('TLM1 > 0 时 T2 必须 > 0')
   if (v.TLM2 > 0 && v.T3 <= 0) errs.push('TLM2 > 0 时 T3 必须 > 0')
   if (v.TLM3 > 0 && v.T4 <= 0) errs.push('TLM3 > 0 时 T4 必须 > 0')

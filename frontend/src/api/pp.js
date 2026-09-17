@@ -31,8 +31,87 @@ export const ppApi = {
   viz3d(id) {
     return api.get(`/api/pp/viz/3d?id=${encodeURIComponent(id)}`)
   },
-  applyToOptimization(id) {
-    return api.post('/api/pp/apply-to-optimization', { session_id: id })
+  applyToOptimization(id, profileChoice = null) {
+    const body = { session_id: id }
+    if (profileChoice) body.profile_choice = profileChoice
+    return api.post('/api/pp/apply-to-optimization', body)
+  },
+  qa(id) {
+    return api.get(`/api/pp/qa?id=${encodeURIComponent(id)}`)
+  },
+  qaRerun(id) {
+    return api.post('/api/pp/qa/rerun', { session_id: id })
+  },
+  qaPreviewSmooth(id) {
+    return api.post('/api/pp/qa/preview-smooth', { session_id: id })
+  },
+  qaConfirmSmooth(id, confirmedBy = '') {
+    return api.post('/api/pp/qa/confirm-smooth', { session_id: id, confirmed_by: confirmedBy })
+  },
+  qaRejectSmooth(id, confirmedBy = '') {
+    return api.post('/api/pp/qa/reject-smooth', { session_id: id, confirmed_by: confirmedBy })
+  },
+  qaConfirmStraight(id, segmentId, confirmedBy = '') {
+    return api.post('/api/pp/qa/confirm-straight', { session_id: id, segment_id: segmentId, confirmed_by: confirmedBy })
+  },
+  qaRejectStraight(id, segmentId, confirmedBy = '') {
+    return api.post('/api/pp/qa/reject-straight', { session_id: id, segment_id: segmentId, confirmed_by: confirmedBy })
+  },
+  qaFinalizeStraight(id, confirmedIds = [], confirmedBy = '') {
+    return api.post('/api/pp/qa/finalize-straight', {
+      session_id: id,
+      confirmed_ids: confirmedIds,
+      confirmed_by: confirmedBy,
+    })
+  },
+  qaXlsxTemplateUrl() {
+    return '/api/pp/qa/xlsx-template'
+  },
+  qaDownloadTemplate() {
+    return api.get('/api/pp/qa/xlsx-template', { responseType: 'blob' })
+  },
+  qaUploadXlsx(formData) {
+    return api.post('/api/pp/qa/upload-xlsx', formData, { headers: { 'Content-Type': 'multipart/form-data' } })
+  },
+  qaSelectProfile(id, choice) {
+    return api.post('/api/pp/qa/select-profile', { session_id: id, choice })
+  },
+  qaConfirmWallLength(id, values, correctionSide = null, confirmedBy = '', extra = {}) {
+    const body = { session_id: id, values, confirmed_by: confirmedBy }
+    if (correctionSide) body.correction_side = correctionSide
+    if (extra.small_end_correction_mm != null && extra.small_end_correction_mm !== '') {
+      body.small_end_correction_mm = Number(extra.small_end_correction_mm)
+    }
+    return api.post('/api/pp/qa/confirm-wall-length', body)
+  },
+  qaSearchKeySection(id, length, width, expectedS = null) {
+    const body = { session_id: id, length, width }
+    if (expectedS != null && expectedS !== '') body.expected_s_mm = Number(expectedS)
+    return api.post('/api/pp/qa/search-key-section', body)
+  },
+  qaSaveKeySection(id, payload = {}) {
+    return api.post('/api/pp/qa/save-key-section', { session_id: id, ...payload })
+  },
+  qaDeleteKeySection(id, recordId) {
+    return api.post('/api/pp/qa/delete-key-section', { session_id: id, record_id: recordId })
+  },
+  qaFinalProfile(id) {
+    return api.get(`/api/pp/qa/final-profile?id=${encodeURIComponent(id)}`)
+  },
+  devStatus() {
+    return api.get('/api/pp/dev/status')
+  },
+  devRerunQa() {
+    return api.post('/api/pp/dev/rerun-qa', {})
+  },
+  devRereadStp() {
+    return api.post('/api/pp/dev/reread-stp', {})
+  },
+  devFixtures() {
+    return api.get('/api/pp/dev/fixtures')
+  },
+  devLoadFixture(filename, algorithm = 'A') {
+    return api.post('/api/pp/dev/load-fixture', { filename, algorithm })
   },
   clearMeshCache() {
     return api.post('/api/pp/clear-mesh-cache')
@@ -47,12 +126,14 @@ export const ppApi = {
   deleteTubes(ids) {
     return api.post('/api/pp/tubes/delete', { ids })
   },
-  saveTube(id, displayName = '', manualSegments = null) {
-    return api.post('/api/pp/tubes/save', {
+  saveTube(id, displayName = '', manualSegments = null, profileChoice = null) {
+    const body = {
       session_id: id,
       display_name: displayName,
       manual_segments: manualSegments,
-    })
+    }
+    if (profileChoice) body.profile_choice = profileChoice
+    return api.post('/api/pp/tubes/save', body)
   },
   renameTube(id, name) {
     return api.post('/api/pp/tubes/rename', { tube_id: id, name })

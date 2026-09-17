@@ -3,20 +3,49 @@
 特点：
   - 端口固定 5050，对齐前端 Vite 代理（frontend/vite.config.js 代理到 5050）。
   - 默认关闭许可证门禁（GTAPP_LICENSE_GATE=0），调试时不被许可证拦。
-    注意：该开关只在 dev 通道生效；release 镜像里门禁恒开，本脚本不影响线上。
+  - 开启 Werkzeug 热重载（debug=True, use_reloader=True）。
+  - 开启 DEV QA 面板 API（GTAPP_DEV_TOOLS=1）。release 通道下该开关无效。
 
 用法：
-    conda activate giant
-    cd backend
-    python run_dev.py
-然后前端另开一个终端： cd frontend && npm run dev  （打开 http://localhost:3000）
+    仓库根目录 .\\dev.ps1
+    或：cd backend && python run_dev.py
+然后前端： cd frontend && npm run dev  （打开 http://localhost:3000 ，不要打开 5050）
 """
 import os
 
 # 必须在导入 config / app 之前设置，使其在模块加载时生效。
 os.environ.setdefault("GTAPP_LICENSE_GATE", "0")
+os.environ.setdefault("GTAPP_DEV_TOOLS", "1")
 
+import dev_reload_marker  # noqa: F401, E402 — watched by the reloader
 from app import create_app, socketio  # noqa: E402
+
+# Werkzeug watchdog matches POSIX globs against Windows paths, so `*/data/*`
+# does not ignore `D:\...\data\exports\...`. Do not add `*.zip` here: Werkzeug
+# already watches `*.zip` (zipimport) and watchdog rejects the same pattern in
+# both include and exclude.
+_RELOADER_EXCLUDE = [
+    "*/data/*",
+    "*\\data\\*",
+    "*/uploads/*",
+    "*\\uploads\\*",
+    "*/cache/*",
+    "*\\cache\\*",
+    "*/__pycache__/*",
+    "*\\__pycache__\\*",
+    "*/.git/*",
+    "*\\.git\\*",
+    "*/node_modules/*",
+    "*\\node_modules\\*",
+    "*/tests/fixtures/*",
+    "*\\tests\\fixtures\\*",
+    "*.stp",
+    "*.step",
+    "*.stl",
+    "*.xlsx",
+    "*.dxf",
+    "*.db",
+]
 
 if __name__ == "__main__":
     app = create_app()
@@ -24,6 +53,8 @@ if __name__ == "__main__":
         app,
         host="127.0.0.1",
         port=5050,
-        debug=False,
+        debug=True,
+        use_reloader=True,
+        exclude_patterns=_RELOADER_EXCLUDE,
         allow_unsafe_werkzeug=True,
     )

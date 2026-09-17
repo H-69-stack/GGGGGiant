@@ -103,96 +103,33 @@
           </div>
         </template>
 
-        <!-- ═══════════ 壁厚分段确认面板 ═══════════ -->
-        <div class="manual-panel" v-if="infoReady">
-          <div class="manual-title">壁厚分段确认</div>
+        <PpDevQaPanel
+          v-if="isDevBuild"
+          class="dev-qa-slot"
+          @restore="onDevRestore"
+          @refreshed="onDevRefreshed"
+        />
+      </div>
 
-          <!-- ① 段数 -->
-          <div class="manual-row">
-            <span class="manual-label">壁厚段数</span>
-            <div class="seg-choice">
-              <button
-                v-for="n in [1, 2, 3, 4]"
-                :key="n"
-                class="seg-btn"
-                :class="{ active: manualSegmentCount === n }"
-                @click="setSegmentCount(n)"
-              >{{ n }} 段</button>
-            </div>
-          </div>
-
-          <!-- ② 每段壁厚输入 -->
-          <div class="manual-row">
-            <span class="manual-label">各段壁厚 (mm)</span>
-            <div class="thk-inputs">
-              <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
-                <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
-                <input
-                  type="number"
-                  class="thk-input"
-                  :value="t"
-                  step="0.1"
-                  min="0"
-                  @input="updateThickness(i, $event.target.value)"
-                >
-              </div>
-            </div>
-          </div>
-
-          <!-- ③ 长度滑动条 -->
-          <div class="manual-row">
-            <span class="manual-label">各段长度 (mm)</span>
-            <div class="slider-block" v-if="manualSegmentCount > 1">
-              <div
-                ref="sliderTrackRef"
-                class="slider-track"
-                @mousedown="onTrackMouseDown"
-              >
-                <!-- Colored zone segments -->
-                <div
-                  v-for="(zone, i) in zoneRanges"
-                  :key="`zone-${i}`"
-                  class="slider-zone"
-                  :class="{ transition: zone.isTransition }"
-                  :style="{
-                    left: (zone.start / centerlineLength * 100) + '%',
-                    width: ((zone.end - zone.start) / centerlineLength * 100) + '%',
-                    background: zone.color,
-                  }"
-                ></div>
-                <!-- Handle thumbs -->
-                <div
-                  v-for="(b, i) in manualBoundaries"
-                  :key="`thumb-${i}`"
-                  class="slider-thumb"
-                  :class="{ dragging: draggingIdx === i }"
-                  :style="{ left: (b / centerlineLength * 100) + '%' }"
-                  @mousedown.stop="startDrag(i, $event)"
-                ></div>
-              </div>
-              <div class="boundary-inputs">
-                <div
-                  class="boundary-input-block"
-                  v-for="(seg, i) in segmentLengths"
-                  :key="`len-${i}`"
-                >
-                  <span class="bd-label" :class="{ transition: seg.isTransition }">{{ seg.label }}</span>
-                  <input
-                    type="number"
-                    class="bd-input"
-                    :value="seg.length.toFixed(1)"
-                    step="0.1"
-                    min="0"
-                    :max="centerlineLength"
-                    @change="updateSegmentLength(i, $event.target.value)"
-                  >
-                </div>
-              </div>
-            </div>
-            <div class="slider-empty" v-else>
-              单段壁厚：覆盖全长 0 – {{ centerlineLength.toFixed(1) }} mm
-            </div>
-          </div>
+      <!-- Metrics -->
+      <div class="metrics" v-if="infoReady">
+        <div class="stats-card">
+          <h3>中心线</h3>
+          <div class="metric-row"><span class="metric-label">长度</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}</span></div>
+        </div>
+        <div class="stats-card">
+          <h3>截面周长</h3>
+          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ perimAvg }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">最小值</span><span class="metric-value">{{ perimMin }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">最大值</span><span class="metric-value">{{ perimMax }} mm</span></div>
+        </div>
+        <div class="stats-card" v-if="thicknessStats">
+          <h3>壁厚</h3>
+          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(1) }} / {{ thicknessStats.max_mm?.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value">{{ thicknessStats.count }}</span></div>
         </div>
       </div>
 
@@ -231,121 +168,369 @@
         </div>
       </div>
 
-      <!-- Save action after section-data block -->
-      <div class="bottom-actions" v-if="infoReady">
-        <button class="action-btn" @click="handleSaveToDb">保存到数据库</button>
-      </div>
-
-      <!-- Display settings -->
-      <div class="display-settings" v-if="infoReady">
-        <div class="display-settings-title">显示设置</div>
-        <div class="group">
-          <label class="toggle"><span>原始网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
-          <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
-          <label class="toggle"><span>截面轮廓 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
-        </div>
-        <div class="group">
-          <label class="label-group">
-            网格透明度
-            <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
-          </label>
-        </div>
-        <div class="legend">
-          <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
-          <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
-        </div>
-      </div>
-
-      <!-- Metrics -->
-      <div class="metrics" v-if="infoReady">
-        <div class="stats-card">
-          <h3>中心线</h3>
-          <div class="metric-row"><span class="metric-label">长度</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}</span></div>
-        </div>
-        <div class="stats-card">
-          <h3>截面周长</h3>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ perimAvg }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小值</span><span class="metric-value">{{ perimMin }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最大值</span><span class="metric-value">{{ perimMax }} mm</span></div>
-        </div>
-        <div class="stats-card" v-if="thicknessStats">
-          <h3>壁厚</h3>
-          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(1) }} / {{ thicknessStats.max_mm?.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value">{{ thicknessStats.count }}</span></div>
-        </div>
-      </div>
-
     </aside>
 
     <!-- ═══════════ MAIN AREA ═══════════ -->
     <main class="main-area">
-      <!-- 3D Viewport -->
-      <div class="viewport" ref="viewportRef">
-        <!-- Loading overlay -->
-        <div class="loading-overlay" v-if="analyzing">
-          <div class="spinner"></div>
-          <div class="progress-container">
-            <div class="progress-message">{{ progressMsg || '准备中...' }}</div>
-            <div class="progress-bar-bg">
-              <div class="progress-bar-fill" :style="{ width: progressPct + '%' }"></div>
-            </div>
-          </div>
+      <!-- 3D Viewport + display settings -->
+      <section class="viewport-panel">
+        <div class="viewport-wrap">
+        <div class="viewport-toolbar" v-if="infoReady">
+          <span class="viewport-toolbar-title">3D 预览</span>
+          <label class="toggle"><span>原始网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
+          <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
+          <label class="toggle"><span>截面轮廓 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
+          <label class="opacity-inline">
+            网格透明度
+            <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
+          </label>
+          <span class="legend">
+            <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
+            <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
+          </span>
+          <span class="viewport-scroll-hint">滚轮上滑页面，Ctrl+滚轮缩放模型</span>
         </div>
 
-        <!-- Status text -->
-        <div class="status-text">{{ statusText }}</div>
-
-        <!-- Cross-section panel -->
-        <div class="cross-section-panel" v-if="csPanelVisible">
-          <div class="cs-header">
-            <span class="cs-title">截面详情 #{{ csIdx }}</span>
-            <button class="cs-close" @click="csPanelVisible = false">&times;</button>
-          </div>
-          <canvas ref="csCanvasRef" class="cs-canvas" width="300" height="260"></canvas>
-          <div class="cs-info">{{ csInfoText }}</div>
-        </div>
-      </div>
-
-      <!-- Chart area -->
-      <div class="chart-area" v-if="infoReady && sectionsFull.length">
-        <div class="chart-box">
-          <div class="chart-title-row">
-            <div>
-              <div class="chart-title">截面周长 (mm)</div>
-              <div class="chart-subtitle">按住左键拖动选择异常区间，松开后自动平滑填补</div>
+        <div class="viewport" ref="viewportRef">
+          <div class="loading-overlay" v-if="analyzing">
+            <div class="spinner"></div>
+            <div class="progress-container">
+              <div class="progress-message">{{ progressMsg || '准备中...' }}</div>
+              <div class="progress-bar-bg">
+                <div class="progress-bar-fill" :style="{ width: progressPct + '%' }"></div>
+              </div>
             </div>
+          </div>
+
+          <div class="status-text">{{ statusText }}</div>
+
+          <div class="cross-section-panel" v-if="csPanelVisible">
+            <div class="cs-header">
+              <span class="cs-title">截面详情 #{{ csIdx }}</span>
+              <button class="cs-close" @click="csPanelVisible = false">&times;</button>
+            </div>
+            <canvas ref="csCanvasRef" class="cs-canvas" width="300" height="260"></canvas>
+            <div class="cs-info">{{ csInfoText }}</div>
+          </div>
+        </div>
+        </div>
+      </section>
+
+      <div class="workbench">
+        <!-- 壁厚确认 + 壁厚曲线 -->
+        <section class="confirm-row" v-if="infoReady">
+          <div class="manual-panel">
+            <div class="manual-title">壁厚分段确认</div>
+            <p class="manual-hint">按工程分段手填壁厚与图纸长度。单段时 TL1 即为图纸总长，必须填写；多段时图纸总长为各填写长度之和。不再用 STP 读取长度自动填充。</p>
+
+            <div class="manual-row">
+              <span class="manual-label">壁厚段数</span>
+              <div class="seg-choice">
+                <button
+                  v-for="n in [1, 2, 3, 4]"
+                  :key="n"
+                  class="seg-btn"
+                  :class="{ active: manualSegmentCount === n }"
+                  @click="setSegmentCount(n)"
+                >{{ n }} 段</button>
+              </div>
+            </div>
+
+            <div class="manual-row">
+              <span class="manual-label">各段壁厚 (mm)</span>
+              <div class="thk-inputs">
+                <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
+                  <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
+                  <input
+                    type="number"
+                    class="thk-input"
+                    :value="t"
+                    step="0.1"
+                    min="0"
+                    @input="updateThickness(i, $event.target.value)"
+                  >
+                </div>
+              </div>
+            </div>
+
+            <div class="manual-row" v-if="manualSegmentCount > 1">
+              <span class="manual-label">壁厚区间</span>
+              <div class="slider-block">
+                <div
+                  ref="sliderTrackRef"
+                  class="slider-track"
+                  @mousedown="onTrackMouseDown"
+                >
+                  <div
+                    v-for="(zone, i) in zoneRanges"
+                    :key="`zone-${i}`"
+                    class="slider-zone"
+                    :class="{ transition: zone.isTransition }"
+                    :style="{
+                      left: (zone.start / centerlineLength * 100) + '%',
+                      width: ((zone.end - zone.start) / centerlineLength * 100) + '%',
+                      background: zone.color,
+                    }"
+                  ></div>
+                  <div
+                    v-for="(b, i) in manualBoundaries"
+                    :key="`thumb-${i}`"
+                    class="slider-thumb"
+                    :class="{ dragging: draggingIdx === i }"
+                    :style="{ left: (b / centerlineLength * 100) + '%' }"
+                    @mousedown.stop="startDrag(i, $event)"
+                  ></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="manual-row">
+              <span class="manual-label">图纸长度 (mm)</span>
+              <div class="thk-inputs">
+                <div class="thk-input-block" v-for="key in drawingLengthKeys" :key="`draw-${key}`">
+                  <span class="thk-tag" :class="{ transition: key.startsWith('TLM') }">{{ key }}</span>
+                  <input
+                    type="number"
+                    class="thk-input"
+                    :value="drawingLengths[key] ?? ''"
+                    step="0.1"
+                    min="0"
+                    :placeholder="drawingLengthPlaceholder(key)"
+                    @input="updateDrawingLength(key, $event.target.value)"
+                  >
+                </div>
+              </div>
+              <div class="drawing-total">
+                <template v-if="manualSegmentCount === 1">TL1 即为图纸总长，必须填写。</template>
+                <template v-else>图纸总长：{{ fmtLen(drawingLengthTotal) }} mm（各填写长度之和）</template>
+              </div>
+            </div>
+
+            <div class="manual-row">
+              <button class="action-btn primary" :disabled="lengthBusy" @click="handleConfirmWallLength()">
+                {{ lengthBusy ? '校验中...' : '确认壁厚并校验长度' }}
+              </button>
+            </div>
+            <p v-if="lengthHint" class="manual-hint">{{ lengthHint }}</p>
+            <div v-if="needsTrimSide" class="side-choice">
+              <p class="manual-hint">两端截面尺寸接近，请确认截短/补长方向：</p>
+              <button class="seg-btn" @click="handleConfirmWallLength('start')">起点端</button>
+              <button class="seg-btn" @click="handleConfirmWallLength('end')">终点端</button>
+            </div>
+          </div>
+
+          <div class="chart-stack">
+            <div class="chart-box">
+              <div class="chart-title">壁厚 (mm)</div>
+              <div class="chart-canvas-wrap">
+                <canvas v-if="sectionsFull.length" ref="thicknessChartRef"></canvas>
+                <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
+              </div>
+            </div>
+            <div class="chart-box">
+              <div class="chart-title-row">
+                <div>
+                  <div class="chart-title">截面周长 (mm)</div>
+                  <div class="chart-subtitle">{{ perimeterChartSubtitle }}</div>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas
+                  v-if="sectionsFull.length"
+                  ref="perimeterChartRef"
+                  class="perimeter-chart-canvas"
+                ></canvas>
+                <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 长度校验：位于形线平滑之前 -->
+        <section class="length-row" v-if="infoReady">
+          <div class="length-panel">
+            <div class="manual-title">长度校验</div>
+            <div v-if="lengthValidation" class="length-metrics">
+              <div>图纸总长：{{ fmtLen(lengthValidation.drawing_length) }} mm</div>
+              <div>STP读取管件长度：{{ fmtLen(lengthValidation.stp_length) }} mm</div>
+              <div>长度差异（STP − 图纸）：{{ fmtSigned(lengthValidation.difference) }} mm</div>
+              <div>校验状态：{{ lengthStatusLabel }}</div>
+              <div v-if="smallEndLabel">小径端：{{ smallEndLabel }}</div>
+            </div>
+            <p v-else class="manual-hint">确认壁厚分段后，将按图纸总长与 STP 轴向长度进行校验。</p>
+            <div v-if="lengthReady && lengthNeedsCorrection" class="split-correction">
+              <p class="manual-hint">
+                轴向坐标 s 从当前形线起点 0 起算，与关键截面预计/实际位置同一参考端。
+                只填小径端修正量；大径端由长度守恒自动计算。正数=该端补长，负数=该端截短。
+                留空则保持默认：全部差异由小径端承担。
+              </p>
+              <div class="thk-inputs">
+                <div class="thk-input-block">
+                  <span class="thk-tag">小径端修正</span>
+                  <input
+                    type="number"
+                    class="thk-input"
+                    v-model.number="smallEndCorrection"
+                    step="0.1"
+                    placeholder="mm"
+                  >
+                </div>
+                <div class="thk-input-block">
+                  <span class="thk-tag">大径端修正</span>
+                  <input type="text" class="thk-input" :value="fmtSigned(largeEndCorrection)" disabled>
+                </div>
+                <button class="seg-btn active" :disabled="lengthBusy" @click="handleApplySplitCorrection">
+                  按分配修正形线
+                </button>
+              </div>
+            </div>
+            <el-alert
+              v-if="lengthAlertText"
+              :title="lengthAlertText"
+              :type="lengthAlertType"
+              :closable="false"
+              style="margin-top: 10px"
+            />
+          </div>
+        </section>
+
+        <section class="key-row" v-if="infoReady">
+          <div class="key-panel">
+            <div class="manual-title">关键截面校验</div>
+            <p class="manual-hint">
+              请先完成长度校验。在当前形线上查找图纸截面（容差 ±1 mm）。
+              预计位置与实际匹配位置使用同一轴向坐标：中心线弧长 s，从形线起点 0 起算。
+              位置偏差 = 实际位置 − 预计位置（保留正负号）。
+            </p>
+            <div class="thk-inputs" style="margin-bottom: 10px">
+              <div class="thk-input-block">
+                <span class="thk-tag">截面长度</span>
+                <input type="number" class="thk-input" v-model.number="keyLength" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
+              </div>
+              <div class="thk-input-block">
+                <span class="thk-tag">截面宽度</span>
+                <input type="number" class="thk-input" v-model.number="keyWidth" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
+              </div>
+              <div class="thk-input-block">
+                <span class="thk-tag">预计位置</span>
+                <input type="number" class="thk-input" v-model.number="keyExpectedS" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
+              </div>
+              <button class="seg-btn active" :disabled="keyBusy || !lengthReady" @click="handleSearchKeySection">查找可能位置</button>
+              <button class="seg-btn" :disabled="!lengthReady" @click="resetKeyInputs">新增关键截面</button>
+            </div>
+            <el-alert
+              v-if="!lengthReady"
+              title="请先完成长度校验，再进行关键截面查找。"
+              type="info"
+              :closable="false"
+              style="margin-bottom: 10px"
+            />
+            <el-alert
+              v-if="qaState?.key_section_stale_message"
+              :title="qaState.key_section_stale_message"
+              type="warning"
+              :closable="false"
+              style="margin-bottom: 10px"
+            />
+            <p v-if="keySearchMessage" class="manual-hint">{{ keySearchMessage }}</p>
+            <el-table
+              v-if="keyCandidates.length"
+              :data="keyCandidates"
+              border
+              stripe
+              max-height="280"
+              highlight-current-row
+              row-key="range_index"
+              @current-change="onKeyCandidateChange"
+              style="margin-bottom: 10px"
+            >
+              <el-table-column label="轴向范围" min-width="160">
+                <template #default="{ row }">{{ formatKeyRange(row) }}</template>
+              </el-table-column>
+              <el-table-column label="点数" width="70">
+                <template #default="{ row }">{{ row.point_count || 1 }}</template>
+              </el-table-column>
+              <el-table-column label="实际长度" min-width="100">
+                <template #default="{ row }">{{ Number(row.actual_length).toFixed(2) }}</template>
+              </el-table-column>
+              <el-table-column label="实际宽度" min-width="100">
+                <template #default="{ row }">{{ Number(row.actual_width).toFixed(2) }}</template>
+              </el-table-column>
+              <el-table-column label="长度偏差" min-width="100">
+                <template #default="{ row }">{{ Number(row.length_delta).toFixed(3) }}</template>
+              </el-table-column>
+              <el-table-column label="宽度偏差" min-width="100">
+                <template #default="{ row }">{{ fmtSigned(row.width_delta) }}</template>
+              </el-table-column>
+              <el-table-column v-if="hasKeyExpected" label="预计位置" min-width="110">
+                <template #default="{ row }">{{ fmtLen(row.expected_s_mm ?? keyExpectedS) }}</template>
+              </el-table-column>
+              <el-table-column label="实际位置" min-width="110">
+                <template #default="{ row }">{{ fmtLen(row.s_mm) }}</template>
+              </el-table-column>
+              <el-table-column v-if="hasKeyExpected" label="位置偏差" min-width="110">
+                <template #default="{ row }">{{ fmtSigned(row.position_delta) }}</template>
+              </el-table-column>
+            </el-table>
+            <p v-if="keyCandidates.length > 1" class="manual-hint">点选一行只保存该段；不点选则保存全部段。</p>
             <button
-              v-if="lastPerimeterEdit"
-              class="chart-tool-btn"
-              @click="undoPerimeterSmooth"
-            >撤销平滑</button>
+              v-if="keyCandidates.length"
+              class="action-btn primary"
+              :disabled="keyBusy"
+              @click="handleSaveKeySection"
+            >保存校验记录</button>
+
+            <div class="manual-title" style="margin-top: 16px">已保存关键截面校验记录</div>
+            <el-empty v-if="!keyRecords.length" description="尚未保存记录" :image-size="48" />
+            <el-table v-else :data="keyRecords" border stripe max-height="280">
+              <el-table-column label="截面" width="70">
+                <template #default="{ row }">#{{ row.id }}</template>
+              </el-table-column>
+              <el-table-column label="长×宽" min-width="140">
+                <template #default="{ row }">
+                  {{ Number(row.target_length).toFixed(2) }} × {{ Number(row.target_width).toFixed(2) }}
+                </template>
+              </el-table-column>
+              <el-table-column label="预计位置" min-width="110">
+                <template #default="{ row }">{{ row.expected_s_mm == null ? '—' : fmtLen(row.expected_s_mm) + ' mm' }}</template>
+              </el-table-column>
+              <el-table-column label="实际位置" min-width="110">
+                <template #default="{ row }">{{ fmtLen(row.s_mm) }} mm</template>
+              </el-table-column>
+              <el-table-column label="位置偏差" min-width="110">
+                <template #default="{ row }">
+                  <span :class="{ stale: row.stale }">{{ row.position_delta == null ? '—' : fmtSigned(row.position_delta) + ' mm' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="" width="70" align="right">
+                <template #default="{ row }">
+                  <button class="db-row-btn danger" @click="handleDeleteKeySection(row.id)">✕</button>
+                </template>
+              </el-table-column>
+            </el-table>
           </div>
-          <canvas
-            ref="perimeterChartRef"
-            class="perimeter-chart-canvas"
-            @mousedown="onPerimeterChartMouseDown"
-            @mousemove="onPerimeterChartMouseMove"
-            @mouseup="onPerimeterChartMouseUp"
-            @mouseleave="onPerimeterChartMouseLeave"
-          ></canvas>
-        </div>
-        <div class="chart-box">
-          <div class="chart-title">壁厚 (mm)</div>
-          <canvas ref="thicknessChartRef"></canvas>
-        </div>
+        </section>
+
+        <!-- 形线质量检查：位于长度校验与关键截面校验之后 -->
+        <section class="qa-row">
+          <PpQaPanel
+            v-if="sessionId && infoReady"
+            ref="qaPanelRef"
+            class="qa-in-main"
+            :session-id="sessionId"
+            @update="onQaUpdate"
+            @display="onQaDisplay"
+          />
+          <div class="qa-placeholder" v-else>
+            <div class="manual-title">形线质量检查</div>
+            <p class="manual-hint">完成长度校验与关键截面校验后，在此确认直管段、选择采用的形线，并上传人工测量数据。</p>
+          </div>
+        </section>
       </div>
-      <div class="chart-area chart-area-empty" v-else>
-        <div class="chart-box">
-          <div class="chart-title">截面周长 (mm)</div>
-          <div class="chart-empty-text">请上传模型文件并开始分析</div>
-        </div>
-        <div class="chart-box">
-          <div class="chart-title">壁厚 (mm)</div>
-          <div class="chart-empty-text">请上传模型文件并开始分析</div>
-        </div>
+
+      <div class="save-bar" v-if="infoReady">
+        <span class="save-bar-hint">确认壁厚分段与形线来源后保存</span>
+        <button class="action-btn primary" @click="handleSaveToDb">保存到数据库</button>
       </div>
     </main>
   </div>
@@ -355,13 +540,19 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ppApi } from '../../api/pp'
+import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
+import PpQaPanel from '../../components/PpQaPanel.vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import { Chart, registerables } from 'chart.js'
 Chart.register(...registerables)
 
 // ── State ──
+const isDevBuild = import.meta.env.DEV
+const qaPanelRef = ref(null)
+const qaState = ref(null)
+const qaShowRaw = ref(true)
+const qaShowPreview = ref(false)
 const loadMode = ref('upload')
 const algorithm = ref('A')
 const subdivisionLevel = ref(2)
@@ -429,9 +620,6 @@ const perimeterChartRef = ref(null)
 const thicknessChartRef = ref(null)
 let perimChart = null
 let thickChart = null
-const perimeterSelection = ref(null)
-const lastPerimeterEdit = ref(null)
-let perimeterDrag = null
 
 // ── Manual wall-thickness segmentation ──
 // We use N segments (1..4) with 2*(N-1) movable boundaries between
@@ -439,6 +627,18 @@ let perimeterDrag = null
 const manualSegmentCount = ref(2)
 const manualThicknesses = ref([])
 const manualBoundaries = ref([])
+const drawingLengths = ref({ TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null })
+const lengthBusy = ref(false)
+const lengthHint = ref('')
+const needsTrimSide = ref(false)
+const keyLength = ref(null)
+const keyWidth = ref(null)
+const keyExpectedS = ref(null)
+const smallEndCorrection = ref(null)
+const keyBusy = ref(false)
+const keyCandidates = ref([])
+const keySearchMessage = ref('')
+const selectedKeyCandidate = ref(null)
 const sliderTrackRef = ref(null)
 const draggingIdx = ref(-1)
 const segPalette = ['#1478ff', '#5fb8b0', '#ffa726', '#ef5350']
@@ -471,6 +671,20 @@ const perimMax = computed(() => {
   return Math.max(...sectionsFull.value.map(s => s.perimeter || 0)).toFixed(1)
 })
 
+const perimeterChartSubtitle = computed(() => {
+  const status = qaState.value?.status
+  if (status === 'QA_PASS') {
+    return '绿带为已确认直管段；实线为平滑并确认后的形线；灰虚线=原始 STP 形线。'
+  }
+  if (status === 'QA_STRAIGHT_SEGMENTS_PENDING_CONFIRMATION') {
+    return '绿带为候选直管段；实线为当前工作形线（含已应用的平滑）。'
+  }
+  if (status === 'QA_LOCAL_ANOMALY' || status === 'QA_MANUAL_REQUIRED' || status === 'QA_RECHECK_FAILED') {
+    return '红带为可疑段；灰虚线=原始形线，橙虚线=建议平滑。'
+  }
+  return '截面周长沿中心线变化。'
+})
+
 // ── Manual segmentation: helpers + computed ──
 function hexAlpha(hex, a) {
   const r = parseInt(hex.slice(1, 3), 16)
@@ -480,12 +694,114 @@ function hexAlpha(hex, a) {
 }
 function segColor(i) { return segPalette[i % segPalette.length] }
 
+function drawingKeysForCount(n) {
+  const keys = ['TL1']
+  for (let k = 1; k < n; k++) {
+    keys.push(`TLM${k}`)
+    keys.push(`TL${k + 1}`)
+  }
+  return keys
+}
+const drawingLengthKeys = computed(() => drawingKeysForCount(manualSegmentCount.value))
+const drawingLengthTotal = computed(() => {
+  let sum = 0
+  drawingLengthKeys.value.forEach((key) => {
+    const n = Number(drawingLengths.value[key])
+    if (Number.isFinite(n) && n > 0) sum += n
+  })
+  return sum
+})
+function drawingLengthPlaceholder(key) {
+  if (manualSegmentCount.value === 1 && key === 'TL1') return '总长度，必填'
+  if (key === 'TL1') return '必填'
+  return ''
+}
+const lengthValidation = computed(() => qaState.value?.length_validation || null)
+const lengthReady = computed(() => {
+  const s = lengthValidation.value?.status
+  return s === 'matched' || s === 'trimmed' || s === 'extended'
+})
+const keyRecords = computed(() => qaState.value?.key_section_records || [])
+const lengthStatusLabel = computed(() => {
+  const s = lengthValidation.value?.status
+  if (s === 'matched') return '一致'
+  if (s === 'trimmed') return 'STP过长'
+  if (s === 'extended') return 'STP不足'
+  if (s === 'ambiguous_end') return '待确认截短方向'
+  return '未校验'
+})
+const lengthAlertType = computed(() => {
+  const s = lengthValidation.value?.status
+  if (s === 'matched') return 'success'
+  if (s === 'trimmed' || s === 'extended' || s === 'ambiguous_end') return 'warning'
+  return 'info'
+})
+const lengthAlertText = computed(() => lengthValidation.value?.message || '')
+const lengthNeedsCorrection = computed(() => {
+  const s = lengthValidation.value?.status
+  return s === 'trimmed' || s === 'extended'
+})
+const smallEndLabel = computed(() => {
+  const side = lengthValidation.value?.small_end?.side || lengthValidation.value?.correction_side
+  if (side === 'start') return '形线起点端（s = 0）'
+  if (side === 'end') return '形线终点端'
+  return ''
+})
+function parseOptionalMm(v) {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+const largeEndCorrection = computed(() => {
+  const lv = lengthValidation.value
+  if (!lv) return null
+  const needed = Number(lv.drawing_length) - Number(lv.stp_length)
+  if (!Number.isFinite(needed)) return null
+  const small = parseOptionalMm(smallEndCorrection.value)
+  if (small == null) return 0
+  return needed - small
+})
+const hasKeyExpected = computed(() => parseOptionalMm(keyExpectedS.value) != null)
+
+function fmtLen(v) {
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(3) : '—'
+}
+
+function fmtSigned(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '—'
+  if (Object.is(n, -0) || Math.abs(n) < 5e-12) return '0.000'
+  return (n > 0 ? '+' : '') + n.toFixed(3)
+}
+
+function updateDrawingLength(key, v) {
+  const num = parseFloat(v)
+  drawingLengths.value = {
+    ...drawingLengths.value,
+    [key]: Number.isFinite(num) ? num : null,
+  }
+}
+
+function buildWallValues() {
+  const values = {
+    T1: null, T2: null, T3: null, T4: null,
+    TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
+  }
+  manualThicknesses.value.forEach((t, i) => {
+    values[`T${i + 1}`] = t
+  })
+  drawingLengthKeys.value.forEach((key) => {
+    values[key] = drawingLengths.value[key]
+  })
+  return values
+}
+
 // Per-segment lengths derived from the absolute boundary positions.
-// The sequence is L1, TL1, L2, TL2, …, L_N where:
-//   L_k  = length of the k-th stable wall-thickness zone
-//   TL_k = length of the k-th transition zone (between stable k and k+1)
-// Boundary p (0-based) marks the end of sequence item p, so item p spans
-// [b[p-1] … b[p]] (with 0 as the implicit first start and L as the last end).
+// Global naming: TL1, TLM1, TL2, TLM2, …, TL_N where:
+//   TL_k  = length of the k-th stable wall-thickness zone
+//   TLM_k = length of the k-th transition zone (between stable k and k+1)
 const segmentLengths = computed(() => {
   const L = centerlineLength.value || 0
   const N = manualSegmentCount.value
@@ -496,7 +812,7 @@ const segmentLengths = computed(() => {
     const start = p > 0 ? (b[p - 1] ?? 0) : 0
     const end = p < count - 1 ? (b[p] ?? L) : L
     const isTransition = p % 2 === 1
-    const label = isTransition ? `TL${(p - 1) / 2 + 1}` : `L${p / 2 + 1}`
+    const label = isTransition ? `TLM${(p + 1) / 2}` : `TL${p / 2 + 1}`
     items.push({ label, isTransition, length: Math.max(0, end - start) })
   }
   return items
@@ -587,10 +903,14 @@ function manualThicknessAt(x) {
 
 function hasManualConfirmedCurve() {
   const n = manualSegmentCount.value
+  const t1 = Number(manualThicknesses.value[0])
+  const tl1 = Number(drawingLengths.value.TL1)
   return (
     n >= 1 &&
     manualThicknesses.value.length === n &&
-    manualThicknesses.value.every(v => Number.isFinite(Number(v)))
+    manualThicknesses.value.every(v => Number.isFinite(Number(v))) &&
+    Number.isFinite(t1) && t1 > 0 &&
+    Number.isFinite(tl1) && tl1 > 0
   )
 }
 
@@ -625,6 +945,11 @@ function setSegmentCount(n) {
   manualThicknesses.value = Array.from({ length: n }, (_, i) =>
     (old && old[i] != null && Number.isFinite(old[i])) ? old[i] : fallback
   )
+  const nextDraw = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
+  drawingKeysForCount(n).forEach((key) => {
+    nextDraw[key] = drawingLengths.value[key]
+  })
+  drawingLengths.value = nextDraw
 }
 
 function updateThickness(i, v) {
@@ -719,10 +1044,165 @@ function buildManualSegmentsPayload() {
     count: manualSegmentCount.value,
     thicknesses: [...manualThicknesses.value],
     boundaries: [...manualBoundaries.value],
+    drawing_lengths: { ...drawingLengths.value },
     centerline_length_mm: centerlineLength.value,
     final_curve,
     perimeter_curve,
-    perimeter_edited: Boolean(lastPerimeterEdit.value),
+  }
+}
+
+function applyQaPayload(qa) {
+  qaState.value = qa || null
+  qaPanelRef.value?.applyQa?.(qa)
+  keyCandidates.value = qa?.key_section_search?.candidates || keyCandidates.value
+  if (qa?.key_section_search?.message) keySearchMessage.value = qa.key_section_search.message
+  renderPerimeterChart()
+}
+
+async function handleConfirmWallLength(correctionSide = null, applySplit = false) {
+  if (!sessionId.value) {
+    ElMessage.warning('请先完成 STP 读取')
+    return
+  }
+  const values = buildWallValues()
+  const t1 = Number(values.T1)
+  const tl1 = Number(values.TL1)
+  if (Number.isFinite(t1) && t1 > 0 && !(Number.isFinite(tl1) && tl1 > 0)) {
+    ElMessage.error('请填写壁厚 T1 对应的长度 TL1。')
+    return
+  }
+  lengthBusy.value = true
+  lengthHint.value = ''
+  try {
+    const extra = {}
+    const small = parseOptionalMm(smallEndCorrection.value)
+    if (applySplit && small != null) {
+      extra.small_end_correction_mm = small
+    }
+    const res = await ppApi.qaConfirmWallLength(sessionId.value, values, correctionSide, '', extra)
+    if (!res.data?.success) {
+      ElMessage.error(res.data?.message || '壁厚确认失败')
+      return
+    }
+    needsTrimSide.value = !!res.data.needs_side
+    applyQaPayload(res.data.qa)
+    const lv = res.data.length_validation || res.data.qa?.length_validation
+    if (lv?.small_end_correction_mm != null && lv.status !== 'matched') {
+      smallEndCorrection.value = Number(lv.small_end_correction_mm)
+    }
+    if (lv?.message) lengthHint.value = lv.message
+    if (res.data.qa?.key_section_stale_message) {
+      ElMessage.warning(res.data.qa.key_section_stale_message)
+    }
+    if (lv?.status === 'matched') ElMessage.success('长度校验通过。')
+    else if (lv?.status === 'trimmed' || lv?.status === 'extended') ElMessage.warning(lv.message)
+    else if (lv?.status === 'ambiguous_end') ElMessage.warning(lv.message)
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '壁厚确认失败')
+  } finally {
+    lengthBusy.value = false
+  }
+}
+
+async function handleApplySplitCorrection() {
+  const small = parseOptionalMm(smallEndCorrection.value)
+  if (small == null) {
+    ElMessage.warning('请输入小径端修正量；留空请使用「确认壁厚并校验长度」的默认全部由小径端承担。')
+    return
+  }
+  await handleConfirmWallLength(lengthValidation.value?.correction_side || null, true)
+}
+
+function resetKeyInputs() {
+  keyLength.value = null
+  keyWidth.value = null
+  keyExpectedS.value = null
+  keyCandidates.value = []
+  keySearchMessage.value = ''
+  selectedKeyCandidate.value = null
+}
+
+function onKeyCandidateChange(row) {
+  selectedKeyCandidate.value = row || null
+}
+
+function formatKeyRange(row) {
+  if (!row) return ''
+  const start = Number(row.s_start_mm ?? row.s_mm)
+  const end = Number(row.s_end_mm ?? row.s_mm)
+  const count = Number(row.point_count || 1)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return ''
+  const span = Math.abs(end - start) < 0.05
+    ? `${start.toFixed(2)} mm`
+    : `${start.toFixed(2)} – ${end.toFixed(2)} mm`
+  return count > 1 ? `${span}（${count} 点）` : span
+}
+
+async function handleSearchKeySection() {
+  if (!sessionId.value) return
+  if (!lengthReady.value) {
+    ElMessage.warning('请先完成长度校验，再进行关键截面查找。')
+    return
+  }
+  const L = Number(keyLength.value)
+  const W = Number(keyWidth.value)
+  if (!(L > 0) || !(W > 0)) {
+    ElMessage.warning('请输入截面长度和截面宽度')
+    return
+  }
+  keyBusy.value = true
+  selectedKeyCandidate.value = null
+  try {
+    const res = await ppApi.qaSearchKeySection(sessionId.value, L, W, keyExpectedS.value)
+    applyQaPayload(res.data.qa)
+    keyCandidates.value = res.data.candidates || []
+    keySearchMessage.value = res.data.message || ''
+    selectedKeyCandidate.value = keyCandidates.value.length === 1 ? keyCandidates.value[0] : null
+    if (!keyCandidates.value.length) {
+      ElMessage.warning(res.data.message || '在当前尺寸容差范围内未找到匹配截面。')
+    } else if (res.data.message) {
+      ElMessage.success(res.data.message)
+    }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '关键截面搜索失败')
+  } finally {
+    keyBusy.value = false
+  }
+}
+
+async function handleSaveKeySection() {
+  if (!sessionId.value) return
+  if (!keyCandidates.value.length) {
+    ElMessage.warning('请先查找关键截面')
+    return
+  }
+  keyBusy.value = true
+  try {
+    const payload = selectedKeyCandidate.value
+      ? { candidate: selectedKeyCandidate.value }
+      : { save_all: true }
+    const expected = parseOptionalMm(keyExpectedS.value)
+    if (expected != null) {
+      payload.expected_s_mm = expected
+    }
+    const res = await ppApi.qaSaveKeySection(sessionId.value, payload)
+    applyQaPayload(res.data.qa)
+    resetKeyInputs()
+    ElMessage.success('已保存关键截面校验记录')
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '保存失败')
+  } finally {
+    keyBusy.value = false
+  }
+}
+
+async function handleDeleteKeySection(recordId) {
+  if (!sessionId.value) return
+  try {
+    const res = await ppApi.qaDeleteKeySection(sessionId.value, recordId)
+    applyQaPayload(res.data.qa)
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '删除失败')
   }
 }
 
@@ -743,6 +1223,16 @@ function initScene() {
   controls = new OrbitControls(camera, renderer.domElement)
   controls.enableDamping = true
   controls.dampingFactor = 0.08
+  // Wheel over the canvas should scroll the page; Ctrl+wheel still zooms the model.
+  controls.enableZoom = false
+  renderer.domElement.addEventListener('wheel', (event) => {
+    if (event.ctrlKey) {
+      controls.enableZoom = true
+      event.preventDefault()
+    } else {
+      controls.enableZoom = false
+    }
+  }, { capture: true, passive: false })
 
   // Lights
   scene.add(new THREE.AmbientLight(0xffffff, 0.8))
@@ -826,10 +1316,17 @@ function resetWorkspace() {
   manualSegmentCount.value = 2
   manualThicknesses.value = []
   manualBoundaries.value = []
+  drawingLengths.value = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
+  lengthHint.value = ''
+  needsTrimSide.value = false
+  keyLength.value = null
+  keyWidth.value = null
+  keyExpectedS.value = null
+  smallEndCorrection.value = null
+  keyCandidates.value = []
+  keySearchMessage.value = ''
+  selectedKeyCandidate.value = null
   draggingIdx.value = -1
-  perimeterSelection.value = null
-  lastPerimeterEdit.value = null
-  perimeterDrag = null
   csPanelVisible.value = false
   csIdx.value = -1
   csInfoText.value = ''
@@ -919,31 +1416,114 @@ function displaySections(sections) {
     sectionsObj = null
   }
   sectionLineMap.clear()
-  if (!sections || sections.length === 0) return
+  const list = sections || []
+  if (!list.length) return
 
   sectionsObj = new THREE.Group()
   sectionsObj.name = 'sectionOutlines'
   sectionsObj.renderOrder = 4
 
-  for (let si = 0; si < sections.length; si++) {
-    const sec = sections[si]
-    if (!sec.outline || sec.outline.length < 3) continue
-    const edgePos = sec.outline.flatMap(p => [p[0], p[1], p[2]])
+  for (let si = 0; si < list.length; si++) {
+    const sec = list[si]
+    const outline = sectionOutlinePoints(sec, si, list)
+    if (!outline || outline.length < 3) continue
+    const edgePos = outline.flatMap(p => [p[0], p[1], p[2]])
     const edgeG = new THREE.BufferGeometry()
     edgeG.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3))
     const lineMat = new THREE.LineBasicMaterial({
-      color: 0xff2244, linewidth: 2,
-      transparent: true, opacity: 0.85, depthTest: true,
+      color: 0xff2244,
+      transparent: true,
+      opacity: 0.9,
+      depthTest: false,
     })
     const lineLoop = new THREE.LineLoop(edgeG, lineMat)
     lineLoop.userData = { sectionIndex: sec.index ?? si, baseColor: 0xff2244 }
     sectionsObj.add(lineLoop)
 
-    // Use the section's full-data index as map key for two-way highlight
     const idxKey = sec.index ?? si
     sectionLineMap.set(idxKey, lineLoop)
   }
-  scene.add(sectionsObj)
+  if (sectionsObj.children.length) scene.add(sectionsObj)
+  else {
+    sectionsObj = null
+  }
+}
+
+function sectionOutlinePoints(sec, si, list) {
+  const raw = sec?.outline || sec?.outline_3d
+  if (Array.isArray(raw) && raw.length >= 3) return raw
+  return synthesizeCircleOutline(sec, si, list)
+}
+
+function pickSparseSections(sparse, full, stepMm = 25) {
+  const hasGeom = (sec) => {
+    const raw = sec?.outline || sec?.outline_3d
+    return (Array.isArray(raw) && raw.length >= 3)
+      || (Array.isArray(sec?.position) && Number(sec?.perimeter) > 0)
+  }
+  const fromSparse = (sparse || []).filter(hasGeom)
+  if (fromSparse.length) return fromSparse
+  const src = full || []
+  if (!src.length) return []
+  const picked = []
+  let next = 0
+  for (let i = 0; i < src.length; i++) {
+    const sec = src[i]
+    if (!hasGeom(sec)) continue
+    const s = Number(sec.cumulative_length || 0)
+    if (s + 1e-6 >= next) {
+      picked.push({ ...sec, index: sec.index ?? i })
+      next = s + stepMm
+    }
+  }
+  const last = src[src.length - 1]
+  if (last && hasGeom(last)) {
+    const lastS = Number(last.cumulative_length || 0)
+    const prevS = Number(picked[picked.length - 1]?.cumulative_length)
+    if (!picked.length || Math.abs(lastS - prevS) > 0.51) {
+      picked.push({ ...last, index: last.index ?? src.length - 1 })
+    }
+  }
+  return picked
+}
+
+function synthesizeCircleOutline(sec, si, list) {
+  const pos = sec?.position
+  const peri = Number(sec?.perimeter || 0)
+  if (!Array.isArray(pos) || pos.length < 3 || !(peri > 0)) return null
+  const r = peri / (2 * Math.PI)
+  const src = (list && list.length > 1) ? list : sectionsFull.value
+  const idx = Math.max(0, Math.min((src || []).length - 1, si))
+  const before = (src && src[Math.max(0, idx - 1)]) || sec
+  const after = (src && src[Math.min((src || []).length - 1, idx + 1)]) || sec
+  let tx = (after.position?.[0] ?? pos[0]) - (before.position?.[0] ?? pos[0])
+  let ty = (after.position?.[1] ?? pos[1]) - (before.position?.[1] ?? pos[1])
+  let tz = (after.position?.[2] ?? pos[2]) - (before.position?.[2] ?? pos[2])
+  const tn = Math.hypot(tx, ty, tz) || 1
+  tx /= tn; ty /= tn; tz /= tn
+  const hx = Math.abs(tx) < 0.9 ? 1 : 0
+  const hy = Math.abs(tx) < 0.9 ? 0 : 1
+  let ux = ty * 0 - tz * hy
+  let uy = tz * hx - tx * 0
+  let uz = tx * hy - ty * hx
+  const un = Math.hypot(ux, uy, uz) || 1
+  ux /= un; uy /= un; uz /= un
+  const vx = ty * uz - tz * uy
+  const vy = tz * ux - tx * uz
+  const vz = tx * uy - ty * ux
+  const pts = []
+  const n = 48
+  for (let k = 0; k <= n; k++) {
+    const a = (k / n) * Math.PI * 2
+    const c = Math.cos(a) * r
+    const s = Math.sin(a) * r
+    pts.push([
+      pos[0] + c * ux + s * vx,
+      pos[1] + c * uy + s * vy,
+      pos[2] + c * uz + s * vz,
+    ])
+  }
+  return pts
 }
 
 function updateVisibility() {
@@ -1149,9 +1729,12 @@ async function loadSessionInfo() {
       manualSegmentCount.value = Number(ms.count) || ms.thicknesses.length || 2
       manualThicknesses.value = ms.thicknesses.map(Number)
       manualBoundaries.value = ms.boundaries.map(Number)
-      lastPerimeterEdit.value = ms.perimeter_edited ? { restored: true } : null
-    } else {
-      lastPerimeterEdit.value = null
+    }
+    if (ms && ms.drawing_lengths && typeof ms.drawing_lengths === 'object') {
+      drawingLengths.value = {
+        TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
+        ...ms.drawing_lengths,
+      }
     }
 
     infoReady.value = true
@@ -1159,15 +1742,16 @@ async function loadSessionInfo() {
     await nextTick()
     renderPerimeterChart()
     renderThicknessChart()
+    await nextTick()
+    perimChart?.resize()
+    thickChart?.resize()
+    updateManualOverlay()
 
     // 3D: Load mesh first (does NOT wipe centerline/sections), then add overlays.
     statusText.value = '渲染3D模型...'
     try {
-      if (d.mesh_source === 'generated' && d.mesh_data) {
+      if (d.mesh_data) {
         displayMesh(d.mesh_data, { fitCamera: true })
-      } else {
-        const stlUrl = `/api/pp/stl-file/${sessionId.value}`
-        await loadSTLAndDisplay(stlUrl)
       }
     } catch (e) {
       console.error('Mesh load error:', e)
@@ -1177,241 +1761,300 @@ async function loadSessionInfo() {
       displayCenterLine(d.center_line.points)
     }
 
-    const sections = d.sections || []
-    if (sections.length > 0) {
-      displaySections(sections)
-    }
+    const sections = pickSparseSections(
+      d.sections,
+      d.sections_full,
+      Number(d.sparse_step_mm) || 25,
+    )
+    displaySections(sections)
 
     updateVisibility()
     statusText.value = `完成: ${sectionsFull.value.length} 个截面 (算法${d.algorithm || 'A'})`
+    await qaPanelRef.value?.loadQa()
   } catch (e) {
     ElMessage.error('加载会话信息失败: ' + (e.message || '未知错误'))
   }
 }
 
-async function loadSTLAndDisplay(url) {
-  try {
-    const loader = new STLLoader()
-    const geometry = await new Promise((resolve, reject) => {
-      loader.load(
-        url,
-        (geo) => resolve(geo),
-        undefined,
-        (err) => reject(new Error('STL加载失败: ' + (err?.message || '网络错误')))
-      )
-    })
-    if (!geometry || !geometry.attributes.position) {
-      throw new Error('STL解析失败: 无顶点数据')
-    }
-    // Replace ONLY the mesh; don't wipe centerline/sections we might have already drawn.
-    displayMesh(
-      { vertices: geometry.attributes.position.array, faces: geometry.index?.array || [] },
-      { fitCamera: true }
-    )
-    updateVisibility()
-  } catch (e) {
-    console.error('STL load error:', e)
-    statusText.value = '3D模型加载失败'
-    ElMessage.error(e.message || '3D模型加载失败')
+async function onDevRestore(payload) {
+  if (!payload?.session_id) return
+  sessionId.value = payload.session_id
+  clearScene()
+  infoReady.value = false
+  statusText.value = '加载 DEV 缓存...'
+  await loadSessionInfo()
+}
+
+async function onDevRefreshed(payload) {
+  if (payload?.qa) {
+    qaPanelRef.value?.applyQa(payload.qa)
+  } else if (sessionId.value) {
+    await qaPanelRef.value?.loadQa()
   }
+}
+
+function onQaUpdate(next) {
+  qaState.value = next || null
+  if (next?.status === 'QA_PASS') {
+    qaShowPreview.value = false
+    qaShowRaw.value = true
+  } else if (next?.processed_profile && (next?.status === 'QA_LOCAL_ANOMALY' || next?.status === 'QA_MANUAL_REQUIRED')) {
+    qaShowPreview.value = true
+  }
+  renderPerimeterChart()
+}
+
+function onQaDisplay({ showRaw, showPreview } = {}) {
+  if (showRaw != null) qaShowRaw.value = showRaw
+  if (showPreview != null) qaShowPreview.value = showPreview
+  renderPerimeterChart()
 }
 
 // ── Charts ──
 const chartDefaults = {
-  responsive: true, maintainAspectRatio: false, animation: { duration: 400 },
+  responsive: true,
+  maintainAspectRatio: false,
+  resizeDelay: 0,
+  animation: { duration: 400 },
   plugins: { legend: { display: false }, tooltip: { backgroundColor: 'rgba(255,255,255,0.95)', titleColor: '#303133', bodyColor: '#606266', borderColor: '#dcdfe6', borderWidth: 1, cornerRadius: 4 } },
   scales: { x: { grid: { color: '#e4e7ed' }, ticks: { color: '#909399', font: { size: 10 } } }, y: { grid: { color: '#e4e7ed' }, ticks: { color: '#909399', font: { size: 10 } } } },
 }
 
+function lerpSorted(xs, ys, x) {
+  const n = xs.length
+  if (!n) return null
+  if (x <= xs[0]) return ys[0]
+  if (x >= xs[n - 1]) return ys[n - 1]
+  let lo = 0
+  let hi = n - 1
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (xs[mid] <= x) lo = mid
+    else hi = mid
+  }
+  const x0 = xs[lo]
+  const x1 = xs[hi]
+  const t = (x - x0) / Math.max(1e-12, x1 - x0)
+  return ys[lo] + t * (ys[hi] - ys[lo])
+}
+
+function chartXValues() {
+  const p = activeQaProfile()
+  if (p?.s_mm?.length >= 2) return p.s_mm.map(Number)
+  return sectionsFull.value.map((sec) => Number(sec.cumulative_length || 0))
+}
+
+function profileCircumference(profile) {
+  if (!profile) return null
+  let circ = profile.outer_circumference_mm
+  const d = profile.outer_diameter_mm
+  if ((!circ || !circ.length) && d?.length) {
+    circ = d.map((v) => (Number(v) || 0) * Math.PI)
+  }
+  if (!circ?.length) return null
+  return circ.map(Number)
+}
+
+function circumferenceFromProfile(profile, xValues) {
+  const targets = xValues || chartXValues()
+  if (!profile || !targets.length) return null
+  const ys = profileCircumference(profile)
+  const s = profile.s_mm
+  if (!ys || !s?.length || ys.length !== s.length) return null
+  const xs = s.map(Number)
+  const aligned = xs.length === targets.length
+    && xs.every((v, i) => Math.abs(v - targets[i]) < 0.51)
+  if (aligned) return ys
+  return targets.map((x) => lerpSorted(xs, ys, x))
+}
+
+function activeQaProfile() {
+  const qa = qaState.value
+  if (!qa) return null
+  if (qa.profile_choice === 'manual') return qa.manual_profile
+  if (qa.profile_choice === 'auto') return qa.auto_profile || qa.final_profile || qa.working_profile
+  if (qa.status === 'QA_PASS') return qa.final_profile || qa.working_profile
+  return qa.smoothed_profile || qa.working_profile || qa.corrected_profile
+}
+
+function mainPerimeterLabel() {
+  const qa = qaState.value
+  if (qa?.profile_choice === 'manual') return '人工形线'
+  if (qa?.profile_choice === 'auto' || qa?.status === 'QA_PASS') return '确认后形线'
+  if (qa?.profile_source === 'stp_smoothed') return '平滑后形线'
+  if (qa?.profile_source === 'stp_length_corrected') return '长度修正后形线'
+  if (qa?.profile_source === 'manual_xlsx') return '人工形线'
+  return '当前周长'
+}
+
+function mainPerimeterData() {
+  const p = activeQaProfile()
+  const own = profileCircumference(p)
+  if (own && p?.s_mm?.length === own.length) return own
+  return circumferenceFromProfile(p, chartXValues())
+    || sectionsFull.value.map((s) => s.perimeter || 0)
+}
+
+function sectionIndexForS(sVal) {
+  const arr = sectionsFull.value
+  if (!arr.length) return 0
+  let lo = 0
+  let hi = arr.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (Number(arr[mid].cumulative_length || 0) < sVal) lo = mid + 1
+    else hi = mid
+  }
+  if (lo > 0) {
+    const a = Number(arr[lo - 1].cumulative_length || 0)
+    const b = Number(arr[lo].cumulative_length || 0)
+    return Math.abs(sVal - a) <= Math.abs(sVal - b) ? lo - 1 : lo
+  }
+  return lo
+}
+
+function bandIndexRange(seg) {
+  const xs = chartXValues()
+  if (seg.start_index != null && seg.end_index != null && activeQaProfile()) {
+    return [seg.start_index, seg.end_index]
+  }
+  if (seg.start_s != null && seg.end_s != null && xs.length) {
+    const i0 = xs.reduce((best, v, i) => Math.abs(v - Number(seg.start_s)) < Math.abs(xs[best] - Number(seg.start_s)) ? i : best, 0)
+    const i1 = xs.reduce((best, v, i) => Math.abs(v - Number(seg.end_s)) < Math.abs(xs[best] - Number(seg.end_s)) ? i : best, 0)
+    return [i0, i1]
+  }
+  return [seg.start_index ?? 0, seg.end_index ?? 0]
+}
+
+function visibleStraightSegments() {
+  const qa = qaState.value
+  const segs = qa?.straight_segments || []
+  if (qa?.status === 'QA_PASS') return segs.filter((s) => s.status === 'confirmed')
+  return segs.filter((s) => s.status !== 'cancelled')
+}
+
+function buildQaOverlayDatasets() {
+  const qa = qaState.value
+  if (!qa) return []
+  const xValues = chartXValues()
+  const out = []
+  if (qaShowRaw.value) {
+    const raw = circumferenceFromProfile(qa.raw_profile, xValues)
+    if (raw) {
+      out.push({
+        _role: 'qaRaw',
+        label: '原始形线',
+        data: raw,
+        borderColor: '#909399',
+        borderWidth: 1.5,
+        borderDash: [4, 3],
+        pointRadius: 0,
+        fill: false,
+        tension: 0,
+      })
+    }
+  }
+  if (qaShowPreview.value && (qa.status === 'QA_LOCAL_ANOMALY' || qa.status === 'QA_MANUAL_REQUIRED')) {
+    const preview = circumferenceFromProfile(qa.processed_profile, xValues)
+    if (preview) {
+      out.push({
+        _role: 'qaPreview',
+        label: '建议平滑',
+        data: preview,
+        borderColor: '#e6a23c',
+        borderWidth: 2,
+        borderDash: [6, 3],
+        pointRadius: 0,
+        fill: false,
+        tension: 0,
+      })
+    }
+  }
+  return out
+}
+
+function qaBandPlugin() {
+  return {
+    id: 'qaBands',
+    beforeDraw(chart) {
+      const qa = qaState.value
+      const { ctx, chartArea, scales } = chart
+      if (!chartArea || !scales?.x) return
+      const xOf = (idx) => {
+        const v = scales.x.getPixelForValue(idx)
+        return Math.max(chartArea.left, Math.min(chartArea.right, v))
+      }
+      const paint = (seg, fill) => {
+        const [i0, i1] = bandIndexRange(seg)
+        const x0 = xOf(i0)
+        const x1 = xOf(i1)
+        ctx.fillStyle = fill
+        ctx.fillRect(Math.min(x0, x1), chartArea.top, Math.abs(x1 - x0) || 2, chartArea.bottom - chartArea.top)
+      }
+      ctx.save()
+      for (const seg of visibleStraightSegments()) {
+        paint(seg, 'rgba(103, 194, 58, 0.22)')
+      }
+      if (qa?.status === 'QA_LOCAL_ANOMALY' || qa?.status === 'QA_MANUAL_REQUIRED' || qa?.status === 'QA_RECHECK_FAILED') {
+        for (const seg of qa.suspect_segments || []) {
+          paint(seg, 'rgba(245, 108, 108, 0.20)')
+        }
+      }
+      ctx.restore()
+    },
+  }
+}
+
 function renderPerimeterChart() {
   if (perimChart) perimChart.destroy()
-  if (!perimeterChartRef.value || !sectionsFull.value.length) return
+  if (!perimeterChartRef.value) return
+  const xValues = chartXValues()
+  if (!xValues.length) return
 
-  const labels = sectionsFull.value.map(s => s.cumulative_length?.toFixed(0) || '')
-  const dataVals = sectionsFull.value.map(s => s.perimeter || 0)
+  const labels = xValues.map((s) => Number(s).toFixed(0))
+  const passed = qaState.value?.status === 'QA_PASS'
   const datasets = [{
-    data: dataVals,
-    borderColor: '#1478ff',
-    backgroundColor: 'rgba(20,120,255,0.1)',
-    borderWidth: 1.5,
+    _role: 'current',
+    label: mainPerimeterLabel(),
+    data: mainPerimeterData(),
+    borderColor: passed ? '#409eff' : '#1478ff',
+    backgroundColor: passed ? 'rgba(64,158,255,0.12)' : 'rgba(20,120,255,0.1)',
+    borderWidth: passed ? 2.4 : 1.5,
     pointRadius: 0,
     pointHoverRadius: 4,
     pointHoverBackgroundColor: '#ffdd00',
     fill: true,
-    tension: 0.2,
+    tension: passed ? 0 : 0.2,
   }]
-  const selectionData = buildPerimeterSelectionDataset()
-  if (selectionData) datasets.push(selectionData)
+  datasets.push(...buildQaOverlayDatasets())
 
   perimChart = new Chart(perimeterChartRef.value, {
     type: 'line',
     data: { labels, datasets },
+    plugins: [qaBandPlugin()],
     options: {
       ...chartDefaults, interaction: { mode: 'index', intersect: false },
-      onHover: (event, elements) => { if (elements.length > 0) { highlightSection(elements[0].index); onSectionHover(elements[0].index) } else { hideHighlight(); onSectionHover(-1) } },
-      onClick: (event, elements) => { if (elements.length > 0) onSectionClick(elements[0].index) },
-      scales: { ...chartDefaults.scales, x: { ...chartDefaults.scales.x, title: { display: true, text: '累计长度 (mm)', color: '#909399' } }, y: { ...chartDefaults.scales.y, title: { display: true, text: '周长 (mm)', color: '#909399' } } },
+      onHover: (event, elements) => {
+        if (elements.length > 0) {
+          const sVal = xValues[elements[0].index]
+          const realIdx = sectionIndexForS(sVal)
+          highlightSection(realIdx)
+          onSectionHover(realIdx)
+        } else { hideHighlight(); onSectionHover(-1) }
+      },
+      onClick: (event, elements) => {
+        if (elements.length > 0) onSectionClick(sectionIndexForS(xValues[elements[0].index]))
+      },
+      scales: { ...chartDefaults.scales, x: { ...chartDefaults.scales.x, title: { display: true, text: '修正后的轴向位置 / mm', color: '#909399' } }, y: { ...chartDefaults.scales.y, title: { display: true, text: '周长 (mm)', color: '#909399' } } },
+      plugins: {
+        ...chartDefaults.plugins,
+        legend: {
+          display: datasets.length > 1 || passed,
+          labels: { color: '#606266', font: { size: 10 }, boxWidth: 12 },
+        },
+      },
     },
   })
-}
-
-function buildPerimeterSelectionDataset() {
-  if (!perimeterSelection.value || !sectionsFull.value.length) return null
-  const start = Math.max(0, Math.min(perimeterSelection.value.start, perimeterSelection.value.end))
-  const end = Math.min(sectionsFull.value.length - 1, Math.max(perimeterSelection.value.start, perimeterSelection.value.end))
-  const data = sectionsFull.value.map((sec, idx) => (
-    idx >= start && idx <= end ? (sec.perimeter || 0) : null
-  ))
-  return {
-    _role: 'perimeterSelection',
-    data,
-    borderColor: '#ff9800',
-    backgroundColor: 'rgba(255, 152, 0, 0.22)',
-    borderWidth: 2,
-    pointRadius: 0,
-    fill: true,
-    tension: 0.2,
-    spanGaps: false,
-  }
-}
-
-function refreshPerimeterChart() {
-  if (!perimChart) return
-  perimChart.data.labels = sectionsFull.value.map(s => s.cumulative_length?.toFixed(0) || '')
-  perimChart.data.datasets[0].data = sectionsFull.value.map(s => s.perimeter || 0)
-  const existing = perimChart.data.datasets.findIndex(d => d._role === 'perimeterSelection')
-  const selectionDataset = buildPerimeterSelectionDataset()
-  if (selectionDataset) {
-    if (existing >= 0) perimChart.data.datasets[existing] = selectionDataset
-    else perimChart.data.datasets.push(selectionDataset)
-  } else if (existing >= 0) {
-    perimChart.data.datasets.splice(existing, 1)
-  }
-  perimChart.update('none')
-}
-
-function perimeterIndexFromEvent(evt) {
-  if (!perimChart || !perimChart.chartArea || !sectionsFull.value.length) return -1
-  const canvas = perimeterChartRef.value
-  if (!canvas) return -1
-  const rect = canvas.getBoundingClientRect()
-  const x = evt.clientX - rect.left
-  const { left, right } = perimChart.chartArea
-  const t = Math.max(0, Math.min(1, (x - left) / Math.max(1, right - left)))
-  return Math.max(0, Math.min(sectionsFull.value.length - 1, Math.round(t * (sectionsFull.value.length - 1))))
-}
-
-function onPerimeterChartMouseDown(evt) {
-  if (!sectionsFull.value.length || !perimChart) return
-  const idx = perimeterIndexFromEvent(evt)
-  if (idx < 0) return
-  perimeterDrag = { startIdx: idx, currentIdx: idx, startX: evt.clientX, startY: evt.clientY, active: true }
-  perimeterSelection.value = { start: idx, end: idx }
-  refreshPerimeterChart()
-  evt.preventDefault()
-}
-
-function onPerimeterChartMouseMove(evt) {
-  if (!perimeterDrag?.active) return
-  const idx = perimeterIndexFromEvent(evt)
-  if (idx < 0) return
-  perimeterDrag.currentIdx = idx
-  perimeterSelection.value = { start: perimeterDrag.startIdx, end: idx }
-  refreshPerimeterChart()
-}
-
-function onPerimeterChartMouseUp(evt) {
-  if (!perimeterDrag?.active) return
-  const dx = Math.abs(evt.clientX - perimeterDrag.startX)
-  const dy = Math.abs(evt.clientY - perimeterDrag.startY)
-  const start = Math.min(perimeterDrag.startIdx, perimeterDrag.currentIdx)
-  const end = Math.max(perimeterDrag.startIdx, perimeterDrag.currentIdx)
-  perimeterDrag = null
-  if ((dx + dy) < 6 || end <= start) {
-    perimeterSelection.value = null
-    refreshPerimeterChart()
-    return
-  }
-  smoothPerimeterRange(start, end)
-}
-
-function onPerimeterChartMouseLeave(evt) {
-  if (perimeterDrag?.active) {
-    onPerimeterChartMouseUp(evt)
-  }
-}
-
-function smoothPerimeterRange(start, end) {
-  const n = sectionsFull.value.length
-  const left = Math.max(0, start - 1)
-  const right = Math.min(n - 1, end + 1)
-  if (left >= start || right <= end || left === right) {
-    perimeterSelection.value = null
-    refreshPerimeterChart()
-    ElMessage.warning('请选择中间区间，平滑段前后都需要保留参考数据')
-    return
-  }
-
-  const before = sectionsFull.value.map(sec => Number(sec.perimeter || 0))
-  const xs = sectionsFull.value.map(sec => Number(sec.cumulative_length || 0))
-  const ys = [...before]
-  const x0 = xs[left]
-  const x1 = xs[right]
-  const y0 = ys[left]
-  const y1 = ys[right]
-  const m0 = estimatePerimeterSlope(left, -1, xs, ys)
-  const m1 = estimatePerimeterSlope(right, 1, xs, ys)
-
-  const updated = sectionsFull.value.map((sec, idx) => {
-    if (idx < start || idx > end) return sec
-    const t = (xs[idx] - x0) / Math.max(1e-9, x1 - x0)
-    const y = cubicHermite(t, x1 - x0, y0, y1, m0, m1)
-    return { ...sec, perimeter: Number(y.toFixed(4)) }
-  })
-
-  sectionsFull.value = updated
-  lastPerimeterEdit.value = {
-    start,
-    end,
-    before,
-    rangeText: `${xs[start].toFixed(1)} - ${xs[end].toFixed(1)} mm`,
-  }
-  perimeterSelection.value = null
-  refreshPerimeterChart()
-  hideHighlight()
-  ElMessage.success(`已平滑修复 ${lastPerimeterEdit.value.rangeText} 的截面周长`)
-}
-
-function estimatePerimeterSlope(anchorIdx, direction, xs, ys) {
-  const j = anchorIdx + direction * 3
-  const k = Math.max(0, Math.min(xs.length - 1, j))
-  if (k === anchorIdx) return 0
-  return (ys[anchorIdx] - ys[k]) / Math.max(1e-9, xs[anchorIdx] - xs[k])
-}
-
-function cubicHermite(t, dx, y0, y1, m0, m1) {
-  const tt = Math.max(0, Math.min(1, t))
-  const h00 = 2 * tt ** 3 - 3 * tt ** 2 + 1
-  const h10 = tt ** 3 - 2 * tt ** 2 + tt
-  const h01 = -2 * tt ** 3 + 3 * tt ** 2
-  const h11 = tt ** 3 - tt ** 2
-  return h00 * y0 + h10 * dx * m0 + h01 * y1 + h11 * dx * m1
-}
-
-function undoPerimeterSmooth() {
-  const edit = lastPerimeterEdit.value
-  if (!edit?.before || edit.before.length !== sectionsFull.value.length) {
-    ElMessage.warning('没有可撤销的周长平滑操作')
-    return
-  }
-  sectionsFull.value = sectionsFull.value.map((sec, idx) => ({
-    ...sec,
-    perimeter: edit.before[idx],
-  }))
-  lastPerimeterEdit.value = null
-  perimeterSelection.value = null
-  refreshPerimeterChart()
-  ElMessage.success('已撤销上次截面周长平滑')
 }
 
 function renderThicknessChart() {
@@ -1774,7 +2417,12 @@ async function handleSaveToDb() {
       return // 用户取消
     }
 
-    const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload())
+    const choice = qaState.value?.profile_choice
+    if (!choice) {
+      ElMessage.warning('请先在形线质量检查中选择采用自动读取形线或人工测量形线')
+      return
+    }
+    const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload(), choice)
     if (res.data && res.data.success) {
       ElMessage.success('保存成功')
       await loadTubes()
@@ -1852,16 +2500,35 @@ watch(
 /* ═══════════ LAYOUT ═══════════ */
 .model-upload-app {
   position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
+  inset: 0;
+  height: 100%;
   display: flex;
   background: #f5f7fa;
   color: #303133;
+  color-scheme: light;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+.model-upload-app :deep(input),
+.model-upload-app :deep(textarea),
+.model-upload-app :deep(select),
+.model-upload-app :deep(.el-input__inner),
+.model-upload-app :deep(.el-textarea__inner),
+.model-upload-app :deep(.el-select__selected-item) {
+  color: #000 !important;
+  -webkit-text-fill-color: #000 !important;
+}
+.model-upload-app :deep(input::placeholder),
+.model-upload-app :deep(textarea::placeholder),
+.model-upload-app :deep(.el-input__inner::placeholder),
+.model-upload-app :deep(.el-select__placeholder) {
+  color: #909399;
+  -webkit-text-fill-color: #909399;
 }
 
 /* ═══════════ SIDEBAR ═══════════ */
 .sidebar {
-  width: 340px;
+  width: 300px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -1877,23 +2544,10 @@ watch(
 
 .sidebar-header h1 { margin: 0; font-size: 17px; font-weight: 700; color: #303133; }
 .sidebar-header .subtitle { font-size: 11px; color: #909399; margin-top: 2px; }
+.dev-qa-slot { margin-top: 4px; }
+.dev-qa-slot :deep(.dev-qa-card) { margin-bottom: 0; }
 
 .group { display: grid; gap: 8px; }
-.display-settings {
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid #e4e7ed;
-  border-radius: 8px;
-  background: #fafbfc;
-  display: grid;
-  gap: 8px;
-}
-.display-settings-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #303133;
-  letter-spacing: 0.4px;
-}
 .label-group { display: grid; gap: 4px; font-size: 12px; color: #606266; }
 .label-group input[type="number"],
 .label-group input[type="range"] {
@@ -1902,7 +2556,8 @@ watch(
   border: 1px solid #dcdfe6;
   border-radius: 4px;
   background: #f5f7fa;
-  color: #303133;
+  color: #000;
+  -webkit-text-fill-color: #000;
   font-size: 12px;
 }
 .label-group input[type="range"] {
@@ -2085,7 +2740,6 @@ watch(
 .toggle:hover { background: #f0f2f5; }
 .toggle input { width: 16px; height: 16px; margin: 0; accent-color: #409eff; }
 
-/* Legend */
 .legend { display: grid; gap: 6px; font-size: 12px; color: #606266; }
 .legend span { display: flex; align-items: center; gap: 6px; }
 .swatch { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
@@ -2191,38 +2845,45 @@ watch(
 
 /* ═══════════ 壁厚分段确认 ═══════════ */
 .manual-panel {
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid #e4e7ed;
-  border-radius: 8px;
-  background: #fafbfc;
+  min-width: 0;
+  padding: 18px 20px 20px;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  background: #fff;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 16px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
 }
 .manual-title {
-  font-size: 12px;
+  font-size: 16px;
   font-weight: 700;
   color: #303133;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.2px;
+}
+.manual-hint {
+  margin: -8px 0 0;
+  font-size: 13px;
+  color: #606266;
+  line-height: 1.5;
 }
 .manual-row {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .manual-label {
-  font-size: 11px;
-  color: #909399;
+  font-size: 13px;
+  color: #606266;
   font-weight: 600;
 }
-.seg-choice { display: flex; gap: 4px; }
+.seg-choice { display: flex; gap: 8px; }
 .seg-btn {
   flex: 1;
-  height: 26px;
-  font-size: 11px;
+  height: 40px;
+  font-size: 14px;
   border: 1px solid #dcdfe6;
-  border-radius: 5px;
+  border-radius: 8px;
   background: #fff;
   color: #606266;
   cursor: pointer;
@@ -2237,48 +2898,50 @@ watch(
 
 .thk-inputs {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
 }
 .thk-input-block {
   display: flex;
   align-items: center;
-  gap: 4px;
-  background: #fff;
+  gap: 8px;
+  background: #f8fafc;
   border: 1px solid #dcdfe6;
-  border-radius: 5px;
-  padding: 2px;
+  border-radius: 8px;
+  padding: 6px 8px;
 }
 .thk-tag {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  height: 22px;
-  border-radius: 4px;
-  color: #fff;
-  font-size: 10px;
+  min-width: 36px;
+  height: 32px;
+  border-radius: 6px;
+  color: #000;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.4px;
 }
 .thk-input {
   flex: 1;
   min-width: 0;
-  height: 22px;
+  height: 36px;
   border: none;
   outline: none;
-  font-size: 12px;
+  font-size: 18px;
+  font-weight: 600;
   text-align: right;
-  padding-right: 4px;
+  padding-right: 6px;
   background: transparent;
-  color: #303133;
+  color: #000;
+  -webkit-text-fill-color: #000;
 }
 
-.slider-block { display: flex; flex-direction: column; gap: 8px; }
+.slider-block { display: flex; flex-direction: column; gap: 12px; }
 .slider-track {
   position: relative;
-  height: 22px;
-  border-radius: 11px;
+  height: 36px;
+  border-radius: 18px;
   background: #ecedef;
   overflow: visible;
   cursor: pointer;
@@ -2289,8 +2952,8 @@ watch(
   bottom: 0;
   pointer-events: none;
 }
-.slider-zone:first-child { border-radius: 11px 0 0 11px; }
-.slider-zone:last-child { border-radius: 0 11px 11px 0; }
+.slider-zone:first-child { border-radius: 18px 0 0 18px; }
+.slider-zone:last-child { border-radius: 0 18px 18px 0; }
 .slider-zone.transition {
   background: repeating-linear-gradient(
     45deg,
@@ -2301,56 +2964,62 @@ watch(
 .slider-thumb {
   position: absolute;
   top: 50%;
-  width: 14px;
-  height: 26px;
-  border-radius: 4px;
+  width: 18px;
+  height: 44px;
+  border-radius: 6px;
   background: #fff;
   border: 2px solid #3366ff;
   transform: translate(-50%, -50%);
   cursor: ew-resize;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
   transition: box-shadow 0.15s;
   z-index: 2;
 }
 .slider-thumb:hover,
 .slider-thumb.dragging {
-  box-shadow: 0 0 0 4px rgba(51, 102, 255, 0.18);
+  box-shadow: 0 0 0 5px rgba(51, 102, 255, 0.18);
 }
 
 .boundary-inputs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
 }
 .boundary-input-block {
   display: flex;
   align-items: center;
-  gap: 4px;
-  background: #fff;
+  gap: 8px;
+  background: #f8fafc;
   border: 1px solid #dcdfe6;
-  border-radius: 5px;
-  padding: 2px 4px;
+  border-radius: 8px;
+  padding: 6px 10px;
 }
-.bd-label { font-size: 10px; color: #303133; font-weight: 700; min-width: 30px; }
+.bd-label { font-size: 13px; color: #303133; font-weight: 700; min-width: 52px; }
 .bd-label.transition { color: #909399; font-weight: 600; }
 .bd-input {
   flex: 1;
   min-width: 0;
-  height: 20px;
+  height: 32px;
   border: none;
   outline: none;
-  font-size: 11px;
+  font-size: 16px;
+  font-weight: 600;
   text-align: right;
   background: transparent;
   color: #303133;
 }
+.drawing-total {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #606266;
+}
 .slider-empty {
-  font-size: 11px;
-  color: #909399;
-  padding: 6px 8px;
-  background: #fff;
+  font-size: 14px;
+  color: #606266;
+  padding: 14px 12px;
+  background: #f8fafc;
   border: 1px dashed #dcdfe6;
-  border-radius: 5px;
+  border-radius: 8px;
   text-align: center;
 }
 
@@ -2360,34 +3029,217 @@ watch(
   display: flex;
   flex-direction: column;
   min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.main-area::-webkit-scrollbar { width: 8px; }
+.main-area::-webkit-scrollbar-thumb { background: #c0c4cc; border-radius: 4px; }
+.viewport-panel {
+  flex: none;
+  padding: 12px 16px 0;
+  background: #f5f7fa;
+}
+.viewport-wrap {
+  position: relative;
+  height: min(320px, 38vh);
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
   overflow: hidden;
+}
+.viewport-toolbar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 8;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid #e4e7ed;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+  pointer-events: auto;
+}
+.viewport-toolbar-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #303133;
+  margin-right: 4px;
+}
+.viewport-toolbar .toggle {
+  padding: 4px 10px;
+  justify-content: flex-start;
+  white-space: nowrap;
+  background: #fff;
+}
+.opacity-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #606266;
+  white-space: nowrap;
+}
+.opacity-inline input[type="range"] {
+  width: 110px;
+  accent-color: #409eff;
+}
+.viewport-toolbar .legend {
+  display: flex;
+  flex-direction: row;
+  gap: 12px;
+  margin-left: 4px;
+}
+.viewport-scroll-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: #909399;
+  white-space: nowrap;
 }
 .viewport {
   flex: 1;
   position: relative;
-  min-height: 350px;
+  min-height: 0;
   overflow: hidden;
 }
 .viewport canvas { display: block; }
 
-.chart-area {
-  flex-shrink: 0;
-  height: 280px;
+.workbench {
+  flex: none;
+  min-width: 0;
+  overflow: visible;
+  padding: 14px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: #f5f7fa;
+}
+.confirm-row {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 560px;
+  gap: 14px;
+  align-items: start;
+}
+.chart-stack {
+  width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.qa-placeholder {
+  min-width: 0;
+  padding: 18px 20px;
+  border: 1px dashed #dcdfe6;
+  border-radius: 10px;
+  background: #fff;
+}
+.qa-row {
+  width: 100%;
+  min-width: 0;
+}
+.length-row, .key-row {
+  width: 100%;
+  min-width: 0;
+}
+.length-panel, .key-panel {
+  padding: 16px 18px;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  background: #fff;
+}
+.length-metrics {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  padding: 10px;
-  background: #ffffff;
-  border-top: 1px solid #e4e7ed;
-  overflow: hidden;
+  gap: 6px 16px;
+  font-size: 14px;
+  color: #303133;
+  line-height: 1.7;
 }
+.split-correction { margin-top: 10px; }
+.side-choice { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.key-record-list { display: grid; gap: 6px; }
+.key-record {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #f8fafc;
+  font-size: 13px;
+}
+.key-record.stale { border-color: #e6a23c; background: #fdf6ec; }
+.key-record em { color: #e6a23c; font-style: normal; margin-left: 6px; }
+.thk-tag.transition { background: #dcdfe6; color: #000; }
+.qa-in-main {
+  min-width: 0;
+  width: 100%;
+}
+.qa-in-main :deep(.qa-card) {
+  margin-bottom: 0;
+  height: auto;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+}
+.qa-in-main :deep(.el-card__header) {
+  padding: 14px 20px;
+  font-size: 16px;
+  font-weight: 700;
+}
+.qa-in-main :deep(.el-card__body) {
+  padding: 16px 20px 20px;
+}
+.qa-in-main :deep(.el-button) {
+  min-height: 36px;
+  padding: 8px 16px;
+  font-size: 14px;
+}
+
 .chart-box {
   position: relative;
-  min-height: 0;
-  background: #f5f7fa;
+  box-sizing: border-box;
+  width: 560px;
+  height: 280px;
+  flex: none;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
   border-radius: 8px;
   padding: 8px;
   border: 1px solid #e4e7ed;
+}
+.chart-stack .chart-box + .chart-box {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  border-top: none;
+}
+.chart-stack .chart-box:first-child {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.chart-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.chart-canvas-wrap canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
 }
 .chart-title-row {
   display: flex;
@@ -2396,10 +3248,10 @@ watch(
   gap: 8px;
   margin-bottom: 4px;
 }
-.chart-title { font-size: 11px; color: #606266; font-weight: 600; }
+.chart-title { font-size: 13px; color: #303133; font-weight: 700; }
 .chart-subtitle {
   margin-top: 2px;
-  font-size: 10px;
+  font-size: 11px;
   color: #909399;
   line-height: 1.2;
 }
@@ -2422,12 +3274,34 @@ watch(
 }
 .perimeter-chart-canvas { cursor: crosshair; }
 .chart-empty-text {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  height: calc(100% - 20px);
-  font-size: 12px;
+  font-size: 13px;
   color: #c0c4cc;
+}
+
+.save-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+  padding: 10px 16px;
+  background: #fff;
+  border-top: 1px solid #e4e7ed;
+}
+.save-bar-hint {
+  font-size: 13px;
+  color: #909399;
+}
+.save-bar .action-btn {
+  width: auto;
+  min-width: 160px;
+  min-height: 40px;
+  font-size: 14px;
 }
 
 /* Loading overlay */
@@ -2484,8 +3358,14 @@ watch(
 .cs-canvas { width: 100%; height: 220px; background: #fafafa; border-radius: 4px; border: 1px solid #e4e7ed; }
 .cs-info { margin-top: 6px; font-size: 11px; color: #606266; line-height: 1.5; }
 
+@media (max-width: 1280px) {
+  .confirm-row { grid-template-columns: minmax(0, 1fr); }
+  .chart-stack, .chart-box { width: min(560px, 100%); }
+  .viewport-toolbar { right: 12px; }
+}
 @media (max-width: 760px) {
   .model-upload-app { flex-direction: column; }
   .sidebar { width: 100%; max-height: 44vh; flex-shrink: 0; border-right: none; border-bottom: 1px solid #e4e7ed; }
+  .viewport-wrap { height: 280px; }
 }
 </style>

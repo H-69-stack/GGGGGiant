@@ -144,6 +144,7 @@ def create_app():
     from api.tp import tp_bp
     from api.taper import taper_bp
     from api.pp import pp_bp
+    from api.pp_qa import pp_qa_bp
     from api.rfm import rfm_bp
     from api.rotation import rotation_bp
 
@@ -152,6 +153,12 @@ def create_app():
     app.register_blueprint(tp_bp, url_prefix='/api/tp')
     app.register_blueprint(taper_bp, url_prefix='/api/taper')
     app.register_blueprint(pp_bp, url_prefix='/api/pp')
+    app.register_blueprint(pp_qa_bp, url_prefix='/api/pp')
+    from core.pp.dev_cache import is_dev_tools_enabled
+    if is_dev_tools_enabled():
+        from api.pp_dev import pp_dev_bp, hydrate_dev_session
+        app.register_blueprint(pp_dev_bp, url_prefix='/api/pp/dev')
+        hydrate_dev_session()
     app.register_blueprint(rfm_bp, url_prefix='/api/rfm')
     app.register_blueprint(rotation_bp, url_prefix='/api/rotation')
 
@@ -174,7 +181,29 @@ def create_app():
 
 
 def _register_frontend_routes(app: Flask) -> None:
-    """原生安装包：Flask 托管 frontend/dist（等同 nginx 的 SPA + /api 分流）。"""
+    """原生安装包：Flask 托管 frontend/dist（等同 nginx 的 SPA + /api 分流）。
+
+    开发态（GTAPP_DEV_TOOLS=1）不要托管仓库里过期的 dist，否则用浏览器打开
+    5050 会看到 8 月打包的旧界面，而真正带 HMR 的前端在 Vite :3000。
+    """
+    from core.pp.dev_cache import is_dev_tools_enabled
+    if is_dev_tools_enabled():
+        @app.route('/')
+        def _dev_frontend_hint():
+            return (
+                '<!DOCTYPE html><html lang="zh-CN"><head>'
+                '<meta charset="utf-8"><title>Giant Tube DEV</title></head>'
+                '<body style="font-family:sans-serif;padding:48px;line-height:1.6">'
+                '<h1>这是后端 API 端口 5050</h1>'
+                '<p>开发界面请打开 '
+                '<a href="http://localhost:3000">http://localhost:3000</a>'
+                '（上传分析 → 模型文件上传）。</p>'
+                '<p>本机没有 3030 端口。不要用浏览器打开 5050 来测试前端。'
+                '5050 只提供 <code>/api</code>。</p>'
+                '</body></html>'
+            ), 200, {'Content-Type': 'text/html; charset=utf-8'}
+        return
+
     dist = FRONTEND_DIST_DIR
     if not dist or not os.path.isdir(dist):
         return

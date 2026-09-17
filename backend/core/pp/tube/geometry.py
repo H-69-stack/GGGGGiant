@@ -49,6 +49,41 @@ def pca_long_axis(points: np.ndarray) -> np.ndarray:
     return axis / np.linalg.norm(axis)
 
 
+def principal_extents_2d(points) -> Optional[Tuple[float, float]]:
+    """Return (length, width) as principal-axis extents of a 2D contour.
+
+    Drawing oval sizes are the ellipse axes, not an axis-aligned bounding box
+    in an arbitrary local frame. SVD extents stay stable under in-plane rotation.
+    """
+    if points is None:
+        return None
+    try:
+        arr = np.asarray(points, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 2:
+        return None
+    arr = arr[:, :2]
+    finite = np.isfinite(arr).all(axis=1)
+    if not np.all(finite):
+        arr = arr[finite]
+        if arr.shape[0] < 3:
+            return None
+    centered = arr - arr.mean(axis=0)
+    try:
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    if vt.shape[0] < 2:
+        return None
+    uv = centered @ vt[:2].T
+    a = float(uv[:, 0].max() - uv[:, 0].min())
+    b = float(uv[:, 1].max() - uv[:, 1].min())
+    if not (np.isfinite(a) and np.isfinite(b)) or a <= 0 or b <= 0:
+        return None
+    return (max(a, b), min(a, b))
+
+
 # ─────────────────────────── Convex hull primitives ───────────────────────────
 
 def polygon_centroid(verts_2d: np.ndarray) -> Tuple[float, float]:

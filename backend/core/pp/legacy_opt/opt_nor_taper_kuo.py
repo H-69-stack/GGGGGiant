@@ -1,4 +1,5 @@
 # 普通抽+Taper+扩口
+# 增加T0搜索范围（步长0.1），D0最大限制改为150
 import numpy as np
 import random
 from typing import Dict, Any, List
@@ -178,9 +179,9 @@ class OPT_Nor_Taper_Kuo:
         D0 = round(individual['D0'], self.d_precision)
         Dn = round(individual['Dn'], self.d_precision)
         self.D2 = Dn
-        T0,L1= 0,0
-        # L4 = self.L4  # 获取直线段长度
-        if Dn == self.D1 :
+        T0, L1 = 0, 0
+        self.L1 = 0
+        if Dn == self.D1:
             self.L1 = 0
         else:
             for index, length in enumerate(self.df['中心线长度(mm)']):
@@ -190,9 +191,9 @@ class OPT_Nor_Taper_Kuo:
                     self.L1 = length
                     break
         L1 = self.L1
-        if 'T0' in individual:
-            self.T0 = individual['T0']
-            T0 = self.T0
+        if 'T0' in individual and individual['T0'] is not None:
+            T0 = round(float(individual['T0']), self.t_precision)
+            self.T0 = T0
         else:
             T0 = round(self.T1 * self.D1 / D0, 1)
             self.T0 = T0
@@ -219,6 +220,10 @@ class OPT_Nor_Taper_Kuo:
         taper_weight = float(self.weights.get('taper', 1/3)) #taper权重
 
         self.area_change_ratio = 0  # 初始化截面积变化率
+        self.area_change_ratio1 = 0.0
+        self.area_change_ratio2 = 0.0
+        self.area_change_ratio3 = 0.0
+        self.outer_extension_ratio = 0.0
 
         # 1. 计算扩口优化系数 (50%)
         if L1 > 0 and Dn < self.D1:
@@ -229,7 +234,7 @@ class OPT_Nor_Taper_Kuo:
             KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
             if flaring_ratio > 0.8:
                 fitness -= max_penalty  # 惩罚扩口率超过80%的情况
-                print('不满足扩口率约束')
+                # print('不满足扩口率约束')
             else:
                 fitness += KKYHXS
         else:
@@ -327,30 +332,29 @@ class OPT_Nor_Taper_Kuo:
 
         fitness -= penalty
 
-        # 4. D0 < D1, D0 > D3，降低惩罚力度
-        if D0 >= self.D1 or D0 <= self.D3:
+        # 4. D0 > D3（D0 可大于 D1，搜索上限 150）
+        if D0 <= self.D3:
             fitness -= max_penalty
             # print('不满足素材直径约束')
 
         # 5. MAX(T1,T2,T3) <= T0 <= 2*MIN(T1,T2,T3)，降低惩罚力度
         if T0 < round(self.T1, 1) or T0 > 2 * self.T2:
             fitness -= max_penalty
-            # print(T0,self.T1,self.T2)
-            print('不满足壁厚约束')
+            # print('不满足壁厚约束')
 
         # 6. 扩口段壁厚均匀为T1
         TL1 = self.segments.get('TL1', 0)
         if L1 > TL1:
             fitness -= max_penalty
-            print('不满足扩口段壁厚要求')
+            # print('不满足扩口段壁厚要求')
 
         #Taper长度约束
         if L3 >700:
             fitness -= max_penalty
-            print('不满足Taper长度约束')
+            # print('不满足Taper长度约束')
         if self.D3 > D0-1:
             fitness -= max_penalty
-            print('不满足抽管芯轴直径约束')
+            # print('不满足抽管芯轴直径约束')
 
         return fitness
 
@@ -387,46 +391,39 @@ class OPT_Nor_Taper_Kuo:
 
     def brute_force_optimize(self):
         """
-        暴力求解D0，在D1和D3之间寻找最优解
-        返回适应度由高到低的三个方案
+        暴力求解 Dn、D0、T0。
+        D0 上限 150；T0 按 0.1 步长搜索（同 opt_nor_kuo）。
+        返回适应度由高到低的三个方案。
         """
         if self.D1 <= self.D3:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
-        # 确定Dn的搜索范围，取整数
         min_Dn = int(self.D3) + 1
         max_Dn = int(self.D1) - 1
-
-        max_D0 = int(self.D1) - 1
-        # 确保搜索范围有效
+        max_D0 = 150
+        max_T0 = 5.0
         if min_Dn >= max_Dn:
             raise ValueError("搜索范围太小：无法找到合适的D2值")
 
-        # 存储所有方案
         all_solutions = []
 
-        # 遍历所有可能的D0值
         for Dn in range(min_Dn, max_Dn + 1):
-            for D0 in range(Dn+1, max_D0 + 1):
-                individual = {'Dn': Dn, 'D0': D0}
+            min_T0 = round(self.T1 * self.D1 / Dn, 1) + 0.1
+            if min_T0 > max_T0:
+                continue
+            for D0 in range(Dn + 1, max_D0 + 1):
+                for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+                    T0 = round(float(T0), 1)
+                    individual = {'Dn': Dn, 'D0': D0, 'T0': T0}
+                    fitness = self._calculate_fitness(individual)
+                    all_solutions.append((Dn, D0, T0, fitness))
 
-                # 计算适应度
-                fitness = self._calculate_fitness(individual)
-
-                # 保存当前方案
-                all_solutions.append((Dn, D0, fitness))
-
-        # 按适应度从高到低排序
-        all_solutions.sort(key=lambda x: x[2], reverse=True)
-
-        # 提取前三个最佳方案
+        all_solutions.sort(key=lambda x: x[3], reverse=True)
         top_solutions = all_solutions[:3]
 
-        # 构建最终结果
         results = []
-        for i, (Dn, D0, fitness) in enumerate(top_solutions):
-            # 使用当前D0重新计算所有参数
-            individual = {'Dn': Dn, 'D0': D0}
+        for i, (Dn, D0, T0, fitness) in enumerate(top_solutions):
+            individual = {'Dn': Dn, 'D0': D0, 'T0': T0}
             fitness, T0, L1, L3, Ln, L0, area_change_ratio1,area_change_ratio2,area_change_ratio3,outer_extension_ratio = self._calculate_fitness_change(individual)
 
             # 构建方案

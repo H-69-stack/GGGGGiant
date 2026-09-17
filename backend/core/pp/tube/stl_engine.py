@@ -23,6 +23,7 @@ from .geometry import (
     cumulative_lengths,
     hull_and_inner,
     pca_long_axis,
+    principal_extents_2d,
     rotation_between_vectors,
     smooth_centerline_savgol,
     sparse_indices_by_arc_length,
@@ -640,6 +641,10 @@ def _format_output(
             entry["wall_thickness"] = round(float(wt_vals[i]), 2)
         if outer_2d_per_idx[i] is not None:
             entry["outer_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in outer_2d_per_idx[i]]
+            size = principal_extents_2d(entry["outer_2d"])
+            if size:
+                entry["x_length"] = round(float(size[0]), 4)
+                entry["y_length"] = round(float(size[1]), 4)
         if inner_2d_per_idx[i] is not None:
             entry["inner_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in inner_2d_per_idx[i]]
         if outline_3d_per_idx[i] is not None:
@@ -673,6 +678,10 @@ def _format_output(
             entry["wall_thickness"] = round(float(wt_vals[i]), 2)
         if outer_2d_per_idx[i] is not None:
             entry["outer_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in outer_2d_per_idx[i]]
+            size = principal_extents_2d(entry["outer_2d"])
+            if size:
+                entry["x_length"] = round(float(size[0]), 4)
+                entry["y_length"] = round(float(size[1]), 4)
         if inner_2d_per_idx[i] is not None:
             entry["inner_2d"] = [[round(p[0], 3), round(p[1], 3)] for p in inner_2d_per_idx[i]]
         if outline_3d_per_idx[i] is not None:

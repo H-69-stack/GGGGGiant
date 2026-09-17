@@ -258,6 +258,13 @@ async function handleSave() {
   saveResult.value = null
   previewData.value = []
 
+  if (form.T1 > 0 && !(form.TL1 > 0)) {
+    errors.value = ['请填写壁厚 T1 对应的长度 TL1。']
+    ElMessage.error('请填写壁厚 T1 对应的长度 TL1。')
+    saving.value = false
+    return
+  }
+
   try {
     const res = await ppApi.saveManualParams(props.sessionId, { ...form })
     if (res.data.success) {
