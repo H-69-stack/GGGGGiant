@@ -93,3 +93,6 @@ giant_tube.pid
 /query
 /reports/stp_validation_20260921/ui_runtime/
 /reports/stp_validation_20260921/experiments/
+/reports/mold_validation_20260921/ui_runtime/
+/reports/mold_validation_20260921/*.step
+/reports/mold_validation_20260921/*.stl

@@ -28,135 +28,6 @@ class BaseMoldClass:
         self.machine_type = ''
         self._doc = None
         self._file_name = ''
-        self._doc = None
-        self._file_name = ''
-
-    def _get_tp_params_from_tube(self, pd_params) -> tuple:
-        """Extract tube parameters from DataFrame for TP module.
-
-        Returns: (L, D, Lx, Mx, Tx, T_D, T_L, T_LR)
-        """
-        params = pd_params.to_dict(orient='list')
-        if 'Parameter' in params:
-            params = dict(zip(params['Parameter'], params['Value']))
-        elif '参数' in params:
-            params = dict(zip(params['参数'], params['值']))
-
-        D = float(params.get('D', 0))
-        L = float(params.get('L', 0))
-
-        Tx = {}
-        Mx = {}
-        Lx = {}
-        for item, val in params.items():
-            try:
-                fv = float(val)
-            except (ValueError, TypeError):
-                continue
-            if item.startswith('T') and item not in ('T_D', 'T_L', 'T_LR'):
-                Tx[item] = fv
-            elif item.startswith('M'):
-                Mx[item] = fv
-            elif item.startswith('L') and item not in ('L', 'T_L', 'T_LR', 'LL', 'LL1'):
-                Lx[item] = fv
-
-        T_D = float(params.get('T_D', 0))
-        T_L = float(params.get('T_L', 0))
-        T_LR = float(params.get('T_LR', 0))
-
-        return L, D, Lx, Mx, Tx, T_D, T_L, T_LR
-
-    def set_params(self, tube_df_params, external_params, normal_add=False):
-        """Override in subclass to calculate mold parameters."""
-        raise NotImplementedError
-
-    def _modify_parameters(self, key, value):
-        """Modify a single parameter."""
-        if key in self.parameters:
-            self.parameters[key] = value
-
-    def get_params(self):
-        """Return parameters as DataFrame with Chinese column names (参数/值)."""
-        return pd.DataFrame({
-            '参数': list(self.parameters.keys()),
-            '值': list(self.parameters.values())
-        })
-
-    # ─── DXF modification (ported from TP_Base_Mold.py) ─────────────────────
-
-    def _find_value_by_insert(self, texts, insert, value) -> bool:
-        """Find TEXT at (x±5, y±5) and set its text value."""
-        if not texts:
-            return False
-        for text_entity in texts:
-            pt = text_entity.dxf.insert
-            if abs(pt.x - insert[0]) <= 5 and abs(pt.y - insert[1]) <= 5:
-                text_entity.dxf.text = str(value)
-                return True
-        return False
-
-    def modify_dxf(self):
-        """Read DXF template and substitute TEXT entity values with current parameters.
-
-        Template path: ``static/standard_dxf/tp/DC0128/{short_code}.dxf``
-        where short_code comes from the graph number, e.g. ``DC0128-ADBT0001`` -> ``ADBT``.
-        """
-        if ezdxf is None:
-            return
-        if not self.change:
-            return
-
-        graph_no = self.parameters.get('图号', '')
-        if '-' not in graph_no:
-            return
-        # Prefer explicit dxf_code（图号前缀可与模板文件名分离，如夹模2：图号 AD01 + 模板 AD01_）
-        short_code = getattr(self, 'dxf_code', None) or graph_no.split('-')[1][:-4]
-
-        template_path = os.path.join(_STANDARD_DXF_ROOT, short_code + '.dxf')
-        self._file_name = template_path
-
-        try:
-            self._doc = ezdxf.readfile(template_path)
-        except IOError:
-            self._doc = None
-            return
-
-        HEIGHT = 18
-        texts = self._doc.modelspace().query('TEXT')
-        for text_entity in texts:
-            label = text_entity.dxf.text
-            if label not in self.parameters:
-                continue
-            value = self.parameters[label]
-            if label == '图号':
-                parts = str(value).split('-')
-                val = parts[1] if len(parts) > 1 else parts[0]
-                value = (val[:4] + val[-4:]) if len(val) > 8 else val
-            self._find_value_by_insert(
-                texts,
-                (text_entity.dxf.insert.x, text_entity.dxf.insert.y + HEIGHT),
-                value
-            )
-
-    def save_dxf(self, output_path, filename):
-        """Save the modified DXF document to output_path."""
-        if not self.change or self._doc is None:
-            return None
-        os.makedirs(output_path, exist_ok=True)
-        save_path = os.path.join(output_path, str(filename) + '.dxf')
-        self._doc.saveas(save_path)
-        return save_path
-
-
-class BaseMoldClass:
-    """Base class for TP mold parameter models."""
-
-    def __init__(self):
-        self.English_name = ''
-        self.Chinese_name = ''
-        self.parameters = {}
-        self.change = False
-        self.machine_type = ''
 
     def _get_tp_params_from_tube(self, pd_params) -> tuple:
         """Extract tube parameters from DataFrame for TP module.
@@ -228,7 +99,7 @@ class BaseMoldClass:
         graph_no = self.parameters.get('图号', '')
         if '-' not in graph_no:
             return
-        short_code = graph_no.split('-')[1][:-4]
+        short_code = getattr(self, 'dxf_code', None) or graph_no.split('-')[1][:-4]
 
         template_path = os.path.join(_STANDARD_DXF_ROOT, short_code + '.dxf')
         self._file_name = template_path

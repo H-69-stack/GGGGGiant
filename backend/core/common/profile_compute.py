@@ -46,213 +46,55 @@ def _find_closest_length(perimeter: float, data: pd.DataFrame) -> float:
     return float(data.iloc[closest_index]['中心线长度(mm)'])
 
 
-def _detect_tp_segment_from_perimeter(data: pd.DataFrame):
-    """
-    从 perimeter data 自身检测 TP 段（直径从大到小的过渡区域）。
-
-    TP 管的 perimeter 曲线特征：
-      - 大端（大直径）→ 逐渐减小（锥形过渡区）→ 小端（小直径）→ 直管段
-    我们通过"直径减小幅度超过 5% 的连续区域"来定位 TP 段。
-
-    Returns:
-        dict with keys: start_z, end_z, start_perim, end_perim, or None if not found
-    """
-    z = data['中心线长度(mm)'].values.astype(float)
-    p = data['外径周长(mm)'].values.astype(float)
-    diam = p / np.pi
-
-    # 去重 + 排序
-    order = np.argsort(z)
-    z, diam = z[order], diam[order]
-    _, uidx = np.unique(z, return_index=True)
-    z, diam = z[np.sort(uidx)], diam[np.sort(uidx)]
-
-    if len(z) < 5:
-        return None
-
-    # 计算直径的变化率（相邻点差分 / 局部平均）
-    d_diam = np.diff(diam)
-    # 平滑一下避免噪声
-    d_smooth = np.convolve(d_diam, np.ones(5) / 5, mode='same')
-
-    # TP 段的特征：直径在某个区域持续减小（d_smooth < 0）
-    is_decreasing = d_smooth < -0.02  # 每 mm 直径减小 > 0.02mm
-
-    if not np.any(is_decreasing):
-        return None
-
-    # 找到最长的连续递减区间
-    runs = []
-    start = None
-    for i, dec in enumerate(is_decreasing):
-        if dec and start is None:
-            start = i
-        elif not dec and start is not None:
-            runs.append((start, i))
-            start = None
-    if start is not None:
-        runs.append((start, len(is_decreasing)))
-
-    if not runs:
-        return None
-
-    # 选最长的递减区间
-    best = max(runs, key=lambda r: r[1] - r[0])
-    # 扩展一点点到非递减区域
-    seg_start_idx = max(0, best[0] - 1)
-    seg_end_idx = min(len(z) - 1, best[1])
-
-    return {
-        'start_z': float(z[seg_start_idx]),
-        'end_z': float(z[seg_end_idx]),
-        'start_diam': float(diam[seg_start_idx]),
-        'end_diam': float(diam[seg_end_idx]),
-        'start_perim': float(p[np.argsort(data['中心线长度(mm)'].values.astype(float))[seg_start_idx]]
-                              if False else z[seg_start_idx] * np.pi / np.pi),  # placeholder, not used
-    }
-
-
-def _detect_tp_segment_auto(data: pd.DataFrame):
-    """
-    自动从 perimeter data 检测 TP 段端点。
-    Returns (start_z, end_z, start_diam, end_diam) 或 None。
-    """
-    z = data['中心线长度(mm)'].values.astype(float)
-    p = data['外径周长(mm)'].values.astype(float)
-    diam = p / np.pi
-
-    order = np.argsort(z)
-    z, diam = z[order], diam[order]
-    _, uidx = np.unique(z, return_index=True)
-    z, diam = z[np.sort(uidx)], diam[np.sort(uidx)]
-
-    if len(z) < 5:
-        return None
-
-    # 计算直径差分（平滑）
-    d_diam = np.diff(diam)
-    d_smooth = np.convolve(d_diam, np.ones(5) / 5, mode='same')
-    is_dec = d_smooth < -0.02
-
-    if not np.any(is_dec):
-        return None
-
-    # 找最长递减区间
-    runs = []
-    start = None
-    for i, dec in enumerate(is_dec):
-        if dec and start is None:
-            start = i
-        elif not dec and start is not None:
-            runs.append((start, i))
-            start = None
-    if start is not None:
-        runs.append((start, len(is_dec)))
-
-    best = max(runs, key=lambda r: r[1] - r[0])
-    seg_start_idx = max(0, best[0] - 1)
-    seg_end_idx = min(len(z) - 1, best[1])
-
-    return (float(z[seg_start_idx]), float(z[seg_end_idx]),
-            float(diam[seg_start_idx]), float(diam[seg_end_idx]))
-
-
 def compute_tp_profile(centerline_perimeter_data, tube_params):
-    """Return TP profile points and endpoint lengths."""
+    """Locate the requested endpoint diameters without changing design dimensions."""
     data = _normalize_centerline_df(centerline_perimeter_data)
-    if data.empty or '中心线长度(mm)' not in data.columns or '外径周长(mm)' not in data.columns:
-        return {'success': False, 'message': '中心线周长数据无效'}
-
     try:
-        t_d = _param_value(tube_params, 'T_D')
-        d = _param_value(tube_params, 'D')
-        t_d_perimeter = t_d * np.pi
-        d_perimeter = d * np.pi
+        from core.tp.mold_generator import select_tp_segment
+        from core.rfm.processors import perimeter_series
+        rows, stations, perimeter = perimeter_series(data.to_dict(orient='records'))
+        stations += float(rows[0]['中心线长度(mm)'])
+        diameters = perimeter / np.pi
+        large = _param_value(tube_params, 'T_D')
+        small = _param_value(tube_params, 'D')
+        expected_length = _param_value(tube_params, 'T_L')
+        if not 0 < small < large:
+            raise ValueError('TP 大小径必须满足 0 < D < T_D')
 
-        # 先尝试从 perimeter data 自动检测 TP 段
-        auto_seg = _detect_tp_segment_auto(data)
-        tp_segment_source = 'auto'
+        def candidates(target):
+            points = []
+            for i in range(len(stations)-1):
+                d0, d1 = diameters[i:i+2]
+                if abs(d0-target) < 1e-7:
+                    points.append(stations[i])
+                if (d0-target)*(d1-target) < 0:
+                    points.append(stations[i]+(target-d0)/(d1-d0)*(stations[i+1]-stations[i]))
+            if abs(diameters[-1]-target) < 1e-7:
+                points.append(stations[-1])
+            if not points:
+                nearest = int(np.argmin(abs(diameters-target)))
+                if abs(diameters[nearest]-target) > .1:
+                    raise ValueError('工艺大小径不在测量型线范围内，请确认工艺参数与管件阶段')
+                points.append(stations[nearest])
+            return np.unique(points)
 
-        # 用 tube_params 去找对应点
-        t_d_length = _find_closest_length(t_d_perimeter, data)
-        d_length = _find_closest_length(d_perimeter, data)
-
-        # 如果两者太近（< 5mm），说明 tube_params 的 T_D/D 和 perimeter data 不匹配
-        # 改用自动检测的 TP 段
-        if abs(t_d_length - d_length) < 5.0 and auto_seg is not None:
-            tp_segment_source = 'auto'
-            t_d_length, d_length = auto_seg[0], auto_seg[1]
-            t_d, d = auto_seg[2], auto_seg[3]
-            t_d_perimeter = t_d * np.pi
-            d_perimeter = d * np.pi
-        elif abs(t_d_length - d_length) < 5.0:
-            # 无法自动检测，退回到整个数据的合理区间
-            tp_segment_source = 'full_range'
-            z_vals = data['中心线长度(mm)'].values.astype(float)
-            p_vals = data['外径周长(mm)'].values.astype(float)
-            # 去掉首尾各 5% 的异常值
-            n = len(z_vals)
-            trim = max(1, int(n * 0.05))
-            order = np.argsort(z_vals)
-            z_trim, p_trim = z_vals[order][trim:-trim] if n > 2 * trim else z_vals[order], p_vals[order][trim:-trim] if n > 2 * trim else p_vals[order]
-            if len(z_trim) < 2:
-                return {'success': False, 'message': '外径周长数据点不足，无法确定TP段'}
-            # 取直径变化最大的区域
-            diam_trim = p_trim / np.pi
-            d_diff = np.abs(np.diff(diam_trim))
-            if len(d_diff) > 0 and np.max(d_diff) > 0.1:
-                max_idx = int(np.argmax(d_diff))
-                t_d_length = float(z_trim[max_idx])
-                d_length = float(z_trim[max_idx + 1])
-                t_d, d = float(diam_trim[max_idx]), float(diam_trim[max_idx + 1])
-                t_d_perimeter, d_perimeter = t_d * np.pi, d * np.pi
-            else:
-                # 取最大值和最小值位置
-                max_p_idx, min_p_idx = int(np.argmax(p_trim)), int(np.argmin(p_trim))
-                if max_p_idx < min_p_idx:
-                    t_d_length, d_length = float(z_trim[max_p_idx]), float(z_trim[min_p_idx])
-                    t_d, d = float(diam_trim[max_p_idx]), float(diam_trim[min_p_idx])
-                else:
-                    t_d_length, d_length = float(z_trim[min_p_idx]), float(z_trim[max_p_idx])
-                    t_d, d = float(diam_trim[min_p_idx]), float(diam_trim[max_p_idx])
-                t_d_perimeter, d_perimeter = t_d * np.pi, d * np.pi
-
-        # 收集所有在 [min_perim, max_perim] 区间内的数据点（TP 段轮廓）
-        filtered = data[
-            (data['外径周长(mm)'] >= min(t_d_perimeter, d_perimeter) - 0.5)
-            & (data['外径周长(mm)'] <= max(t_d_perimeter, d_perimeter) + 0.5)
-        ].copy()
-        filtered.loc[:, '直径(mm)'] = filtered.loc[:, '外径周长(mm)'] / np.pi
-
-        result_data = pd.DataFrame({
-            '中心线长度(mm)': [t_d_length, d_length],
-            '直径(mm)': [t_d, d],
-        }, index=['T_D', 'D'])
-        result_data = pd.concat(
-            [result_data, filtered[['中心线长度(mm)', '直径(mm)']]],
-            ignore_index=True,
-        )
-        result_data = result_data.sort_values(by='直径(mm)', ascending=True).reset_index(drop=True)
-
-        min_center_length = result_data['中心线长度(mm)'].min()
-        result_data['中心线长度(mm)'] = result_data['中心线长度(mm)'] - min_center_length + 9
-        result_data['直径(mm)'] = result_data['直径(mm)'][::-1].values
-        result_data['中心线长度(mm)'] = result_data['中心线长度(mm)'][::-1].values
-        result_data = result_data.rename(columns={'中心线长度(mm)': 'X', '直径(mm)': 'Y'})
-
-        t_l = float(abs(t_d_length - d_length))
-        return {
-            'success': True,
-            'profile_data': result_data.to_dict(orient='records'),
-            'T_D_length': t_d_length,
-            'D_length': d_length,
-            'T_D_diam': t_d,
-            'D_diam': d,
-            'T_L': t_l,
-            'TP_segment_length': t_l,
-            'TP_segment_source': tp_segment_source,
-        }
-    except Exception as exc:
+        pairs = [(a, b) for a in candidates(large) for b in candidates(small) if abs(a-b) > .01]
+        if not pairs:
+            raise ValueError('无法定位非零长度的 TP 段')
+        if expected_length > 0:
+            start, end = min(pairs, key=lambda ab: abs(abs(ab[1]-ab[0])-expected_length))
+            if abs(abs(end-start)-expected_length) > max(2., expected_length*.02):
+                raise ValueError('型线定位的 TP 段长与工艺 T_L 不一致，请确认端点或工艺参数')
+        else:
+            start, end = min(pairs, key=lambda ab: (min(ab), abs(ab[1]-ab[0])))
+        segment = select_tp_segment(rows, start, end, large, small)
+        length = float(abs(end-start))
+        profile = sorted([{'X': length+9-row['中心线长度(mm)'], 'Y': row['外径周长(mm)']/np.pi}
+                          for row in segment], key=lambda row: row['X'])
+        return {'success': True, 'profile_data': profile, 'T_D_length': float(start),
+                'D_length': float(end), 'T_D_diam': large, 'D_diam': small,
+                'T_L': length, 'TP_segment_length': length, 'TP_segment_source': 'design_endpoints'}
+    except (ValueError, KeyError, TypeError) as exc:
         return {'success': False, 'message': str(exc)}
 
 

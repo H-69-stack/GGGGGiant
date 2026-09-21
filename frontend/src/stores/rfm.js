@@ -25,6 +25,7 @@ export const useRfmStore = defineStore('rfm', {
      * These come from pp_design.db params_json.
      */
     designParams: {},
+    processConfigs: {},
     /**
      * Tube number from design record
      */
@@ -88,6 +89,10 @@ export const useRfmStore = defineStore('rfm', {
 
         // Design params (L1, T3, D1, etc.)
         this.designParams = rec.params || {}
+        try {
+          const saved = JSON.parse(sessionStorage.getItem('rfm_process_configs') || '{}')
+          this.processConfigs = saved.designId === rec.id ? saved.configs || {} : {}
+        } catch { this.processConfigs = {} }
 
         // Centerline perimeter data
         const cp = rec.centerline_perimeter_data || []
@@ -97,9 +102,10 @@ export const useRfmStore = defineStore('rfm', {
         const raw = rec.raw_payload || {}
         const results = raw.results || {}
 
-        this.centerlineLength = parseFloat(results.centerline_length || 0)
+        this.centerlineLength = parseFloat(results.centerline_length || results.center_line_length || cp.at(-1)?.['中心线长度(mm)'] || 0)
         const sectionsFull = results.sections_full || []
         this.sectionsCount = sectionsFull.length
+        this.sectionsFull = sectionsFull
 
         // Session ID = design record id for RFM
         this.sessionId = `design_${designId}`
@@ -112,6 +118,11 @@ export const useRfmStore = defineStore('rfm', {
       }
     },
 
+    rememberProcessConfig(operation, config) {
+      this.processConfigs[operation] = { ...config }
+      sessionStorage.setItem('rfm_process_configs', JSON.stringify({ designId: this.designRecord?.id, configs: this.processConfigs }))
+    },
+
     clearSession() {
       this.sessionId = ''
       this.designRecord = null
@@ -121,6 +132,7 @@ export const useRfmStore = defineStore('rfm', {
       this.wallThicknessData = []
       this.sectionsFull = []
       this.designParams = {}
+      this.processConfigs = {}
       this.tubeNumber = ''
       this.vehicleSpec = ''
       this.ppMethod = ''

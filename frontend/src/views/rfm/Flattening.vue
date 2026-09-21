@@ -2,7 +2,7 @@
   <div class="rfm-page">
     <el-card class="page-card">
       <template #header><span>RFM - 压扁</span></template>
-      <RfmShell operation="flattening" @generated="onGenerated">
+      <RfmShell operation="flattening">
         <template #default="{ config }">
           <el-form :model="config" label-width="150px">
             <el-form-item label="压扁长度 (mm)">
@@ -17,7 +17,7 @@
                 :precision="1"
                 placeholder="不填则按原始数据"
               />
-              <span class="form-hint">不填或为 0 时，按加载数据的原始中心线长度</span>
+              <span class="form-hint">不填时使用数据范围；不能超出有效测量长度</span>
             </el-form-item>
             <el-form-item label="压扁余量 (mm)">
               <el-input-number v-model="config.flattening_allowance" :min="0" :max="50" :step="0.1" :precision="2" />
@@ -28,12 +28,8 @@
             <el-form-item label="截面数量（轴向）">
               <el-input-number v-model="config.num_sections" :min="50" :max="500" :step="10" :precision="0" />
             </el-form-item>
-            <el-form-item label="圆周采样点数">
-              <el-input-number v-model="config.section_points" :min="32" :max="256" :step="16" :precision="0" />
-            </el-form-item>
-            <el-form-item label="轴向细分">
-              <el-input-number v-model="config.loft_axial_subdiv" :min="1" :max="4" :step="1" :precision="0" />
-            </el-form-item>
+
+            <EllipseOptions :config="config" />
           </el-form>
         </template>
       </RfmShell>
@@ -42,10 +38,9 @@
 </template>
 
 <script setup>
-import { ElMessage } from 'element-plus'
 import RfmShell from '@/components/rfm/RfmShell.vue'
+import EllipseOptions from '@/components/rfm/EllipseOptions.vue'
 
-function onGenerated() { ElMessage.success('压扁管件模型已生成') }
 </script>
 
 <style scoped>

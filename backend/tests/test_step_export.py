@@ -38,7 +38,8 @@ def _make_tp():
         {"中心线长度(mm)": 0.0, "外径周长(mm)": 94.0},
         {"中心线长度(mm)": 200.0, "外径周长(mm)": 125.0},
     ])
-    tp.set_tp_params(T_L=200.0, T_D=125.0, T_d=95.0)
+    # T_D/T_d are bore diameters, not the fixed 125/95 mm outside diameters.
+    tp.set_tp_params(T_L=200.0, T_D=125.0/np.pi, T_d=94.0/np.pi)
     return tp
 
 
