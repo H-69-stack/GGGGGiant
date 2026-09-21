@@ -93,6 +93,12 @@ export const ppApi = {
   designParamMeta() {
     return api.get('/api/pp/design/param-meta')
   },
+  designFeatureFlagsGet() {
+    return api.get('/api/pp/design/feature-flags')
+  },
+  designFeatureFlagsSet(payload) {
+    return api.post('/api/pp/design/feature-flags', payload)
+  },
   designPreview(payload) {
     return api.post('/api/pp/design/preview', payload)
   },

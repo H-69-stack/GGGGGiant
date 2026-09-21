@@ -367,6 +367,50 @@ class Modify_thick_pt:
                 return start
         return min(L1_index + fallback_span, n_points)
 
+    @staticmethod
+    def _taper_end_index(TL_sec_index, n_points):
+        return (TL_sec_index[-1] + 1) if TL_sec_index else n_points
+
+    @staticmethod
+    def _taper_target_thick(thick_num, D3, D0):
+        """无扩口 Taper：末端目标壁厚按 D3/D0 缩放最后一档平台壁厚。"""
+        if D0 == 0:
+            raise ValueError("参数D0不能为0，会导致除以0错误")
+        return float(thick_num[-1]) * D3 / D0
+
+    def modify_thick_taper_only(self, segments):
+        """普通抽+Taper（无扩口）：整段壁厚按 L3/Taper 处理，不保留 50mm 过渡段。"""
+        x1 = self.x1
+        x2 = self.x2
+        x2_orig = np.asarray(x2, dtype=float).copy()
+        D0, D3 = self.D0, self.D3
+        thick_num = _find_duplicates(x2)
+        if not thick_num:
+            df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+            return df_output, _build_segments2([], [], [])
+
+        TL_sec, TL_sec_index, TL_seg, TLM_seg = _find_segments_numeric(thick_num, x1, x2)
+        start_idx = 0
+        end_idx = self._taper_end_index(TL_sec_index, len(x2))
+
+        if self.Taper_thick:
+            thick = float(thick_num[0])
+            thick2 = self._taper_target_thick(thick_num, D3, D0)
+            x2 = self._calculate_x2_values(
+                start_idx, end_idx, thick, thick2, D0, self.D1, D3, self.L3, x2
+            )
+        else:
+            scale = D3 / D0 if D0 else 1.0
+            for i in range(start_idx, end_idx):
+                x2[i] = x2_orig[i] * scale
+
+        x2 = np.around(x2, decimals=3)
+        thick_num2 = _find_duplicates(x2)
+        _TL_sec2, _TL_sec_index2, TL_seg2, TLM_seg2 = _find_segments_numeric(thick_num2, x1, x2)
+        segments2 = _build_segments2(thick_num2, TL_seg2, TLM_seg2)
+        df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
+        return df_output, segments2
+
     def modify_thick(self, segments):
         x1 = self.x1
         x2 = self.x2
@@ -537,7 +581,10 @@ def apply_modify_thick(wall_thickness_data, solution, pp_method, Taper_thick=Fal
         elif method in ('普通抽+扩口', 'TP抽+扩口'):
             mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1)
             return mt.modify_thick(segments)
-        elif method in ('普通抽+Taper+扩口', '普通抽+Taper'):
+        elif method == '普通抽+Taper':
+            mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1=0, L3=L3, Taper_thick=Taper_thick)
+            return mt.modify_thick_taper_only(segments)
+        elif method == '普通抽+Taper+扩口':
             mt = Modify_thick_pt(thicknesses, D1, D0, D3, L1, L3, Taper_thick)
             return mt.modify_thick(segments)
         else:

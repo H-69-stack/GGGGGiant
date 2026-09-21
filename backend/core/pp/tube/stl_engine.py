@@ -400,20 +400,36 @@ def _build_centerline_from_centroids(
 
     Strategy:
       1.  Each primary section contributes its ``centroid_2d`` (cx, cy) in
-          the *rotated* (PCA-aligned) frame and its ``z``.
-      2.  The (cx, cy) at the very ends is unreliable when the end face is
-          chamfered, bevelled, or flanged — its shoelace centroid drifts
-          away from the geometric rotation axis. We snap the head/tail
-          centroid offsets to the *stable core* mean (the middle 50% of
-          slices) so the centerline endpoints land on the symmetry axis
-          instead of the drifted local centroid.
+          the *rotated* (PCA-aligned) frame and its ``z``. We keep the
+          **shoelace centroid** computed by ``hull_and_inner`` — that is
+          the only stable 2D center on rings with bolt-hole pockets,
+          flanged ogees, or chamfered spigots. A naive vertex-mean of the
+          outer polyline swings 1–4 mm across a flanged end (because the
+          mesher densifies the bolt pocket vertices), which wrecks the
+          centerline tangent and the secondary cut picks up a diagonal
+          slice instead of a perpendicular ring.
+      2.  Snap the head/tail centroid offsets to the **stable core mean**
+          (the middle 60% of slices). Trim 20% on each side — a flanged
+          end can span the last 30–50 mm of a 600 mm tube, and the trim
+          boundary itself still contains off-axis sliver slices that
+          would warp the centerline tangent.
       3.  The middle section keeps the original (cx, cy) — that is what
           captures a real bend in the tube.
-      4.  Finally Savitzky–Golay smooth to denoise.
+      4.  Finally Savitzky–Golay smooth (window=31, poly=3) to denoise
+          the small per-slice centroid jitter that survives the trim.
+          A wider window is needed for 1 mm-spaced slices because the
+          residual centroid wiggle is on a 5–10 mm wavelength (modes
+          driven by the bolt-hole / flange polyline shape); window=11
+          only catches 5 mm and lets the slower wiggle through.
     """
     raw_sections = _filter_outlier_sections(raw_sections)
     if len(raw_sections) < 4:
         raise ValueError(f"有效切片太少: {len(raw_sections)}")
+
+    # Keep the shoelace centroid from ``hull_and_inner`` — it is the only
+    # 2D center that stays put when the outer polyline has bolt pockets
+    # or flanged ogees. (An earlier attempt to recompute the vertex-mean
+    # of the outer_2d saw dxy swings up to 4.3 mm across the flanged end.)
 
     centroids = np.array(
         [[r["centroid_2d"][0], r["centroid_2d"][1], r["z"]] for r in raw_sections],
@@ -421,14 +437,16 @@ def _build_centerline_from_centroids(
     )
     n = len(centroids)
 
-    # Head/tail trim window: drop the first/last 10% of slices on each side
-    # (a flanged/chamfered end can span the last 30–50 mm of a 600 mm tube)
-    # and snap (cx, cy) there to the stable core mean. The z coordinate
-    # is preserved — the end *is* at that z, only its lateral offset is
-    # being corrected.
-    trim_frac = 0.10
-    trim_head = max(5, int(n * trim_frac))
-    trim_tail = max(5, int(n * trim_frac))
+    # Head/tail trim window: drop the first/last 20% of slices on each side
+    # (a flanged/chamfered end can span the last 30–50 mm of a 600 mm tube).
+    # Pushing 10% → 20% gives the Savitzky–Golay smooth enough of a clean
+    # core that the trim boundary itself stops warping the centerline
+    # tangent. Without this, sliver slices just inside the trim still drag
+    # the centerline sideways by a few mm and the secondary cut picks up a
+    # diagonal slice instead of a perpendicular ring.
+    trim_frac = 0.20
+    trim_head = max(8, int(n * trim_frac))
+    trim_tail = max(8, int(n * trim_frac))
     core_start = trim_head
     core_end = n - trim_tail
     if core_end <= core_start + 2:
@@ -447,7 +465,11 @@ def _build_centerline_from_centroids(
     centroids[core_end:, 1] = cy_core
 
     centroids = trim_and_extrapolate_centerline(centroids, trim=10, n_fit=5)
-    centroids = smooth_centerline_savgol(centroids, window=11, poly=3)
+    # Wider Savitzky–Golay window: 1 mm-spaced slices plus a residual
+    # 5–10 mm centroid wiggle (bolt-hole density, flange ogee) means
+    # window=11 is too narrow. window=31 catches a full wiggle period
+    # while preserving the genuine tube bend.
+    centroids = smooth_centerline_savgol(centroids, window=31, poly=3)
     return centroids, raw_sections
 
 

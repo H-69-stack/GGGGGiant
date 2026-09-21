@@ -45,8 +45,8 @@ def _normal_params_from_design(design: dict) -> list[dict]:
         {'参数': 'L3', '值': f('TL3')},
         {'参数': 'M1', '值': f('TLM1')},
         {'参数': 'M2', '值': f('TLM2')},
-        {'参数': 'L', '值': f('LL')},
-        {'参数': 'D', '值': f('D1')},
+        {'参数': 'L', '值': f('Ln')},
+        {'参数': 'D', '值': f('Dn')},
         {'参数': '车种规格', '值': vehicle},
     ]
     return mapped

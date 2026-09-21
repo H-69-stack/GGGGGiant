@@ -1,6 +1,6 @@
 """Tube analysis engine — A/B algorithm dispatcher.
 
-Algorithm A (rotate-first):
+STL Algorithm A (rotate-first):
     1. PCA on vertices to find the long axis.
     2. Rotate the model so the long axis aligns with +Z.
     3. Slice with planes parallel to XY at 1 mm step → polygon centroids
@@ -17,7 +17,9 @@ Algorithm B (no rotation):
     first slicing therefore happens in the original coordinate frame and
     no inverse rotation is needed.
 
-Both algorithms produce the same output schema, suitable for the
+STEP inputs use native CAD sections via brep_engine, with measured quality
+metadata and no STL endpoint flattening. Both formats produce a compatible
+output schema, suitable for the
 existing front-end & downstream optimization code.
 """
 

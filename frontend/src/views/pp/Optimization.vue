@@ -133,6 +133,10 @@ async function loadTubeIntoOptimization(tube) {
       ElMessage.error(res.data.message || '加载失败')
       return
     }
+    if (res.data.ready_for_tab2 === false) {
+      ElMessage.warning('该模型有缺测或未通过校核的截面，请先在管件模型分析页复核。')
+      return
+    }
     sessionId.value = res.data.session_id
     sessionStorage.setItem('pp_session_id', sessionId.value)
     ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}`)

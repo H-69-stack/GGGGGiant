@@ -1044,14 +1044,18 @@ def recalc_solution_by_method(
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}}
         if pp_method == "普通抽+Taper+扩口":
             optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
-            # → T0, L1, L3, Ln, L0, area, outer_ext
-            fit, T0, L1, L3, Ln, L0, area, ext = optimizer._calculate_fitness_change(params)
+            # → T0, L1, L3, Ln, L0, a1, a2, a3, outer_ext
+            fit, T0, L1, L3, Ln, L0, area1, area2, area3, ext = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
                 "updates": {
                     "T0": T0, "L1": L1, "L3": L3, "Ln": Ln, "L0": L0,
-                    "area_change_rate": {"area_change": float(area) * 100},
+                    "area_change_rate": {
+                        "area_change1": float(area1) * 100,
+                        "area_change2": float(area2) * 100,
+                        "area_change3": float(area3) * 100,
+                    },
                     "extension_ratio": {"outer": float(ext) * 100},
                 },
             }

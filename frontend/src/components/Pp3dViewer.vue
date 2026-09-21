@@ -1,5 +1,8 @@
 <template>
-  <div ref="containerRef" class="pp-3d-viewer" :style="{ height: height + 'px' }"></div>
+  <div>
+    <div v-if="softwareRendering" style="font-size: 12px; color: #64748b; margin-bottom: 6px">WebGL 不可用：矢量三维预览（可拖动旋转）</div>
+    <div ref="containerRef" class="pp-3d-viewer" :style="{ height: height + 'px' }"></div>
+  </div>
 </template>
 
 <script setup>
@@ -7,6 +10,7 @@ import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+import { SVGRenderer } from 'three/examples/jsm/renderers/SVGRenderer.js'
 
 const props = defineProps({
   url: { type: String, default: '' },
@@ -18,12 +22,14 @@ const props = defineProps({
 const emit = defineEmits(['section-hover', 'section-click', 'model-loaded'])
 
 const containerRef = ref(null)
+const softwareRendering = ref(false)
 let scene, camera, renderer, controls, mesh
+let animationFrame, resizeObserver
 let centerlineObj = null, thicknessObj = null, planesObj = null, highlightObj = null, sectionsObj = null
 
 // Color constants (matching legacy tooling palette)
 const COLORS = {
-  centerline: 0x1478ff,
+  centerline: 0xe11d48,
   outerEdge: 0xff2222,
   sectionEdge: 0xff6644,
   thicknessCore: [0.16, 0.71, 0.35],    // #28b45a
@@ -39,9 +45,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelAnimationFrame(animationFrame)
+  resizeObserver?.disconnect()
   if (renderer) {
-    renderer.dispose()
-    renderer.forceContextLoss()
+    renderer.dispose?.()
+    renderer.forceContextLoss?.()
   }
   if (controls) controls.dispose()
 })
@@ -60,14 +68,20 @@ function initScene() {
   camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100000)
   camera.position.set(200, 150, 200)
 
-  renderer = new THREE.WebGLRenderer({ antialias: true })
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true })
+  } catch {
+    softwareRendering.value = true
+    renderer = new SVGRenderer()
+  }
   renderer.setSize(width, height)
-  renderer.setPixelRatio(window.devicePixelRatio)
+  renderer.setPixelRatio?.(window.devicePixelRatio)
   container.appendChild(renderer.domElement)
 
   controls = new OrbitControls(camera, renderer.domElement)
-  controls.enableDamping = true
+  controls.enableDamping = !softwareRendering.value
   controls.dampingFactor = 0.08
+  if (softwareRendering.value) controls.addEventListener('change', renderSoftware)
 
   // Lights
   scene.add(new THREE.AmbientLight(0xffffff, 0.8))
@@ -79,14 +93,30 @@ function initScene() {
   scene.add(dirLight2)
 
   // Grid
-  const gridHelper = new THREE.GridHelper(500, 50, 0xdddddd, 0xeeeeee)
-  scene.add(gridHelper)
+  if (!softwareRendering.value) scene.add(new THREE.GridHelper(500, 50, 0xdddddd, 0xeeeeee))
 
-  animate()
+  resizeObserver = new ResizeObserver(() => {
+    const w = container.clientWidth, h = container.clientHeight
+    if (!w || !h) return
+    camera.aspect = w / h
+    camera.updateProjectionMatrix()
+    renderer.setSize(w, h)
+    renderSoftware()
+  })
+  resizeObserver.observe(container)
+
+  if (softwareRendering.value) renderSoftware()
+  else animate()
+}
+
+function renderSoftware() {
+  if (!softwareRendering.value) return
+  cancelAnimationFrame(animationFrame)
+  animationFrame = requestAnimationFrame(() => renderer.render(scene, camera))
 }
 
 function animate() {
-  requestAnimationFrame(animate)
+  animationFrame = requestAnimationFrame(animate)
   controls.update()
   renderer.render(scene, camera)
 }
@@ -107,10 +137,10 @@ function loadFromData(data) {
 function addGeometry(geometry) {
   if (mesh) scene.remove(mesh)
 
-  const material = new THREE.MeshStandardMaterial({
+  const Material = softwareRendering.value ? THREE.MeshBasicMaterial : THREE.MeshStandardMaterial
+  const material = new Material({
     color: new THREE.Color(props.color),
-    roughness: 0.72,
-    metalness: 0.1,
+    ...(softwareRendering.value ? {} : { roughness: 0.72, metalness: 0.1 }),
     transparent: true,
     opacity: 0.28,
     side: THREE.DoubleSide
@@ -140,6 +170,7 @@ function addGeometry(geometry) {
   scene.add(mesh)
   console.log('[Pp3dViewer] model loaded, emitting event')
   emit('model-loaded')
+  renderSoftware()
 }
 
 // ── Public methods ──
@@ -158,11 +189,13 @@ function displayCenterline(points) {
 
   centerlineObj = new THREE.Group()
   centerlineObj.name = 'centerLine'
-  centerlineObj.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color: COLORS.centerline })))
+  centerlineObj.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color: COLORS.centerline, depthTest: false })))
   centerlineObj.add(new THREE.Points(g.clone(), new THREE.PointsMaterial({
-    color: COLORS.centerline, size: 4, sizeAttenuation: true,
+    color: COLORS.centerline, size: 2, sizeAttenuation: false, depthTest: false,
   })))
+  centerlineObj.children.forEach(child => { child.renderOrder = 100 })
   scene.add(centerlineObj)
+  renderSoftware()
   console.log('[Pp3dViewer] centerline added to scene')
 }
 
@@ -266,8 +299,9 @@ function highlightSection(idx, sectionsFull) {
   if (!sectionsFull || !sectionsFull[idx]) return
 
   const sec = sectionsFull[idx]
-  if (sec.outer_edge && sec.outer_edge.length > 2) {
-    const pts = sec.outer_edge.flatMap(p => [p[0], p[1], p[2]])
+  const outline = sec.outline_3d || sec.outer_edge
+  if (outline && outline.length > 2) {
+    const pts = outline.flatMap(p => [p[0], p[1], p[2]])
     const geom = new THREE.BufferGeometry()
     geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3))
 
@@ -275,6 +309,7 @@ function highlightSection(idx, sectionsFull) {
     highlightObj = new THREE.LineLoop(geom, mat)
     highlightObj.renderOrder = 999
     scene.add(highlightObj)
+    renderSoftware()
   }
 }
 
@@ -284,6 +319,7 @@ function hideHighlight() {
     highlightObj.material?.dispose()
     scene.remove(highlightObj)
     highlightObj = null
+    renderSoftware()
   }
 }
 
@@ -334,6 +370,7 @@ function setVisibility(options = {}) {
   if (thicknessObj) thicknessObj.visible = !!options.thickness
   if (planesObj) planesObj.visible = !!options.planes
   if (sectionsObj) sectionsObj.visible = !!options.sections
+  renderSoftware()
 }
 
 defineExpose({

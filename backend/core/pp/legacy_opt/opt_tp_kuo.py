@@ -252,7 +252,6 @@ class OPT_TP_Kuo:
             min_boundary = 0.2
             max_boundary = 0.5  # 最大边界值50%
             if min_boundary <= self.area_change_ratio <= max_boundary:
-                # PT抽优化系数TPCYHXS = (50%/截面积变化率) * 0.25
                 TPCYHXS = min(max_up, (max_boundary / self.area_change_ratio) * tp_extract_weight)
                 fitness_pt += TPCYHXS
             elif self.area_change_ratio < min_boundary:

@@ -220,8 +220,8 @@
               >
                 <td>{{ i }}</td>
                 <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
-                <td>{{ sec.perimeter?.toFixed(1) ?? '-' }}</td>
-                <td>{{ sectionThicknessForDisplay(sec)?.toFixed(1) ?? '-' }}</td>
+                <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
+                <td>{{ sec.wall_thickness?.toFixed(3) ?? '-' }}</td>
               </tr>
             </tbody>
           </table>
@@ -251,16 +251,20 @@
           </label>
         </div>
         <div class="legend">
-          <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
+          <span><i class="swatch" style="background:#e11d48"></i>中心线</span>
           <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
         </div>
       </div>
 
+      <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" style="flex-shrink: 0">
+        中心线为法向截面外轮廓面积质心轨迹；壁厚为截面内最短距离的周向中位数。
+        <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
+      </el-alert>
       <!-- Metrics -->
       <div class="metrics" v-if="infoReady">
         <div class="stats-card">
           <h3>中心线</h3>
-          <div class="metric-row"><span class="metric-label">长度</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">{{ analysisQuality ? '有效测量长' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
           <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}</span></div>
         </div>
         <div class="stats-card">
@@ -271,9 +275,9 @@
         </div>
         <div class="stats-card" v-if="thicknessStats">
           <h3>壁厚</h3>
-          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(1) }} / {{ thicknessStats.max_mm?.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(3) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(3) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(3) }} / {{ thicknessStats.max_mm?.toFixed(3) }} mm</span></div>
           <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value">{{ thicknessStats.count }}</span></div>
         </div>
       </div>
@@ -296,7 +300,7 @@
         </div>
 
         <!-- Status text -->
-        <div class="status-text">{{ statusText }}</div>
+        <div class="status-text">{{ statusText }}{{ softwareRendering ? ' · 矢量三维预览' : '' }}</div>
 
         <!-- Cross-section panel -->
         <div class="cross-section-panel" v-if="csPanelVisible">
@@ -358,6 +362,7 @@ import { ppApi } from '../../api/pp'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+import { SVGRenderer } from 'three/examples/jsm/renderers/SVGRenderer.js'
 import { Chart, registerables } from 'chart.js'
 Chart.register(...registerables)
 
@@ -407,6 +412,8 @@ const visibleSortedTubes = computed(() => {
 const infoReady = ref(false)
 const fileName = ref('')
 const centerlineLength = ref(0)
+const analysisQuality = ref(null)
+const softwareRendering = ref(false)
 const sectionsFull = ref([])
 const thicknessStats = ref(null)
 const hoveredSectionIdx = ref(-1)
@@ -448,6 +455,7 @@ const fileInputRef = ref(null)
 
 // Three.js
 const viewportRef = ref(null)
+let animationFrame
 let scene, camera, renderer, controls
 let meshObj = null, centerObj = null, sectionsObj = null, highlightObj = null
 let sectionLineMap = new Map() // sparse index → Three.js LineLoop, used for hover-highlighting
@@ -736,12 +744,14 @@ function initScene() {
   camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100000)
   camera.position.set(200, 150, 200)
 
-  renderer = new THREE.WebGLRenderer({ antialias: true })
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+  try { renderer = new THREE.WebGLRenderer({ antialias: true }) }
+  catch { softwareRendering.value = true; renderer = new SVGRenderer() }
+  renderer.setPixelRatio?.(Math.min(window.devicePixelRatio, 2))
   viewportRef.value.appendChild(renderer.domElement)
 
   controls = new OrbitControls(camera, renderer.domElement)
-  controls.enableDamping = true
+  controls.enableDamping = !softwareRendering.value
+  if (softwareRendering.value) controls.addEventListener('change', renderSoftware)
   controls.dampingFactor = 0.08
 
   // Lights
@@ -756,7 +766,7 @@ function initScene() {
   // Grid
   const grid = new THREE.GridHelper(500, 50, 0xc0c4cc, 0xe0e3e8)
   grid.name = 'baseGrid'
-  scene.add(grid)
+  if (!softwareRendering.value) scene.add(grid)
 
   onResize()
   window.addEventListener('resize', onResize)
@@ -770,11 +780,13 @@ function initScene() {
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h)
+      renderSoftware()
     }
   })
   resizeObserver.observe(viewportRef.value)
 
-  animate()
+  if (softwareRendering.value) renderSoftware()
+  else animate()
 }
 
 function onResize() {
@@ -785,11 +797,18 @@ function onResize() {
     camera.aspect = w / h
     camera.updateProjectionMatrix()
     renderer.setSize(w, h)
+    renderSoftware()
   }
 }
 
+function renderSoftware() {
+  if (!softwareRendering.value) return
+  cancelAnimationFrame(animationFrame)
+  animationFrame = requestAnimationFrame(() => renderer?.render(scene, camera))
+}
+
 function animate() {
-  requestAnimationFrame(animate)
+  animationFrame = requestAnimationFrame(animate)
   controls?.update()
   renderer?.render(scene, camera)
 }
@@ -821,6 +840,7 @@ function resetWorkspace() {
   centerlineLength.value = 0
   sectionsFull.value = []
   thicknessStats.value = null
+  analysisQuality.value = null
   hoveredSectionIdx.value = -1
   sectionTableExpanded.value = false
   manualSegmentCount.value = 2
@@ -860,8 +880,9 @@ function displayMesh(meshData, { fitCamera = true } = {}) {
   }
   geometry.computeVertexNormals()
 
-  const material = new THREE.MeshStandardMaterial({
-    color: 0x9da7b2, roughness: 0.72, metalness: 0.1,
+  const Material = softwareRendering.value ? THREE.MeshBasicMaterial : THREE.MeshStandardMaterial
+  const material = new Material({
+    color: 0x9da7b2, ...(softwareRendering.value ? {} : { roughness: 0.72, metalness: 0.1 }),
     transparent: true, opacity: meshOpacity.value, side: THREE.DoubleSide,
   })
   meshObj = new THREE.Mesh(geometry, material)
@@ -900,13 +921,14 @@ function displayCenterLine(points) {
   centerObj.name = 'centerLine'
   centerObj.renderOrder = 5
 
-  const lineMat = new THREE.LineBasicMaterial({ color: 0x1478ff, depthTest: true })
+  const lineMat = new THREE.LineBasicMaterial({ color: 0xe11d48, depthTest: false })
   const line = new THREE.Line(g, lineMat)
   centerObj.add(line)
 
-  const ptsMat = new THREE.PointsMaterial({ color: 0x1478ff, size: 3.5, sizeAttenuation: true })
+  const ptsMat = new THREE.PointsMaterial({ color: 0xe11d48, size: 2, sizeAttenuation: false, depthTest: false })
   centerObj.add(new THREE.Points(g.clone(), ptsMat))
 
+  centerObj.children.forEach(c => { c.renderOrder = 100 })
   scene.add(centerObj)
 }
 
@@ -950,6 +972,7 @@ function updateVisibility() {
   if (meshObj) { meshObj.visible = showMesh.value; meshObj.material.opacity = meshOpacity.value }
   if (centerObj) centerObj.visible = showCenterline.value
   if (sectionsObj) sectionsObj.visible = showSections.value
+  renderSoftware()
 }
 
 function highlightSection(idx) {
@@ -1141,6 +1164,7 @@ async function loadSessionInfo() {
     centerlineLength.value = d.centerline_length || d.actual_z_length || 0
     sectionsFull.value = d.sections_full || []
     thicknessStats.value = d.thickness_stats || null
+    analysisQuality.value = d.analysis_quality || null
 
     // Stash any previously-saved manual segmentation so the watcher on
     // ``infoReady`` re-applies it after the chart is built.
@@ -1461,6 +1485,7 @@ function renderThicknessChart() {
 
 // ── Cross-section panel ──
 function onSectionHover(idx) {
+  renderSoftware()
   hoveredSectionIdx.value = idx
   if (idx >= 0) {
     highlightSection(idx)
@@ -1472,11 +1497,12 @@ function onSectionHover(idx) {
 }
 
 function onSectionClick(idx) {
+  renderSoftware()
   const sec = sectionsFull.value[idx]
   if (!sec) return
   csIdx.value = idx
-  const t = sectionThicknessForDisplay(sec)
-  csInfoText.value = `周长: ${sec.perimeter?.toFixed(1) || 0} mm${t != null ? ' | 壁厚: ' + t.toFixed(1) + ' mm' : ''} | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
+  const t = sec.wall_thickness
+  csInfoText.value = `周长: ${sec.perimeter?.toFixed(3) || 0} mm${t != null ? ' | 壁厚: ' + t.toFixed(3) + ' mm' : ''} | D=P/π: ${(sec.perimeter / Math.PI).toFixed(3)} mm | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
   csPanelVisible.value = true
   highlightSection(idx)
   syncChartCursors(idx)
@@ -1617,13 +1643,17 @@ function drawCrossSection(idx) {
   if (inner && inner.length >= 3 && sec.wall_thickness != null) {
     const angle = -Math.PI / 6
     const dirX = Math.cos(angle), dirY = Math.sin(angle)
-    const outerR = projectMax(outer, dirX, dirY)
-    const innerR = projectMax(inner, dirX, dirY)
-    if (outerR > innerR && innerR > 0) {
-      const sx1 = ox + innerR * dirX * scale
-      const sy1 = oy - innerR * dirY * scale
-      const sx2 = ox + outerR * dirX * scale
-      const sy2 = oy - outerR * dirY * scale
+    const outerPoint = outer.reduce((best, p) => p[0]*dirX+p[1]*dirY > best[0]*dirX+best[1]*dirY ? p : best)
+    let nearest = null, distance = Infinity
+    inner.forEach((a, i) => {
+      const b = inner[(i + 1) % inner.length], dx = b[0]-a[0], dy = b[1]-a[1]
+      const ratio = Math.max(0, Math.min(1, ((outerPoint[0]-a[0])*dx+(outerPoint[1]-a[1])*dy) / (dx*dx+dy*dy || 1)))
+      const p = [a[0]+ratio*dx, a[1]+ratio*dy], d = Math.hypot(p[0]-outerPoint[0], p[1]-outerPoint[1])
+      if (d < distance) { distance = d; nearest = p }
+    })
+    if (nearest) {
+      const [sx1, sy1] = toScreen(nearest)
+      const [sx2, sy2] = toScreen(outerPoint)
       ctx.strokeStyle = '#1478ff'
       ctx.lineWidth = 1.5
       ctx.setLineDash([4, 3])
@@ -1631,7 +1661,7 @@ function drawCrossSection(idx) {
       ctx.setLineDash([])
       ctx.fillStyle = '#1478ff'
       ctx.font = '11px sans-serif'
-      const label = `壁厚 ${sec.wall_thickness.toFixed(2)} mm`
+      const label = `局部壁厚 ${distance.toFixed(3)} mm`
       const labelW = ctx.measureText(label).width
       // Anchor the label at the midpoint of the gauge, then push it
       // toward the centroid by a fixed pixel offset. This keeps the
@@ -1797,7 +1827,8 @@ onMounted(() => {
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
   if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null }
-  if (renderer) { renderer.dispose(); renderer.forceContextLoss() }
+  cancelAnimationFrame(animationFrame)
+  if (renderer) { renderer.dispose?.(); renderer.forceContextLoss?.() }
   if (controls) controls.dispose()
   window.removeEventListener('resize', onResize)
   perimChart?.destroy()

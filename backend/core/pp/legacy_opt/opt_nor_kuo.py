@@ -79,9 +79,11 @@ class OPT_Nor_Kuo:
         self.optimization_results = None
 
         # 初始化截面积变化率相关属性
-        self.area_change_radio1 = 0.0  # 截面积变化率
-        self.area_change_radio2 = 0.0  # 截面积变化率
-        self.area_change_radio3 = 0.0  # 截面积变化率
+        # 必须用正确拼写 ratio（与 _calculate_fitness / _calculate_fitness_change 一致），
+        # 否则当 Ln=0（L4=0 且 add3=0）跳过赋值分支时，读取会抛 AttributeError。
+        self.area_change_ratio1 = 0.0  # 截面积变化率
+        self.area_change_ratio2 = 0.0  # 截面积变化率
+        self.area_change_ratio3 = 0.0  # 截面积变化率
 
     def _extract_diameters(self):
         """从分析结果中提取直径信息"""
@@ -121,69 +123,64 @@ class OPT_Nor_Kuo:
 
     def _calculate_total_length(self):
         """计算管件总长度"""
-
-        # 必须使用actual_z_length获取真实Z轴长度
         def get_actual_length(analysis_results):
             """获取管件的实际长度，必须使用actual_z_length（真实Z轴长度）"""
             if analysis_results is None:
                 raise ValueError("分析结果为空，无法获取管件长度")
-
-            # 必须使用actual_z_length (真实Z轴长度)
             if 'actual_z_length' in analysis_results and analysis_results['actual_z_length'] is not None:
                 return analysis_results['actual_z_length']
-
-            # 如果没有actual_z_length，抛出错误
             raise ValueError(
                 "缺少actual_z_length（真实Z轴长度）数据，无法进行工艺优化。请确保管件分析完成并包含实际Z轴长度信息。")
-
-        # 使用get_actual_length函数获取实际长度
         self.L = get_actual_length(self.analysis_results)
 
-        # 直线段长度
-        # self.L4 = self.segments.get('TL4', 0)  # 假设第4段为直线段    #?
 
     def _calculate_material_length(self, D0, T0) -> float:
         """计算素材长度，考虑加工余量"""
-        # 基于体积守恒原则计算素材长度
-        # 1. 计算素材的截面积（空心圆柱体的截面）
         material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
-        # 2. 如果截面积为0或者体积为0，直接报错
         if material_cross_section_area <= 0:
             raise ValueError(
                 f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
-
         if self.tube_volume <= 0:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
-
-        # 3. 基于体积不变原则计算理论长度
-        # 体积 = 截面积 × 长度
         material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
         L0 = material_theoretical_length
-
         return float(L0)
+
+    def _calculate_Ln_length(self, D0, T0, L0, T2, Dn,T1,L1) -> float:
+        """计算pt抽段长度,减去扩口段长度后使用T2估算最大长度"""
+        material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
+        if material_cross_section_area <= 0:
+            raise ValueError(
+                f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
+        Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2) # pt抽段截面积
+        V_kuo = (L1+self.add3) * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
+        Ln = round((L0 * material_cross_section_area-V_kuo)/Ln_cross_section_area, self.l_precision)
+        return float(Ln)
 
     def _calculate_fitness(self, individual: Dict[str, float]) -> float:
         """计算个体适应度（工艺优化度TP）"""
         D0 = round(individual['D0'], self.d_precision)
         T0 = round(individual['T0'], self.t_precision)
+        Dn = self.D3
+        self.Dn = Dn
         self.T0 = T0
         L1= 0
         L4 = self.L4  # 获取直线段长度
 
         self.L1 = self.L -self.L4
         L1 = self.L1
-        Ln = max(0, self.L - L1) + self.add3
-        self.Ln = Ln
-        #self.L3 = max(0, self.L - L1)
+
         self.L3 = 0
         L3 = self.L3
 
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
+        Ln = self._calculate_Ln_length(D0, T0, L0, self.T2, self.Dn,self.T1,L1)
+        self.Ln = Ln
 
-        # 适应度分数初始化为0
+
         fitness = 0
         max_up = 1
         max_penalty = 3  # 最大惩罚系数
@@ -197,9 +194,9 @@ class OPT_Nor_Kuo:
 
 
         # 1. 计算扩口优化系数 (50%)
-        if L1 > 0 and self.D3 < self.D1:
+        if L1 > 0 and Dn < self.D1:
             # 扩口率 = (D1 - D0) / D0 * 100%
-            flaring_ratio = (self.D1 - self.D3) / self.D3
+            flaring_ratio = (self.D1 - Dn) / Dn
             # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
             max_boundary = 0.8  # 最大边界值80%
             KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
@@ -215,15 +212,15 @@ class OPT_Nor_Kuo:
 
         # # 2. 计算普通抽优化系数
         # # 使用普通抽 (无锥度)
-        if Ln > 0 and D0 > self.D3:
+        if Ln > 0 and D0 > self.Dn:
             # 计算截面积变化率 - 使用相同的改进方法
             # 计算素材(初始)空心管的截面积
             area_0 = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # 素材初始截面积
 
             # 获取该位置的壁厚值
-            area_1 = np.pi * ((self.D3 / 2) ** 2 - ((self.D3 / 2) - self.T1) ** 2)  # pt抽段截面积
-            area_2 = np.pi * ((self.D3 / 2) ** 2 - ((self.D3 / 2) - self.T2) ** 2)  # pt抽段截面积
-            area_3 = np.pi * ((self.D3 / 2) ** 2 - ((self.D3 / 2) - self.T3) ** 2)  # pt抽段截面积
+            area_1 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T1) ** 2)  # pt抽段截面积
+            area_2 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T2) ** 2)  # pt抽段截面积
+            area_3 = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - self.T3) ** 2)  # pt抽段截面积
             self.area_change_ratio1 = (area_0 - area_1) / area_0
             self.area_change_ratio2 = (area_0 - area_2) / area_0
             self.area_change_ratio3 = (area_0 - area_3) / area_0
@@ -353,9 +350,10 @@ class OPT_Nor_Kuo:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
         # 确定D0的搜索范围，取整数
-        min_D0 = int(self.D3) + 1
+        self.Dn = self.D3
+        min_D0 = int(self.Dn) + 1
         max_D0 = 150
-        min_T0 = round(self.T1 * self.D1 / self.D3, 1) + 0.1
+        min_T0 = round(self.T1 * self.D1 / self.Dn, 1) + 0.1
         max_T0 = 5.0
         # 确保搜索范围有效
         if min_D0 >= max_D0:
@@ -399,6 +397,7 @@ class OPT_Nor_Kuo:
                 'L0': round(L0, self.l_precision),  # 素材长度
 
                 # 工艺参数 - 固定为小数点后两位精度
+                'Dn': round(self.Dn, 2),  # 直管小径(已知)
                 'D1': round(self.D1, 2),  # 扩口大径(已知)
                 'D2': 0,
                 'D3': round(self.D3, 2),  # 直管外径径(已知)
@@ -433,6 +432,7 @@ class OPT_Nor_Kuo:
                 'D0': round((self.D1 + self.D3) / 2, self.d_precision),
                 'T0': round(self.T1, self.t_precision),
                 'L0': 0,
+                'Dn': round(self.Dn, 2),
                 'D1': round(self.D1, 2),
                 'D2': 0,
                 'D3': round(self.D3, 2),

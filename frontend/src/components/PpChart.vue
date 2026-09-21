@@ -72,7 +72,7 @@ onBeforeUnmount(() => {
   if (chart) chart.destroy()
 })
 
-watch(() => props.sections, () => {
+watch([() => props.sections, () => props.thicknessStats], () => {
   renderChart()
 }, { deep: true })
 
@@ -215,7 +215,7 @@ function renderThicknessChart(ctx) {
             font: { size: 10 },
             usePointStyle: true,
             generateLabels: () => [{
-              text: `中位数 ${medianVal?.toFixed(1)} mm`,
+              text: `中位数 ${medianVal?.toFixed(3)} mm`,
               fillStyle: chartColors.median,
               strokeStyle: chartColors.median,
               lineWidth: 1.5,

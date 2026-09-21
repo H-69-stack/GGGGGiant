@@ -1,4 +1,5 @@
 """Process Planning API — Upload, analyze, optimize."""
+import math
 import os
 import shutil
 import threading
@@ -213,6 +214,16 @@ def _estimate_volume_from_wt(results: dict) -> float:
 _pp_sessions = {}
 _session_lock = threading.Lock()
 
+# 工艺设计预览等功能开关（进程内全局，可通过 API 切换）
+_pp_design_feature_flags = {
+    'modified_wt_area_check': True,
+}
+
+
+def _modified_wt_area_check_enabled() -> bool:
+    with _session_lock:
+        return bool(_pp_design_feature_flags.get('modified_wt_area_check', True))
+
 
 def _next_session_id(filename):
     """Generate a unique session ID."""
@@ -324,6 +335,7 @@ def upload():
                 'sections': analysis.get('sections', []),
                 'sections_full': analysis.get('sections_full', []),
                 'thickness_stats': analysis.get('wall_thickness_stats'),
+                'analysis_quality': analysis.get('analysis_quality'),
                 'bounding_box': analysis.get('bounding_box', []),
                 'mesh_source': mesh_source,
                 'mesh_data': mesh_data,
@@ -336,7 +348,7 @@ def upload():
                     'centerline_endpoint_length',
                     analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
                 ),
-                'volume': 0,
+                'volume': analysis.get('volume', 0),
             }
 
             # Bend detection from center_line_points
@@ -363,6 +375,8 @@ def upload():
                     '外径周长(mm)': sf.get('perimeter', 0),
                     '壁厚(mm)': sf.get('wall_thickness'),
                 }
+                if sf.get('position') is not None:
+                    entry.update(zip(('x', 'y', 'z'), sf['position']))
                 if sf.get('x_length') is not None:
                     entry['x_length'] = sf['x_length']
                     entry['y_length'] = sf['y_length']
@@ -464,6 +478,7 @@ def session_info():
         'sections': r.get('sections', []),
         'sections_full': r.get('sections_full', []),
         'thickness_stats': r.get('thickness_stats'),
+        'analysis_quality': r.get('analysis_quality'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
         'mesh_data': r.get('mesh_data'),
         'manual_segments': r.get('manual_segments'),
@@ -679,11 +694,32 @@ def thickness_data(session_id):
 
 @pp_bp.route('/stl-file/<session_id>', methods=['GET'])
 def serve_stl_file(session_id):
-    """Serve the STL file for 3D viewer."""
+    """Serve STL bytes, including for STEP sessions (never send STEP as STL)."""
     with _session_lock:
         sess = _pp_sessions.get(session_id)
     if not sess:
         return jsonify({'success': False, 'message': '会话不存在'}), 404
+
+    if sess.get('file_type') in ('stp', 'step'):
+        try:
+            import io
+            import trimesh
+            results = sess.get('results') or {}
+            mesh_data = results.get('mesh_data')
+            if not mesh_data:
+                from core.pp.step_analyzer import read_step
+                from core.pp.mesh_converter import shape_to_mesh
+                mesh_data = shape_to_mesh(read_step(sess['file_path']))
+                results['mesh_data'] = mesh_data
+            mesh = trimesh.Trimesh(
+                vertices=np.asarray(mesh_data['vertices']).reshape(-1, 3),
+                faces=np.asarray(mesh_data['faces']).reshape(-1, 3), process=False,
+            )
+            return send_file(io.BytesIO(mesh.export(file_type='stl')), mimetype='model/stl',
+                             download_name='preview.stl')
+        except Exception as exc:
+            logger.exception('STP 预览网格生成失败')
+            return jsonify({'success': False, 'message': f'STP 预览失败：{exc}'}), 500
     
     file_path = sess.get('file_path', '')
     if not file_path or not os.path.exists(file_path):
@@ -714,6 +750,11 @@ def viz_3d():
 
 # ─────────────────────────── Apply to optimization ───────────────────────────
 
+def _measurement_blocks_optimization(results):
+    quality = results.get('analysis_quality') or {}
+    return bool(quality.get('review_station_count') or quality.get('rejected_sections'))
+
+
 @pp_bp.route('/apply-to-optimization', methods=['POST'])
 def apply_to_optimization():
     """Mark session ready for TAB2."""
@@ -725,6 +766,9 @@ def apply_to_optimization():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
+    quality = sess['results'].get('analysis_quality') or {}
+    if quality.get('review_station_count') or quality.get('rejected_sections'):
+        return jsonify({'success': False, 'message': '存在缺测或法向未通过校核的截面，请复核模型及截面数据后再用于工艺优化。'}), 400
     sess['ready_for_tab2'] = True
     return jsonify({'success': True, 'message': '已解锁工艺优化'})
 
@@ -824,6 +868,8 @@ def tubes_load():
             except Exception as _mig_err:
                 logger.warning("tubes_load: 旧记录端到端长度迁移失败，沿用原 actual_z_length (err=%s)", _mig_err)
 
+        quality = results.get('analysis_quality') or {}
+        ready_for_tab2 = not (quality.get('review_station_count') or quality.get('rejected_sections'))
         session_id = f"db_{tube_id}"
         with _session_lock:
             _pp_sessions[session_id] = {
@@ -837,7 +883,7 @@ def tubes_load():
                     'done': True, 'error': None,
                 },
                 'results': results,
-                'ready_for_tab2': True,
+                'ready_for_tab2': ready_for_tab2,
                 'tube_id': int(tube_id),
             }
 
@@ -852,7 +898,7 @@ def tubes_load():
             'actual_z_length': results.get('actual_z_length', 0),
             'centerline_endpoint_length': results.get('centerline_endpoint_length', results.get('actual_z_length', 0)),
             'sections_count': len(results.get('sections_full') or []),
-            'ready_for_tab2': True,
+            'ready_for_tab2': ready_for_tab2,
         })
     except Exception as e:
         logger.error(f"PP tubes_load error: {e}", exc_info=True)
@@ -1300,6 +1346,9 @@ def apply_to_tab3():
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
 
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
+
     sess['ready_for_tab3'] = True
     return jsonify({'success': True, 'message': '已解锁工艺参数优化'})
 
@@ -1388,6 +1437,9 @@ def run_optimize():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析会话不存在'}), 400
+
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
 
     results = sess['results']
 
@@ -1541,6 +1593,9 @@ def optimize_recalc():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析会话不存在'}), 400
+
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
 
     results = sess['results']
     derived_segments = _build_segments_for_optimization(results)
@@ -1742,8 +1797,73 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
     else:
         ext_map = {}
 
-    if method in ('Taper+TP抽+扩口', '加长Taper+TP抽+扩口'):
-        # 扩口段
+    if method == 'Taper+TP抽+扩口':
+        # 基本型走 ProcessOptimizer，L1/L2/L3 语义与 _calculate_fitness 一致：
+        #   L1 = 扩口段 (D0→D1, 扩口率) / L2 = TP抽段 (D0→D2, 截面积变化率) /
+        #   L3 = Taper段 (D2→D3, 外延伸率)。三段必须分别展示，否则 TP抽段会丢失。
+        D1 = get('D1')
+        D0v = get('D0')
+        D2 = get('D2')
+        D3 = get('D3')
+        L3 = get('L3')
+        # 2. 扩口段
+        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        kuokou_evals = []
+        if L1 > 0:
+            if flaring > 60:
+                kuokou_evals.append({'level': 'warning', 'text': f'⚠️ 扩口率较高 ({flaring:.2f}%) ，成型难度较大'})
+            else:
+                kuokou_evals.append({'level': 'success', 'text': f'✅ 扩口率正常 ({flaring:.2f}%)'})
+            kuokou_evals.extend(length_warn('L1', L1))
+        else:
+            kuokou_evals.append({'level': 'info', 'text': '- 扩口段：无需扩口处理 (L1 = 0)'})
+        sections.append({
+            'key': 'kuokou', 'title': '2. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': kuokou_evals,
+        })
+        # 3. TP抽段（截面积变化率 + 长度）
+        tp_evals = []
+        if L2 > 0:
+            tp_evals.extend(area_warns_from_acr(labels={'area_change': 'TP抽'}))
+            tp_evals.extend(length_warn('L2', L2))
+        else:
+            tp_evals.append({'level': 'info', 'text': '- TP抽段：无需 (L2 = 0)'})
+        sections.append({
+            'key': 'tp', 'title': '3. TP抽段',
+            'items': [
+                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
+                {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
+            ],
+            'evals': tp_evals,
+        })
+        # 4. Taper段（外延伸率 + 长度）
+        taper_evals = []
+        if L3 > 0:
+            if ext_map:
+                for ek, ev in ext_map.items():
+                    taper_evals.extend(ext_warn(ev))
+            taper_evals.extend(length_warn('L3', L3, hi=700))
+        else:
+            taper_evals.append({'level': 'info', 'text': '- Taper段：无需 (L3 = 0)'})
+        sections.append({
+            'key': 'taper', 'title': '4. Taper段',
+            'items': [
+                {'label': '大径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 L3 (mm)', 'value': round2(L3), 'key': 'L3', 'editable': False},
+            ],
+            'evals': taper_evals,
+        })
+
+    elif method == '加长Taper+TP抽+扩口':
+        # 加长型走 opt_replenish，解含 D20 / outer1 / outer2，L3=L-L1-L4 与 L2 区间重叠，
+        # 结构与基本型不同，保留原有两段展示（扩口 + TAPER抽）。
         D1 = get('D1')
         D0v = get('D0')
         flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
@@ -1789,11 +1909,12 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
     elif method == '普通抽+TP抽+Taper+扩口':
         # 老程序模式 2：四段 [扩口] + [TP抽] + [taper] + [普通抽]
         D1 = get('D1')
-        D0v = get('D0')
+        Dn = get('Dn')
         D2 = get('D2')
         D3 = get('D3')
+        L3 = get('L3')
         # 扩口
-        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        flaring = ((D1 - Dn) / Dn * 100) if Dn > 0 else 0
         evals1 = []
         if L1 > 0:
             evals1.append({'level': 'success' if flaring <= 60 else 'warning',
@@ -1803,7 +1924,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'kuokou', 'title': '2. 扩口段',
             'items': [
                 {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
-                {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '小径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
             ],
             'evals': evals1,
@@ -1812,26 +1933,36 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         sections.append({
             'key': 'tp', 'title': '3. TP抽段',
             'items': [
-                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '大径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '小径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': True},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': False},
             ],
             'evals': area_warns_from_acr(
-                prefer_keys=('area_change2',),
-                labels={'area_change2': 'TP抽'},
+                prefer_keys=('area_change4',),
+                labels={'area_change4': 'TP抽'},
             ),
         })
         # 普通抽
         sections.append({
             'key': 'normal', 'title': '4. 普通抽段',
             'items': [
-                {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
+                {'label': '外径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
-                prefer_keys=('area_change1',),
-                labels={'area_change1': '普通抽'},
+                prefer_keys=('area_change1', 'area_change2', 'area_change3'),
+                labels={'area_change1': 'T1', 'area_change2': 'T2', 'area_change3': 'T3'},
             ),
+        })
+        # Taper段
+        sections.append({
+            'key': 'taper', 'title': '5. Taper段',
+            'items': [
+                {'label': '大径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 L3 (mm)', 'value': round2(L3), 'key': 'L3', 'editable': False},
+            ],
+            'evals': ext_warn(ext_map.get('outer')) + length_warn('L3', L3, hi=700),
         })
 
     elif method == '仅TP抽':
@@ -1850,37 +1981,36 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
-                {'label': '壁厚 T3 (mm)', 'value': round2(get('T3')), 'key': 'T3', 'editable': False},
+                {'label': '直径 Dn (mm)', 'value': round2(get('Dn')), 'key': 'Dn', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
-                prefer_keys=('area_change1',),
-                labels={'area_change1': '普通抽'},
+                prefer_keys=('area_change1', 'area_change2', 'area_change3'),
+                labels={'area_change1': 'T1', 'area_change2': 'T2', 'area_change3': 'T3'},
             ),
         })
         sections.append({
             'key': 'tp', 'title': '3. TP抽段',
             'items': [
-                {'label': '大径 D0 (mm)', 'value': round2(get('D0')), 'key': 'D0', 'editable': False},
+                {'label': '大径 Dn (mm)', 'value': round2(get('Dn')), 'key': 'Dn', 'editable': False},
                 {'label': '小径 D2 (mm)', 'value': round2(get('D2') or get('D3')), 'key': 'D2', 'editable': True},
                 {'label': '长度 L2 (mm)', 'value': round2(L2), 'key': 'L2', 'editable': True},
             ],
             'evals': area_warns_from_acr(
-                prefer_keys=('area_change2',),
-                labels={'area_change2': 'TP抽'},
+                prefer_keys=('area_change4',),
+                labels={'area_change4': 'TP抽'},
             ) + length_warn('L2', L2),
         })
 
     elif method == '普通抽+扩口':
         D1 = get('D1')
-        D0v = get('D0')
-        D3 = get('D3')
-        flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+        Dn = get('Dn')
+        flaring = ((D1 - Dn) / Dn * 100) if Dn > 0 else 0
         # 优化器输出 area_change1/2/3（对应 T1/T2/T3），不是 area_change
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
-                {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '直径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
@@ -1897,7 +2027,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'kuokou', 'title': '3. 扩口段',
             'items': [
                 {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
-                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '小径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
             ],
             'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
@@ -1933,14 +2063,15 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
 
     elif method in ('普通抽+Taper+扩口', '普通抽+Taper'):
         D1 = get('D1')
-        D0v = get('D0')
+        Dn = get('Dn')
+        D2 = get('D2')
         D3 = get('D3')
         L3 = get('L3')
         # 普通抽：多组截面积（1/2/3）或单值 area_change
         sections.append({
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
-                {'label': '直径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '直径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                 {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(),
@@ -1950,19 +2081,19 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         sections.append({
             'key': 'taper', 'title': '3. Taper段',
             'items': [
-                {'label': '大径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                {'label': '大径 D2 (mm)', 'value': round2(D2), 'key': 'D2', 'editable': False},
                 {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
                 {'label': '长度 L3 (mm)', 'value': round2(L3), 'key': 'L3', 'editable': False},
             ],
             'evals': taper_evals,
         })
         if method == '普通抽+Taper+扩口':
-            flaring = ((D1 - D0v) / D0v * 100) if D0v > 0 else 0
+            flaring = ((D1 - Dn) / Dn * 100) if Dn > 0 else 0
             sections.append({
                 'key': 'kuokou', 'title': '4. 扩口段',
                 'items': [
                     {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
-                    {'label': '小径 D0 (mm)', 'value': round2(D0v), 'key': 'D0', 'editable': False},
+                    {'label': '小径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
                     {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
                 ],
                 'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
@@ -1971,6 +2102,78 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             })
 
     return {'sections': sections}
+
+
+def _ring_cross_section_area(d: float, t: float) -> float:
+    if d <= 0 or t <= 0:
+        return 0.0
+    r = d / 2.0
+    return math.pi * (r * r - max(r - t, 0.0) ** 2)
+
+
+def _compute_modified_wt_area_checks(pp_method: str, solution: dict, segments2: dict) -> list:
+    """修改后壁厚截面积变化率验算。
+
+    原截面积：D0 × T0（素材）
+    修改后各档：Dn × T1/T2/T3（modify_thick 输出的 segments2）
+    仅当 Dn、Ln 均有效时验算。
+    """
+    sol = solution or {}
+    seg = segments2 or {}
+
+    def _f(key: str, *, prefer_seg: bool = False) -> float:
+        raw = seg.get(key) if prefer_seg else None
+        if raw in (None, ''):
+            raw = sol.get(key)
+        if raw in (None, ''):
+            raw = seg.get(key) if not prefer_seg else None
+        try:
+            return float(raw or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    d0 = _f('D0')
+    t0 = _f('T0')
+    dn = _f('Dn')
+    ln = _f('Ln')
+    if dn <= 0 or ln <= 0:
+        return []
+    area_0 = _ring_cross_section_area(d0, t0)
+    if area_0 <= 0:
+        return [{'level': 'info', 'text': '- 无法验算：素材截面积无效（请检查 D0、T0）'}]
+
+    checks = []
+    for label, tk in (('T1', 'T1'), ('T2', 'T2'), ('T3', 'T3')):
+        t = _f(tk, prefer_seg=True)
+        if t <= 0:
+            checks.append({
+                'key': tk,
+                'label': label,
+                'rate': None,
+                'level': 'info',
+                'text': f'- {label}：无有效修改后壁厚，跳过验算',
+            })
+            continue
+        area_n = _ring_cross_section_area(dn, t)
+        rate = (area_0 - area_n) / area_0 * 100.0
+        level = 'success' if 20.0 <= rate <= 50.0 else 'warning'
+        tag = f'{label} '
+        if rate < 20.0:
+            text = f'⚠️ {tag}修改后壁厚截面积变化率 ({rate:.2f}%) 小于20%，成型可能不稳定'
+        elif rate > 50.0:
+            text = f'⚠️ {tag}修改后壁厚截面积变化率 ({rate:.2f}%) 大于50%，成型难度较大'
+        else:
+            text = f'✅ {tag}修改后壁厚截面积变化率正常 ({rate:.2f}%，理想 20% ~ 50%)'
+        checks.append({
+            'key': tk,
+            'label': label,
+            'rate': round(rate, 2),
+            'd': dn,
+            't': round(t, 3),
+            'level': level,
+            'text': text,
+        })
+    return checks
 
 
 def _build_alldata_table(solution: dict, segments2: dict, total_length: float) -> list:
@@ -2086,6 +2289,27 @@ def design_param_meta():
     return jsonify({'success': True, 'meta': DESIGN_PARAM_META})
 
 
+@pp_bp.route('/design/feature-flags', methods=['GET'])
+def design_feature_flags_get():
+    """返回工艺设计相关功能开关当前状态。"""
+    with _session_lock:
+        flags = dict(_pp_design_feature_flags)
+    return jsonify({'success': True, 'flags': flags})
+
+
+@pp_bp.route('/design/feature-flags', methods=['POST'])
+def design_feature_flags_set():
+    """设置工艺设计相关功能开关。"""
+    data = request.get_json(silent=True) or {}
+    if 'modified_wt_area_check' not in data:
+        return jsonify({'success': False, 'message': '缺少 modified_wt_area_check'}), 400
+    enabled = bool(data['modified_wt_area_check'])
+    with _session_lock:
+        _pp_design_feature_flags['modified_wt_area_check'] = enabled
+        flags = dict(_pp_design_feature_flags)
+    return jsonify({'success': True, 'flags': flags})
+
+
 @pp_bp.route('/design/preview', methods=['POST'])
 def design_preview():
     """根据 solution + pp_method + Taper_thick 计算：
@@ -2149,15 +2373,23 @@ def design_preview():
         modified_df, original_wt, force_same_as_original=no_thick_change,
     )
     sections = _evaluate_segments_for_method(pp_method, solution)['sections']
-    all_data = _build_alldata_table(solution, segments2 or {}, total_length)
+    segments2 = segments2 or {}
+    all_data = _build_alldata_table(solution, segments2, total_length)
+    area_check_enabled = _modified_wt_area_check_enabled()
+    modified_wt_area_checks = (
+        _compute_modified_wt_area_checks(pp_method, solution, segments2)
+        if area_check_enabled else []
+    )
 
     return jsonify({
         'success': True,
         'modified_wt_data': wt_table,
-        'segments2': segments2 or {},
+        'segments2': segments2,
         'all_data': all_data,
         'sections': sections,
         'total_length': total_length,
+        'modified_wt_area_checks': modified_wt_area_checks,
+        'modified_wt_area_check_enabled': area_check_enabled,
     })
 
 
@@ -2319,5 +2551,3 @@ def design_delete():
         return jsonify({'success': False, 'message': '未提供要删除的 ids'}), 400
     count = delete_pp_designs(ids)
     return jsonify({'success': True, 'deleted': count})
-
-

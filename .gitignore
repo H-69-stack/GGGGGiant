@@ -20,6 +20,7 @@ dist-python/
 
 # ─── Virtual environments ────────────────────────────────
 .venv/
+.venv-stp-validation/
 venv/
 env/
 .env
@@ -90,3 +91,5 @@ giant_tube.pid
 *.bak
 # 临时查询/导出文件
 /query
+/reports/stp_validation_20260921/ui_runtime/
+/reports/stp_validation_20260921/experiments/
