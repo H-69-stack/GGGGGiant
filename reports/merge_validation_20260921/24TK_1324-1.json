@@ -1,0 +1,128 @@
+{
+  "case": "24TK_1324-1",
+  "source": {
+    "file": "24TK_1324-1.stp",
+    "sha256": "e5be105c88018a21b79a3b6e29a305d4c9e16362c2034f2e2d83ddc3a15e26bf",
+    "seconds": 256.44,
+    "quality_finalized_after_read": true
+  },
+  "quality": {
+    "engine": "native_brep_v1",
+    "center_definition": "outer_area_centroid_of_normal_sections",
+    "centroid_method": "CAD_intersection_contour_area_at_0.003mm_deflection",
+    "thickness_definition": "section_plane_shortest_distance_outer_to_inner",
+    "thickness_summary": "median_of_192_uniform_outer_arc_samples",
+    "contour_deflection_mm": 0.003,
+    "station_step_mm": 1.0,
+    "excluded_axial_ends_mm": [
+      0.2762675184337695,
+      10.768778832673945
+    ],
+    "axial_span_mm": 756.4926628071066,
+    "coverage_ratio": 0.985399664935119,
+    "rejected_sections": [],
+    "recovered_stations": 0,
+    "rejection_counts": {},
+    "max_centroid_residual_mm": 0.11513023318057208,
+    "iteration_max_shift_mm": [
+      1.83658791130648,
+      0.35432251021699346,
+      0.13434981205002333
+    ],
+    "warnings": [
+      "斜切/开口端部轴向共 11.05 mm 无完整双闭环，未外推测量值；中心线长度仅覆盖有效截面。"
+    ],
+    "requires_review": true,
+    "unreliable_end_stations_removed": 3,
+    "review_station_count": 0,
+    "elapsed_seconds": 256.21900000050664,
+    "max_normal_deviation_deg": 1.2849425550237907,
+    "p95_normal_deviation_deg": 0.10848399347591452,
+    "excluded_end_rejections": [],
+    "post_trim_quality_version": 2
+  },
+  "operations": {
+    "forming": {
+      "status": "passed",
+      "volume_mm3": 1841346.75768557,
+      "vertices": 16407,
+      "faces": 32810,
+      "model_kind": "shaping",
+      "mold_info": null,
+      "step_sha256": "42e98e6935d13eb783d8c05a68ff1eb64194f896550351d5887e5eadb8d98341",
+      "seconds": 57.156
+    },
+    "mold": {
+      "status": "passed",
+      "volume_mm3": 4819887.942313193,
+      "vertices": 16415,
+      "faces": 32822,
+      "model_kind": "mold",
+      "mold_info": {
+        "cavity_bounds_xyz_mm": [
+          [
+            0.06204286825720214,
+            -29.577061141529523,
+            -28.682789069525356
+          ],
+          [
+            752.5000813586763,
+            37.7797507636514,
+            28.68225781999075
+          ]
+        ],
+        "cavity_volume_mm3": 1841346.7576859216,
+        "minimum_margin_mm": 15.017476555241949,
+        "mold_volume_mm3": 4819887.942314076,
+        "recommended_xyz_mm": [
+          782.5,
+          97.4,
+          87.4
+        ],
+        "size_xyz_mm": [
+          782.5,
+          97.4,
+          87.4
+        ]
+      },
+      "step_sha256": "c0b9bcdcbbf849a4157f7932cba716d234dd2df2238b19dd82615918997adf0f",
+      "seconds": 78.766
+    },
+    "tp": {
+      "status": "passed",
+      "profile_points": 512,
+      "profile": {
+        "T_D_length": 0.0,
+        "D_length": 511.0046826052674,
+        "T_D_diam": 68.47246177323112,
+        "D_diam": 56.45375980802702,
+        "T_L": 511.0046826052674
+      },
+      "volume_mm3": 2465105.2034583916,
+      "vertices": 43899,
+      "faces": 87798,
+      "model_kind": null,
+      "mold_info": null,
+      "step_sha256": "db25c481b9dfeceeaf4718df7bb8c4d7393b29844e2d20066f45b7158a929d5a",
+      "seconds": 5.25
+    }
+  },
+  "measurements": {
+    "length_mm": 746.0046826049254,
+    "stations": 747,
+    "perimeter_min_mm": 177.35471708042041,
+    "perimeter_max_mm": 215.1125828799908,
+    "wall_median_mm": 1.9999342937360525
+  },
+  "tp_inputs": {
+    "T_D_mm": 68.47246177323112,
+    "D_mm": 56.45375980802702,
+    "T_L_mm": 511.0046826052674,
+    "large_station_mm": 0.0,
+    "small_station_mm": 511.0046826052674,
+    "basis": "measured_extrema_for_geometry_regression"
+  },
+  "tube_id": 1,
+  "design_id": 1,
+  "qa_status": "QA_STRAIGHT_SEGMENTS_PENDING_CONFIRMATION"
+}

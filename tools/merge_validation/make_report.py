@@ -24,6 +24,8 @@ def main():
     records = [json.loads((OUT/(case+'.json')).read_text(encoding='utf8')) for case in CASES]
     audits = {r['case']: r for r in json.loads((OUT/'export_audit.json').read_text(encoding='utf8'))}
     checks = json.loads((OUT/'verification.json').read_text(encoding='utf8'))
+    cache_probe = json.loads((OUT/'qa_cache_probe.json').read_text(encoding='utf8'))
+    measurements = {r['case']: r for r in json.loads((OUT/'measurement_audit.json').read_text(encoding='utf8'))}
     passed = [r for r in records if all(r['operations'][k]['status'] == 'passed' for k in ('forming', 'mold', 'tp'))]
     blocked = [r for r in records if r not in passed]
     assert len(passed)+len(blocked) == 6
@@ -84,6 +86,7 @@ def main():
     table(['项目','验证结果'], [
         ['GitHub 基线', checks['upstream']],
         ['本地已提交修改', '333b9a9（原生 STP 读取）和 87075d5（模具与反切）'],
+        ['合并后的源码提交', checks['merge_commit']],
         ['后端测试', checks['backend_tests']],
         ['前端构建', checks['frontend_build']],
         ['实际 CAD 产物', f'{len(passed)*3} 份 STEP + 对应 STL；全部导出后重读为有效单实体'],
@@ -107,6 +110,7 @@ def main():
     ], [80*mm,100*mm])
     heading('验证方法')
     paragraph('全部案例来自用户给定目录，按 SHA-256 对应原文件。测量结果写入独立测试数据库；调用生产 PP/RFM/TP 接口生成及保存模型，再下载 STEP/STL。浏览器加载相同接口产出的 STL，并使用软件的生产三维组件截图。案例对照页是专用验证入口，不是另外绘制的效果图；另附正式成型与 TP 页面截图。')
+    paragraph('本轮六份 STP 均重新读取。发现末端质量统计问题后，对本轮原始测量统一执行修复后的最终质量阶段，不改动轮廓或填补缺测；24TK_1442-1 又做一次完整 STP 重读，确认几何字段与最终阶段处理结果在 1e-9 mm 内一致。', True)
     paragraph('CAD 独立检查重新打开导出的 STEP，验证单实体、有效性、正体积。每根可用管件在原始局部法向平面抽取 13 个截面，与输入外轮廓比较 Hausdorff 距离和质心距离；TP 切 9 个截面验证内径和外径；反切检查模坯体积守恒。')
     paragraph('TP 测试取各管件测量周长的最大、最小站位作为回归端点，以周长/π 得到大小内径。此设置用于验证型线裁取、方向、闭合和旋转，不等于已优化或已批准的 TP 生产方案。套模固定主体外径 95 mm、法兰外径 125 mm、总长 T_L + 27 mm。')
     paragraph(checks.get('test_note',''), True)
@@ -133,6 +137,7 @@ def main():
             screenshot(case+'_source.png', '实际导入 STP 的预览。该案例未被强行生成模具。')
             paragraph(f"截面待复核 {q['review_station_count']} 个；缺测 {len(q['rejected_sections'])} 个；最大法向偏差 {q['max_normal_deviation_deg']:.3f}°；最大质心迭代残差 {q['max_centroid_residual_mm']:.3f} mm。")
             paragraph('成型及反切接口结果：'+r['operations']['forming']['error'])
+            paragraph('待复核站位 s（mm）：'+'、'.join(f"{s['station_mm']:.2f}" for s in measurements[case]['review_samples'])+'。详细法向、残差和缺测坐标见 measurement_audit.json。', True)
         for warning in q.get('warnings', []):
             paragraph(warning, True)
         newpage()
@@ -158,8 +163,18 @@ def main():
     screenshot('production_mold_view.png', '正式 RFM 成型页面：开启反切，显示模坯尺寸与内腔。', 126*mm)
     screenshot('production_tp.png', '正式 TP 页面：成功生成套模，STEP/STL 下载按钮可用。', 98*mm)
     newpage()
+    heading('读取页面与中心线显示')
+    paragraph('从隔离数据库恢复 24TK_1324-1，验证真实原模型、蓝色中心线、红色截面叠加、周长和壁厚统计。新版壁厚分段、图纸长度、关键截面与形线 QA 控件保持可用。')
+    screenshot('production_reading.png', '正式读取组件运行截图：恢复缓存后可见原模型与中心线，左侧显示有效长度、周长和壁厚。', 160*mm)
+    newpage()
     heading('交付与复现')
     paragraph('源码提交、前端构建与自动化测试信息见 verification.json；每个案例的 JSON 保存输入 SHA-256、测量质量、生成结果、输出 STEP 哈希和参数。export_audit.json 保存逐截面独立校验数值。screenshots 目录保存浏览器原始 PNG。')
+    warm, restored = cache_probe['runs']
+    paragraph(f"缓存专项验证：24TK_1324-2 保留 {cache_probe['native_sections_retained']} 个完整原生截面。已有会话的 QA-only 请求耗时 {warm['http_seconds']:.3f} 秒；清空内存会话、从磁盘恢复后耗时 {restored['http_seconds']:.3f} 秒。两次均未重读 STP，几何压缩文件字节保持不变。原始记录见 qa_cache_probe.json。")
+    paragraph('输入与产物一致性：六份输入 STP 的 SHA-256 及十二份导出 STEP 的 SHA-256 均与本轮结果记录一致，见 artifact_integrity.json。')
+    performance = checks.get('real_performance')
+    if performance:
+        paragraph(f"独立完整读取性能测试：24TK_1324-2 首次 STP + QA 用时 {performance['full_reread_s']:.3f} 秒（约 {performance['full_reread_s']/60:.1f} 分钟）；紧接着仅重做 QA 用时 {performance['qa_only_s']:.3f} 秒，读取计数仍为 1。复杂管件的首次 CAD 读取仍较慢，本次缓存修复改善的是后续 QA 操作。")
     paragraph('大体积测量 JSON、测试数据库和 STEP/STL 保存在本机报告目录，并已忽略 Git 跟踪；源码、测试、报告及截图进入 Git。旧本地未跟踪文件如与上游文件重名，会先备份到 premerge_untracked 再更新工程。原测试 STP/PDF 不改写。')
     paragraph('这次交付是合并后的源码版本，未重新打包或替换已安装 EXE，也未修改生产数据库。使用说明和逐项原因说明位于 docs/合并版本使用说明_2026-09-21.md 和 docs/合并修改说明_2026-09-21.md。')
     md.append('复现命令（在仓库根目录，使用含 OCP 的 Python 环境）：\n\n```powershell\npython tools/stp_validation/run_cases.py "测试文件目录" reports/merge_validation_20260921/measured\npython tools/merge_validation/run_case.py 24TK_1324-1 --fixtures "测试文件目录"\npython tools/merge_validation/audit_exports.py\npython tools/merge_validation/serve.py\n# 第二个终端：\ncd frontend\nnpx vite --config vite.merge-validation.config.js\n# 浏览器：http://127.0.0.1:3018/merge-validation.html\n```\n')

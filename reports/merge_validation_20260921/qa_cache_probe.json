@@ -1,0 +1,21 @@
+{
+  "case": "24TK_1324-2",
+  "basis": "this run SHA-256-verified measured JSON",
+  "native_sections_retained": 753,
+  "geometry_bytes": 67172691,
+  "geometry_unchanged": true,
+  "runs": [
+    {
+      "restore_from_disk": false,
+      "http_seconds": 0.5674090003594756,
+      "qa_ms": 41.23209975659847,
+      "stp_read": false
+    },
+    {
+      "restore_from_disk": true,
+      "http_seconds": 3.6222267001867294,
+      "qa_ms": 44.634600169956684,
+      "stp_read": false
+    }
+  ]
+}

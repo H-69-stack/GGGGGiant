@@ -1,0 +1,11 @@
+[
+  "backend/tests/_stp_diag3.py",
+  "backend/tests/_stp_diag4.py",
+  "backend/tests/_stp_diag_bug2.py",
+  "backend/tests/_stp_diag_bug3.py",
+  "backend/tests/_stp_diag_bug4.py",
+  "backend/tests/_stp_diag_bug5.py",
+  "backend/tests/_stp_diag_fix.py",
+  "backend/tests/_stp_diag_new.py",
+  "问题清单_2026-07-23.md"
+]
