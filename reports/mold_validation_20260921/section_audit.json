@@ -1,0 +1,394 @@
+[
+  {
+    "case": "24TK_1324-1",
+    "samples": [
+      {
+        "station_mm": 1.999961918122735,
+        "contour_hausdorff_mm": 0.0020440840850813736,
+        "centroid_error_mm": 0.00012240487851988567,
+        "perimeter_error_mm": -0.00406764171268037,
+        "area_relative_error": 1.4213843510075408e-05
+      },
+      {
+        "station_mm": 63.00468256704781,
+        "contour_hausdorff_mm": 0.0018238822010082526,
+        "centroid_error_mm": 1.9744434576310947e-06,
+        "perimeter_error_mm": -0.0023668343681890747,
+        "area_relative_error": 6.4908291402833164e-06
+      },
+      {
+        "station_mm": 125.00468260767494,
+        "contour_hausdorff_mm": 0.0017843055402782908,
+        "centroid_error_mm": 2.022364921209672e-06,
+        "perimeter_error_mm": -0.002368129847269529,
+        "area_relative_error": 6.4700388659763424e-06
+      },
+      {
+        "station_mm": 187.00468260767713,
+        "contour_hausdorff_mm": 0.001784065647199694,
+        "centroid_error_mm": 1.9978886505002904e-06,
+        "perimeter_error_mm": -0.0023703489192143934,
+        "area_relative_error": 6.475371635138234e-06
+      },
+      {
+        "station_mm": 249.0046826071701,
+        "contour_hausdorff_mm": 0.0023272288322022145,
+        "centroid_error_mm": 3.3477359384053385e-05,
+        "perimeter_error_mm": -0.0018157125176401223,
+        "area_relative_error": 1.8557466426519226e-05
+      },
+      {
+        "station_mm": 311.00468260634494,
+        "contour_hausdorff_mm": 0.0017840339992486933,
+        "centroid_error_mm": 2.000557622164021e-06,
+        "perimeter_error_mm": -0.002370649914354317,
+        "area_relative_error": 6.478014408381461e-06
+      },
+      {
+        "station_mm": 373.0046826063466,
+        "contour_hausdorff_mm": 0.0017845781311758228,
+        "centroid_error_mm": 2.2111410893578297e-06,
+        "perimeter_error_mm": -0.002365579944836327,
+        "area_relative_error": 6.47895140729357e-06
+      },
+      {
+        "station_mm": 434.00468260635154,
+        "contour_hausdorff_mm": 0.0017852851344435181,
+        "centroid_error_mm": 1.6492633856648418e-06,
+        "perimeter_error_mm": -0.0023792762401626533,
+        "area_relative_error": 6.543027503244846e-06
+      },
+      {
+        "station_mm": 496.0046826060761,
+        "contour_hausdorff_mm": 0.0017856612394030929,
+        "centroid_error_mm": 1.8223324906088678e-06,
+        "perimeter_error_mm": -0.0023923345139280627,
+        "area_relative_error": 6.594942056154144e-06
+      },
+      {
+        "station_mm": 558.0046826049262,
+        "contour_hausdorff_mm": 0.0023358218902943253,
+        "centroid_error_mm": 3.340989888716737e-05,
+        "perimeter_error_mm": -0.0018151504316676892,
+        "area_relative_error": 1.8573016175902143e-05
+      },
+      {
+        "station_mm": 620.0046826049249,
+        "contour_hausdorff_mm": 0.0017850464123375643,
+        "centroid_error_mm": 1.793197387657948e-06,
+        "perimeter_error_mm": -0.002375216585051021,
+        "area_relative_error": 6.526819766048274e-06
+      },
+      {
+        "station_mm": 682.0046826049247,
+        "contour_hausdorff_mm": 0.001784613724052186,
+        "centroid_error_mm": 1.9737400777543708e-06,
+        "perimeter_error_mm": -0.0023701765651935602,
+        "area_relative_error": 6.498420843262613e-06
+      },
+      {
+        "station_mm": 744.0046826049254,
+        "contour_hausdorff_mm": 0.0017844326252808463,
+        "centroid_error_mm": 2.1632060182263157e-06,
+        "perimeter_error_mm": -0.0023678030951828077,
+        "area_relative_error": 6.481998541818256e-06
+      }
+    ],
+    "max_contour_error_mm": 0.0023358218902943253,
+    "max_centroid_error_mm": 0.00012240487851988567
+  },
+  {
+    "case": "24TK_1324-31",
+    "samples": [
+      {
+        "station_mm": 1.6660672343584668,
+        "contour_hausdorff_mm": 0.00508410977326656,
+        "centroid_error_mm": 1.3973966525482489e-05,
+        "perimeter_error_mm": -0.015479120535587754,
+        "area_relative_error": 5.526050719157089e-06
+      },
+      {
+        "station_mm": 51.66606742468285,
+        "contour_hausdorff_mm": 0.0018775435689161602,
+        "centroid_error_mm": 0.0008023038480555367,
+        "perimeter_error_mm": -0.002749530869522232,
+        "area_relative_error": 2.7359090277563545e-05
+      },
+      {
+        "station_mm": 102.66405095407035,
+        "contour_hausdorff_mm": 0.0011133189696490174,
+        "centroid_error_mm": 3.9648748191825014e-05,
+        "perimeter_error_mm": -0.00026125325581460856,
+        "area_relative_error": 4.5684974467126096e-05
+      },
+      {
+        "station_mm": 152.66407497908074,
+        "contour_hausdorff_mm": 0.0019112710069934431,
+        "centroid_error_mm": 0.0011261928716846115,
+        "perimeter_error_mm": -0.0012337000194122538,
+        "area_relative_error": 2.021909493515478e-05
+      },
+      {
+        "station_mm": 203.66407491594023,
+        "contour_hausdorff_mm": 0.0026883343364179236,
+        "centroid_error_mm": 0.0018299130330818633,
+        "perimeter_error_mm": -0.0013536122384323335,
+        "area_relative_error": 1.6983164458902815e-05
+      },
+      {
+        "station_mm": 253.66407484547844,
+        "contour_hausdorff_mm": 0.0013723385587017885,
+        "centroid_error_mm": 5.14746774621237e-06,
+        "perimeter_error_mm": -0.0007929360382519235,
+        "area_relative_error": 4.5481665649146304e-05
+      },
+      {
+        "station_mm": 304.66407477218115,
+        "contour_hausdorff_mm": 0.001129001782347041,
+        "centroid_error_mm": 3.8484395995714294e-05,
+        "perimeter_error_mm": -0.0003137042052117067,
+        "area_relative_error": 4.786025186793801e-05
+      },
+      {
+        "station_mm": 355.66407469702597,
+        "contour_hausdorff_mm": 0.0028786845896477805,
+        "centroid_error_mm": 0.002273693461672235,
+        "perimeter_error_mm": 0.0007235656832449422,
+        "area_relative_error": 3.100635905411939e-05
+      },
+      {
+        "station_mm": 405.66407462024756,
+        "contour_hausdorff_mm": 0.0025552098521860263,
+        "centroid_error_mm": 0.0014759635001673048,
+        "perimeter_error_mm": -0.0006050858243185075,
+        "area_relative_error": 3.335248463374712e-05
+      },
+      {
+        "station_mm": 456.6640745330338,
+        "contour_hausdorff_mm": 0.0015704943334323982,
+        "centroid_error_mm": 0.0009428954896976461,
+        "perimeter_error_mm": 0.0008584975096965763,
+        "area_relative_error": 3.1134991043405276e-05
+      },
+      {
+        "station_mm": 506.6640744372759,
+        "contour_hausdorff_mm": 0.0016750960877047222,
+        "centroid_error_mm": 0.0009877067984013037,
+        "perimeter_error_mm": 0.0013271584242318113,
+        "area_relative_error": 4.598763665938313e-05
+      },
+      {
+        "station_mm": 557.6640743393546,
+        "contour_hausdorff_mm": 0.0012117346226660699,
+        "centroid_error_mm": 0.0005196398470864004,
+        "perimeter_error_mm": 0.0006782345063953699,
+        "area_relative_error": 2.9063291620424013e-05
+      },
+      {
+        "station_mm": 608.6640748811215,
+        "contour_hausdorff_mm": 0.008511751256933014,
+        "centroid_error_mm": 1.2532457037751714e-05,
+        "perimeter_error_mm": -0.01878532382933429,
+        "area_relative_error": 6.655882994549561e-06
+      }
+    ],
+    "max_contour_error_mm": 0.008511751256933014,
+    "max_centroid_error_mm": 0.002273693461672235
+  },
+  {
+    "case": "24TK_1442-1",
+    "samples": [
+      {
+        "station_mm": 2.000456333630175,
+        "contour_hausdorff_mm": 0.003226210125274386,
+        "centroid_error_mm": 7.861665115310987e-06,
+        "perimeter_error_mm": -0.0006009989667745685,
+        "area_relative_error": 2.5806912354014294e-05
+      },
+      {
+        "station_mm": 60.00158218138169,
+        "contour_hausdorff_mm": 0.002152512176982595,
+        "centroid_error_mm": 0.0005146003245516611,
+        "perimeter_error_mm": 0.002386605470150016,
+        "area_relative_error": 4.671570829995641e-05
+      },
+      {
+        "station_mm": 119.00158491969411,
+        "contour_hausdorff_mm": 0.0014931481862130976,
+        "centroid_error_mm": 0.00024388137708067185,
+        "perimeter_error_mm": 0.003638530002689322,
+        "area_relative_error": 5.1964533031378956e-05
+      },
+      {
+        "station_mm": 177.00158492482322,
+        "contour_hausdorff_mm": 0.000681003392527642,
+        "centroid_error_mm": 5.6112343641593846e-05,
+        "perimeter_error_mm": 0.00012602836454789212,
+        "area_relative_error": 7.247516230065459e-06
+      },
+      {
+        "station_mm": 236.00158504781535,
+        "contour_hausdorff_mm": 0.0019499404728983993,
+        "centroid_error_mm": 0.0004327169181728347,
+        "perimeter_error_mm": -0.0024364946579282787,
+        "area_relative_error": 1.1287516322919136e-06
+      },
+      {
+        "station_mm": 294.00158554236396,
+        "contour_hausdorff_mm": 0.0008079905422660184,
+        "centroid_error_mm": 9.179611052465676e-05,
+        "perimeter_error_mm": -0.0011206098509148887,
+        "area_relative_error": 9.347670336145706e-06
+      },
+      {
+        "station_mm": 353.00158554194485,
+        "contour_hausdorff_mm": 0.0009297783993794548,
+        "centroid_error_mm": 0.00020831800209274628,
+        "perimeter_error_mm": -0.0011781515457585101,
+        "area_relative_error": 1.010856282211103e-05
+      },
+      {
+        "station_mm": 412.0015855402997,
+        "contour_hausdorff_mm": 0.0009496139877385585,
+        "centroid_error_mm": 0.00024472792711417024,
+        "perimeter_error_mm": -0.0010847390869344053,
+        "area_relative_error": 9.223426243728916e-06
+      },
+      {
+        "station_mm": 470.0015855374497,
+        "contour_hausdorff_mm": 0.0007395255351675395,
+        "centroid_error_mm": 0.00014739439923936544,
+        "perimeter_error_mm": -0.0008681071282978792,
+        "area_relative_error": 7.537230688688683e-06
+      },
+      {
+        "station_mm": 529.0015855328131,
+        "contour_hausdorff_mm": 0.0011583681229069417,
+        "centroid_error_mm": 0.00033007444194478,
+        "perimeter_error_mm": -0.0008161033079829849,
+        "area_relative_error": 6.370593047507913e-06
+      },
+      {
+        "station_mm": 587.0015855597336,
+        "contour_hausdorff_mm": 0.0004638693335178023,
+        "centroid_error_mm": 2.6671676803287502e-05,
+        "perimeter_error_mm": -0.0007515093151653218,
+        "area_relative_error": 6.982584243353878e-06
+      },
+      {
+        "station_mm": 646.0015855838544,
+        "contour_hausdorff_mm": 0.0004642333517488809,
+        "centroid_error_mm": 2.0758887821876685e-05,
+        "perimeter_error_mm": -0.0007474180880251424,
+        "area_relative_error": 6.9502310038288835e-06
+      },
+      {
+        "station_mm": 705.0015856031217,
+        "contour_hausdorff_mm": 0.00046794471474907745,
+        "centroid_error_mm": 2.572732108700778e-05,
+        "perimeter_error_mm": -0.0007471730355916861,
+        "area_relative_error": 6.9361498733015415e-06
+      }
+    ],
+    "max_contour_error_mm": 0.003226210125274386,
+    "max_centroid_error_mm": 0.0005146003245516611
+  },
+  {
+    "case": "H0A2Z3-DT",
+    "samples": [
+      {
+        "station_mm": 1.9998447291559822,
+        "contour_hausdorff_mm": 0.003526697230439392,
+        "centroid_error_mm": 0.0021573215677713658,
+        "perimeter_error_mm": -0.0064571532166723955,
+        "area_relative_error": 3.7984767797733176e-05
+      },
+      {
+        "station_mm": 52.99971212379524,
+        "contour_hausdorff_mm": 0.0031960685000035735,
+        "centroid_error_mm": 0.0014383200226073794,
+        "perimeter_error_mm": 0.0033026352338083598,
+        "area_relative_error": 3.5682693324139015e-05
+      },
+      {
+        "station_mm": 104.99970499748277,
+        "contour_hausdorff_mm": 0.005709668330515882,
+        "centroid_error_mm": 0.0029112608752814317,
+        "perimeter_error_mm": 0.0074806983149358075,
+        "area_relative_error": 0.00010977905530246142
+      },
+      {
+        "station_mm": 156.9997894548607,
+        "contour_hausdorff_mm": 0.0011582738190371552,
+        "centroid_error_mm": 0.00016168927734172523,
+        "perimeter_error_mm": -0.0007689714986440777,
+        "area_relative_error": 3.14636154990151e-05
+      },
+      {
+        "station_mm": 207.9997894583342,
+        "contour_hausdorff_mm": 0.0011680292511745379,
+        "centroid_error_mm": 0.00015991597197448812,
+        "perimeter_error_mm": -0.0007837807474118108,
+        "area_relative_error": 3.0931681216437506e-05
+      },
+      {
+        "station_mm": 259.99978945846397,
+        "contour_hausdorff_mm": 0.0011560661635037065,
+        "centroid_error_mm": 0.00016180415733771608,
+        "perimeter_error_mm": -0.0002892406382102308,
+        "area_relative_error": 2.9512804087920906e-05
+      },
+      {
+        "station_mm": 311.9997888457172,
+        "contour_hausdorff_mm": 0.0008086568482885997,
+        "centroid_error_mm": 6.18878697899256e-06,
+        "perimeter_error_mm": -0.0010202088272706078,
+        "area_relative_error": 8.145276163720089e-06
+      },
+      {
+        "station_mm": 362.99984161852177,
+        "contour_hausdorff_mm": 0.0008211986336381454,
+        "centroid_error_mm": 2.094151896209821e-05,
+        "perimeter_error_mm": -0.0009531906958102354,
+        "area_relative_error": 7.373378146890802e-06
+      },
+      {
+        "station_mm": 414.99984162659257,
+        "contour_hausdorff_mm": 0.0007062099720924548,
+        "centroid_error_mm": 1.0270471634387738e-05,
+        "perimeter_error_mm": -0.0011333861803564105,
+        "area_relative_error": 6.789379927597278e-06
+      },
+      {
+        "station_mm": 466.99984162704567,
+        "contour_hausdorff_mm": 0.0006916169794578419,
+        "centroid_error_mm": 3.92087368182263e-06,
+        "perimeter_error_mm": -0.001029053221373033,
+        "area_relative_error": 7.079829649295232e-06
+      },
+      {
+        "station_mm": 517.9998416305724,
+        "contour_hausdorff_mm": 0.0005173273453885727,
+        "centroid_error_mm": 7.859937315367114e-06,
+        "perimeter_error_mm": -0.0007539137612582181,
+        "area_relative_error": 7.125564732840679e-06
+      },
+      {
+        "station_mm": 569.9999172199218,
+        "contour_hausdorff_mm": 0.0005590214812125227,
+        "centroid_error_mm": 1.2275746954232977e-05,
+        "perimeter_error_mm": -0.0007592172473209757,
+        "area_relative_error": 6.914649566895974e-06
+      },
+      {
+        "station_mm": 621.9999172208663,
+        "contour_hausdorff_mm": 0.0005516040210567486,
+        "centroid_error_mm": 7.939858101927613e-06,
+        "perimeter_error_mm": -0.0007957707084926824,
+        "area_relative_error": 7.347325364512005e-06
+      }
+    ],
+    "max_contour_error_mm": 0.005709668330515882,
+    "max_centroid_error_mm": 0.0029112608752814317
+  }
+]

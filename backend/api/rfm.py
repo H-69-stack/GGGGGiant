@@ -1,978 +1,383 @@
-"""RFM (Rigid Film Forming) API."""
-import os
+"""Persistent RFM sessions: measured geometry, process dimensions and CAD outputs."""
+import base64
 import io
 import json
+import os
+import re
 import tempfile
-from flask import Blueprint, request, jsonify, send_file
+import uuid
+
 import numpy as np
-import trimesh
-from core.rfm.processors import (
-    get_processor, BellingProcessor, BendingProcessor,
-    FlatteningProcessor, ShapingProcessor
-)
+from flask import Blueprint, request, jsonify, send_file
+from config import PP_TUBE_DB, PP_DESIGN_DB, DATA_DIR
 from core.pp.thickness_db import list_database_tubes, get_full_analysis
 from core.pp.design_db import get_design as get_pp_design
-from config import PP_TUBE_DB, PP_DESIGN_DB, DATA_DIR
+from core.rfm.processors import get_processor, PROCESSOR_MAP
+from core.common.solid_geometry import cut_mold, mesh_from_shape, step_bytes
 
 rfm_bp = Blueprint('rfm', __name__, url_prefix='/api/rfm')
-
-# ─── Session persistence on disk ──────────────────────────────────────────────
 _SESS_DIR = os.path.join(DATA_DIR, 'rfm_sessions')
 os.makedirs(_SESS_DIR, exist_ok=True)
+_processor_cache = {}
 
-def _sess_file(sid: str) -> str:
-    """Path to the session JSON file."""
-    return os.path.join(_SESS_DIR, f'{sid}.json')
 
-def _load_sess(sid: str) -> dict | None:
-    """Load session data from disk. Returns None if not found."""
+def _sess_file(sid):
+    if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', sid):
+        raise ValueError('无效会话 ID')
+    return os.path.join(_SESS_DIR, sid+'.json')
+
+
+def _load_sess(sid):
     path = _sess_file(sid)
     if not os.path.exists(path):
         return None
-    with open(path, encoding='utf-8') as f:
-        return json.load(f)
-
-def _save_sess(sid: str, data: dict):
-    """Persist session data to disk."""
-    with open(_sess_file(sid), 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-
-def _del_sess(sid: str):
-    """Delete session from disk."""
-    path = _sess_file(sid)
-    if os.path.exists(path):
-        os.remove(path)
+    with open(path, encoding='utf-8') as stream:
+        return json.load(stream)
 
 
-# ─── Config parsing helpers ──────────────────────────────────────────────────
-
-def _coerce_float(value, default=None):
-    """Coerce to float; return None if value missing or non-numeric.
-
-    - None / ""  → default (or None when default omitted)
-    - Numeric str → float (otherwise None)
-    - bool counts as int 0/1
-    """
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, (int, float)):
-        f = float(value)
-        if not np.isfinite(f):
-            return default
-        return f
-    if isinstance(value, str):
-        try:
-            f = float(value.strip())
-        except (TypeError, ValueError):
-            return default
-        return f if np.isfinite(f) else default
-    return default
+def _save_sess(sid, data):
+    _write_json(_sess_file(sid), data)
 
 
-def _positive_or_none(value, *, lo=0.0, hi=1e6):
-    """Return a clamped positive float in [lo, hi], or None when out of range.
-
-    - value missing / non-numeric  → None
-    - value outside [lo, hi]       → None (caller can fall back)
-    """
-    f = _coerce_float(value)
-    if f is None:
-        return None
-    if f < lo or f > hi:
-        return None
-    return f
+def _write_json(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
-def _apply_flattening_config(processor, config: dict) -> None:
-    """Set FlatteningProcessor fields from a config dict, with sane defaults
-    and soft validation. Invalid / out-of-range user values are ignored so
-    a bad request never crashes geometry generation."""
-    processor.flattening_length = _coerce_float(
-        config.get('flattening_length'), default=200.0) or 200.0
-    processor.flattening_allowance = _coerce_float(
-        config.get('flattening_allowance'), default=0.0) or 0.0
-    processor.transition_length = _coerce_float(
-        config.get('transition_length'), default=150.0) or 150.0
-    processor.num_sections = int(_coerce_float(
-        config.get('num_sections'), default=200) or 200)
-    processor.section_points = int(_coerce_float(
-        config.get('section_points'), default=96) or 96)
-    processor.loft_axial_subdiv = int(_coerce_float(
-        config.get('loft_axial_subdiv'), default=2) or 2)
-    # user-overridable total length; absence / invalid → None ⇒ legacy behavior
-    processor.total_length = _positive_or_none(
-        config.get('total_length'), lo=0.0, hi=1e6)
+@rfm_bp.errorhandler(ValueError)
+def invalid_request(exc):
+    return jsonify(success=False, message=str(exc)), 400
 
 
-# ─── Processor cache (in-process, rebuilt from disk on demand) ────────────────
+@rfm_bp.errorhandler(RuntimeError)
+def geometry_failure(exc):
+    return jsonify(success=False, message='CAD 生成失败：'+str(exc)), 500
 
-# In-memory cache: session_id → processor instance (rebuilt from disk on first access)
-_processor_cache: dict = {}
 
-def _get_proc(sid: str, op: str = None):
-    """
-    Get (or lazily rebuild) a processor for session `sid`.
-    Raises ValueError if session not found.
-    """
-    proc = _processor_cache.get(sid)
-    if proc is not None:
-        if op and not isinstance(proc, PROCESSOR_MAP.get(op, type(proc))):
-            raise ValueError("会话类型不匹配")
-        return proc
+def _body():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValueError('请求必须是 JSON 对象')
+    return data
 
-    # Rebuild from disk
+
+def _require(sid):
     sess = _load_sess(sid)
     if sess is None:
-        raise ValueError(f"会话不存在: {sid}")
-    if op and sess.get('operation') != op:
-        raise ValueError("会话类型不匹配")
+        raise ValueError('会话不存在，请重新加载数据')
+    return sess
 
-    proc = _build_processor_from_sess(sess)
-    _processor_cache[sid] = proc
-    return proc
 
-def _build_processor_from_sess(sess: dict):
-    """Reconstruct a processor from persisted session data."""
-    op = sess.get('operation', 'belling')
-    proc = get_processor(op)
+def check_measurement_quality(results):
+    quality = results.get('analysis_quality') or {}
+    sections = results.get('measured_sections_full') or results.get('sections_full') or []
+    if (quality.get('review_station_count', 0) or quality.get('rejected_sections')
+            or any(s.get('measurement_status') == 'needs_review' for s in sections)):
+        raise ValueError('管件测量未通过校核，存在待复核或缺失截面；请先修正读取结果')
 
-    # Restore centerline / perimeter data
-    if hasattr(proc, 'set_session_data'):
-        cl = sess.get('centerline')
-        pd = sess.get('perimeter_data', [])
-        centerline = np.array(cl) if cl and len(cl) > 0 else None
-        if centerline is not None or pd:
-            proc.set_session_data(centerline, pd)
 
-    # Rebuild shaping mesh from stored STL path
-    if isinstance(proc, ShapingProcessor):
-        stl_p = sess.get('stl_path', '')
-        if stl_p and os.path.exists(stl_p):
-            algorithm = sess.get('algorithm', 'A')
-            proc.set_stl_path(stl_p, algorithm=algorithm)
-        elif sess.get('mesh_data'):
-            md = sess.get('mesh_data')
-            verts = np.array(md.get('vertices', []), dtype=np.float64).reshape(-1, 3)
-            faces = np.array(md.get('faces', []), dtype=np.int32).reshape(-1, 3)
-            proc.set_mesh(trimesh.Trimesh(vertices=verts, faces=faces))
-            proc.extract_sections(delta=5.0)
-        elif hasattr(proc, 'set_mesh') and sess.get('mesh_vertices'):
-            # Legacy fallback
-            verts = np.array(sess.get('mesh_vertices', []), dtype=np.float64).reshape(-1, 3)
-            faces = np.array(sess.get('mesh_faces', []), dtype=np.int32).reshape(-1, 3)
-            proc.set_mesh(trimesh.Trimesh(vertices=verts, faces=faces))
-            proc.extract_sections(delta=5.0)
+def _config(config):
+    if not isinstance(config, dict):
+        raise ValueError('config 必须是对象')
+    ranges = {
+        'belling_length': (0.01, 100000), 'wall_thickness': (0.001, 1000),
+        'length_allowance': (0, 1000), 'resample_step_mm': (.2, 5),
+        'revolve_segments': (32, 256), 'flattening_length': (.01, 100000),
+        'transition_length': (0, 100000), 'flattening_allowance': (0, 50),
+        'total_length': (.01, 100000), 'num_sections': (2, 1000),
+        'section_points': (32, 512), 'loft_axial_subdiv': (1, 4),
+        'ellipse_x': (.01, 1000), 'ellipse_y': (.01, 1000),
+        'mold_margin': (1, 500), 'mold_size_x': (.01, 100000),
+        'mold_size_y': (.01, 100000), 'mold_size_z': (.01, 100000),
+    }
+    result = {}
+    for key, value in config.items():
+        if key in ('mold_enabled', 'mold_auto_size', 'flattening_executed'):
+            if not isinstance(value, bool):
+                raise ValueError(key+' 必须是布尔值')
+            result[key] = value
+        elif key in ('ellipse_x', 'ellipse_y', 'total_length') and value is None:
+            result[key] = None
+        elif key in ranges and value is not None and value != '':
+            if isinstance(value, bool):
+                raise ValueError(key+' 必须是数值')
+            try:
+                v = float(value)
+            except (ValueError, TypeError):
+                raise ValueError(key+' 必须是数值')
+            lo, hi = ranges[key]
+            if not np.isfinite(v) or not lo <= v <= hi:
+                raise ValueError(f'{key} 必须在 {lo}–{hi} 范围内')
+            result[key] = int(v) if key in ('num_sections', 'section_points', 'loft_axial_subdiv', 'revolve_segments') else v
+    if bool(result.get('ellipse_x')) != bool(result.get('ellipse_y')):
+        raise ValueError('椭圆 X/Y 全轴长必须一起填写')
+    return result
 
-    # Restore config
-    cfg = sess.get('config', {})
-    if isinstance(proc, BellingProcessor):
-        proc.belling_length = float(cfg.get('belling_length', 200.0))
-        proc.wall_thickness = float(cfg.get('wall_thickness', 2.0))
-        proc.length_allowance = float(cfg.get('length_allowance', 0.0))
-    elif isinstance(proc, BendingProcessor):
-        proc.flattening_executed = bool(cfg.get('flattening_executed', False))
-        proc.num_sections = int(cfg.get('num_sections', 152))
-    elif isinstance(proc, FlatteningProcessor):
-        _apply_flattening_config(proc, cfg)
 
-    # Restore generated mesh bytes if available
-    if sess.get('mesh_bytes_b64'):
-        import base64
-        proc._cached_mesh_bytes = base64.b64decode(sess['mesh_bytes_b64'])
-    if sess.get('inner_mesh_bytes_b64'):
-        import base64
-        proc._cached_inner_bytes = base64.b64decode(sess['inner_mesh_bytes_b64'])
-    if sess.get('cavity_mesh_bytes_b64'):
-        import base64
-        proc._cached_cavity_bytes = base64.b64decode(sess['cavity_mesh_bytes_b64'])
-
+def _build_processor_from_sess(sess):
+    proc = get_processor(sess['operation'])
+    proc.set_session_data(sess.get('centerline') or None, sess.get('perimeter_data', []))
+    proc.set_sections(sess.get('sections_full', []))
+    for key, value in _config(sess.get('config', {})).items():
+        if hasattr(proc, key):
+            setattr(proc, key, value)
     return proc
 
 
-# ─── Helpers ─────────────────────────────────────────────────────────────────
-
-def _load_design_record(design_id: int):
-    """Load a complete design record from pp_design.db."""
-    rec = get_pp_design(int(design_id), PP_DESIGN_DB)
-    if rec is None:
-        raise ValueError(f"工艺设计记录不存在: {design_id}")
-    return rec
+def _get_proc(sid, op=None):
+    sess = _require(sid)
+    if op and sess['operation'] != op:
+        raise ValueError('会话类型不匹配')
+    # Rebuild from persisted data: consistent after restart or in another worker.
+    return _build_processor_from_sess(sess)
 
 
-def _load_tube_analysis(source_tube_id: int):
-    """Load tube analysis from tube_analysis.db."""
-    record = get_full_analysis(int(source_tube_id), PP_TUBE_DB)
-    if record is None:
-        raise ValueError(f"管件分析记录不存在: {source_tube_id}")
-    return record
+def _init(results, operation, design=None, source=None):
+    check_measurement_quality(results)
+    if operation not in PROCESSOR_MAP:
+        raise ValueError('未知操作')
+    design = design or {}
+    sections = results.get('measured_sections_full') or results.get('sections_full') or []
+    rows = design.get('centerline_perimeter_data') or results.get('centerline_perimeter_data') or results.get('wall_thickness_data') or []
+    if not rows and sections:
+        rows = [{'中心线长度(mm)': s['cumulative_length'], '外径周长(mm)': s['perimeter'],
+                 '壁厚(mm)': s.get('wall_thickness')} for s in sections]
+    if len(rows) < 2:
+        raise ValueError('缺少工艺周长数据')
+    if operation in ('shaping', 'bending') and not sections:
+        raise ValueError('缺少原始截面坐标，请重新读取并保存管件')
+    centerline = [s['position'] for s in sections] if sections else results.get('center_line', {}).get('points', [])
+    config = {}
+    params = design.get('params') or {}
+    length = float(sections[-1]['cumulative_length']) if sections else float(rows[-1]['中心线长度(mm)'])
+    if operation == 'belling':
+        config['belling_length'] = min(float(params.get('L1') or 200), length)
+        config['wall_thickness'] = float(params.get('T3') or 2)
+    if operation in ('flattening', 'bending'):
+        config['flattening_length'] = min(float(params.get('L1') or 200), length)
+        config['transition_length'] = min(150., max(0., length-config['flattening_length']))
+        config['total_length'] = length
+    sid = 'rfm_'+uuid.uuid4().hex
+    sess = {'operation': operation, 'config': config, 'source': source,
+            'design_id': design.get('id'), 'design_params': params,
+            'pp_method': design.get('pp_method', ''), 'vehicle_spec': design.get('vehicle_spec', ''),
+            'tube_number': design.get('tube_number', ''), 'centerline': centerline,
+            'sections_full': sections, 'perimeter_data': rows,
+            'analysis_quality': results.get('analysis_quality', {}),
+            'generated': False, 'inner_generated': False, 'cavity_generated': False}
+    _save_sess(sid, sess)
+    return jsonify(success=True, session_id=sid, operation=operation, design_params=params,
+                   pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
+                   centerline_length=length, num_sections=len(sections), wall_thickness_data_rows=len(rows),
+                   config=config, analysis_quality=sess['analysis_quality'])
 
-
-def _load_from_pp_session(pp_session_id: str):
-    """Fetch analysis data from a PP session (in-memory, from app.py's _pp_sessions)."""
-    try:
-        from api.pp import _pp_sessions, _session_lock
-        with _session_lock:
-            sess = _pp_sessions.get(pp_session_id)
-        if sess is None or not sess.get('results'):
-            raise ValueError(f"PP会话不存在或未完成: {pp_session_id}")
-        r = sess['results']
-        return {
-            'session_id': pp_session_id,
-            'centerline': r.get('center_line', {}).get('points', []),
-            'centerline_length': r.get('centerline_length', 0),
-            'wall_thickness_data': r.get('wall_thickness_data', []),
-            'sections_full': r.get('sections_full', []),
-            'mesh_data': r.get('mesh_data'),
-            'file_path': sess.get('file_path', ''),
-            'algorithm': sess.get('algorithm', 'A'),
-        }
-    except (ImportError, AttributeError):
-        raise ValueError("无法访问PP会话数据，请确认分析已完成")
-
-
-# ─── Initialize from PP design record ────────────────────────────────────────
 
 @rfm_bp.route('/init-from-design', methods=['POST'])
 def init_from_design():
-    """
-    Initialize an RFM session from a pp_design.db design record.
-    Session is persisted to disk so it survives across all workers.
-    """
-    data = request.get_json() or {}
-    design_id = data.get('design_id')
-    operation = data.get('operation', 'belling')
+    data = _body()
+    design = get_pp_design(int(data.get('design_id') or 0), PP_DESIGN_DB)
+    if not design:
+        raise ValueError('工艺设计不存在')
+    tube = get_full_analysis(int(design.get('source_tube_id') or 0), PP_TUBE_DB)
+    if not tube:
+        raise ValueError('工艺设计缺少关联管件，请重新保存工艺设计')
+    return _init(tube.get('results') or {}, data.get('operation', 'belling'), design, {'tube_id': tube['id']})
 
-    if not design_id:
-        return jsonify({'success': False, 'message': '缺少 design_id'}), 400
-    if operation not in PROCESSOR_MAP:
-        return jsonify({'success': False, 'message': f'未知操作: {operation}'}), 400
-
-    try:
-        design = _load_design_record(design_id)
-        design_params = design.get('params', {})
-        pp_method = design.get('pp_method', '')
-        vehicle_spec = design.get('vehicle_spec', '')
-        tube_number = design.get('tube_number', '')
-
-        source_tube_id = design.get('source_tube_id')
-        if not source_tube_id:
-            return jsonify({'success': False, 'message': '工艺设计缺少关联的管件ID'}), 400
-
-        tube = _load_tube_analysis(source_tube_id)
-        tube_results = tube.get('results') or {}
-        centerline_pts = tube_results.get('center_line', {}).get('points', [])
-        centerline_length = float(tube_results.get('centerline_length', 0) or 0)
-        wt_data = tube_results.get('wall_thickness_data', [])
-        mesh_data = tube_results.get('mesh_data')
-        stl_path = tube.get('source_file_path', '')
-
-        # Prefer design's perimeter data if available
-        design_cp = design.get('centerline_perimeter_data', [])
-        if design_cp and len(design_cp) > 0:
-            wt_data = design_cp
-
-        perimeter_data = []
-        for row in wt_data:
-            entry = {
-                '中心线长度(mm)': float(row.get('中心线长度(mm)', 0)),
-                '外径周长(mm)': float(row.get('外径周长(mm)', 0)),
-            }
-            wall_thickness = row.get('修改后壁厚(mm)')
-            if wall_thickness is None:
-                wall_thickness = row.get('壁厚(mm)')
-            if wall_thickness is not None:
-                entry['壁厚(mm)'] = float(wall_thickness)
-            for key in ('x_length', 'y_length'):
-                if key in row and row[key] is not None:
-                    entry[key] = float(row[key])
-            perimeter_data.append(entry)
-
-        # Create processor
-        processor = get_processor(operation)
-        algorithm = tube_results.get('algorithm', 'A')
-
-        if isinstance(centerline_pts, list) and len(centerline_pts) > 0:
-            centerline = np.array(centerline_pts)
-        else:
-            centerline = None
-
-        if hasattr(processor, 'set_session_data'):
-            processor.set_session_data(centerline, perimeter_data)
-
-        # For shaping: load mesh from stl_path or mesh_data
-        stl_path_used = ''
-        if isinstance(processor, ShapingProcessor):
-            if mesh_data and isinstance(mesh_data, dict) and mesh_data.get('vertices'):
-                # mesh_data from analysis engine is preferred — already processed STEP→mesh
-                verts = np.array(mesh_data.get('vertices', []), dtype=np.float64).reshape(-1, 3)
-                faces = np.array(mesh_data.get('faces', []), dtype=np.int32).reshape(-1, 3)
-                processor.set_mesh(trimesh.Trimesh(vertices=verts, faces=faces))
-                processor.extract_sections(delta=5.0)
-            elif stl_path and os.path.exists(stl_path):
-                processor.set_stl_path(stl_path, algorithm=algorithm)
-                stl_path_used = stl_path
-            else:
-                return jsonify({'success': False, 'message': '工艺设计缺少3D模型数据，请重新上传并分析管件'}), 400
-
-        session_id = f"rfm_design_{design_id}_{operation}"
-
-        # Persist session to disk
-        sess_data = {
-            'operation': operation,
-            'config': {},
-            'design_params': design_params,
-            'pp_method': pp_method,
-            'vehicle_spec': vehicle_spec,
-            'tube_number': tube_number,
-            'design_id': int(design_id),
-            'centerline': centerline.tolist() if centerline is not None else [],
-            'perimeter_data': perimeter_data,
-            'stl_path': stl_path_used,
-            'algorithm': algorithm,
-            'mesh_data': mesh_data,
-            'generated': False,
-            'inner_generated': False,
-            'cavity_generated': False,
-        }
-        _save_sess(session_id, sess_data)
-        _processor_cache[session_id] = processor
-
-        return jsonify({
-            'success': True,
-            'session_id': session_id,
-            'operation': operation,
-            'design_params': design_params,
-            'pp_method': pp_method,
-            'vehicle_spec': vehicle_spec,
-            'tube_number': tube_number,
-            'num_sections': len(perimeter_data),
-            'centerline_length': centerline_length,
-            'wall_thickness_data_rows': len(perimeter_data),
-        })
-
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': f'加载失败: {e}'}), 500
-
-
-# ─── Initialize from PP session ─────────────────────────────────────────────
 
 @rfm_bp.route('/init-from-pp', methods=['POST'])
 def init_from_pp():
-    """Initialize an RFM session from an active PP session."""
-    data = request.get_json() or {}
-    pp_session_id = data.get('pp_session_id')
-    operation = data.get('operation', 'belling')
-
-    if not pp_session_id:
-        return jsonify({'success': False, 'message': '缺少 pp_session_id'}), 400
-    if operation not in PROCESSOR_MAP:
-        return jsonify({'success': False, 'message': f'未知操作: {operation}'}), 400
-
-    try:
-        pp_data = _load_from_pp_session(pp_session_id)
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-    except Exception as e:
-        return jsonify({'success': False, 'message': f'加载失败: {e}'}), 500
-
-    try:
-        processor = get_processor(operation)
-        centerline_pts = pp_data.get('centerline', [])
-        if isinstance(centerline_pts, list) and len(centerline_pts) > 0:
-            centerline = np.array(centerline_pts)
-        else:
-            centerline = None
-
-        wt_data = pp_data.get('wall_thickness_data', [])
-        if not wt_data:
-            return jsonify({'success': False, 'message': 'PP会话中无壁厚数据'}), 400
-
-        perimeter_data = []
-        for row in wt_data:
-            entry = {
-                '中心线长度(mm)': float(row.get('中心线长度(mm)', 0)),
-                '外径周长(mm)': float(row.get('外径周长(mm)', 0)),
-            }
-            wall_thickness = row.get('修改后壁厚(mm)')
-            if wall_thickness is None:
-                wall_thickness = row.get('壁厚(mm)')
-            entry['壁厚(mm)'] = float(wall_thickness) if wall_thickness is not None else None
-            for key in ('x_length', 'y_length'):
-                if key in row and row[key] is not None:
-                    entry[key] = float(row[key])
-            perimeter_data.append(entry)
-
-        if hasattr(processor, 'set_session_data'):
-            processor.set_session_data(centerline, perimeter_data)
-
-        stl_path = pp_data.get('file_path', '')
-        algorithm = pp_data.get('algorithm', 'A')
-        stl_path_used = ''
-        if isinstance(processor, ShapingProcessor):
-            if pp_data.get('mesh_data'):
-                md = pp_data['mesh_data']
-                verts = np.array(md.get('vertices', []), dtype=np.float64).reshape(-1, 3)
-                faces = np.array(md.get('faces', []), dtype=np.int32).reshape(-1, 3)
-                processor.set_mesh(trimesh.Trimesh(vertices=verts, faces=faces))
-                processor.extract_sections(delta=5.0)
-            elif stl_path and os.path.exists(stl_path):
-                processor.set_stl_path(stl_path, algorithm=algorithm)
-                stl_path_used = stl_path
-            else:
-                return jsonify({'success': False, 'message': 'PP会话中无3D模型数据'}), 400
-
-        session_id = f"pp_{pp_session_id}_{operation}"
-        sess_data = {
-            'operation': operation,
-            'config': {},
-            'pp_session_id': pp_session_id,
-            'centerline': centerline.tolist() if centerline is not None else [],
-            'perimeter_data': perimeter_data,
-            'stl_path': stl_path_used,
-            'algorithm': algorithm,
-            'mesh_data': pp_data.get('mesh_data'),
-            'generated': False,
-            'inner_generated': False,
-            'cavity_generated': False,
-        }
-        _save_sess(session_id, sess_data)
-        _processor_cache[session_id] = processor
-
-        return jsonify({
-            'success': True,
-            'session_id': session_id,
-            'operation': operation,
-            'num_sections': len(perimeter_data),
-            'centerline_length': float(pp_data.get('centerline_length', 0)),
-            'wall_thickness_data_rows': len(perimeter_data),
-        })
-
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-# ─── Process + Generate ────────────────────────────────────────────────────────
-
-@rfm_bp.route('/process', methods=['POST'])
-def process():
-    """Set config / pre-process for an RFM operation."""
-    if not request.is_json:
-        return jsonify({'success': False, 'message': '请求必须是 application/json'}), 400
-    try:
-        data = request.get_json(silent=False) or {}
-    except Exception:
-        return jsonify({'success': False, 'message': 'JSON 解析失败'}), 400
-    if not isinstance(data, dict):
-        return jsonify({'success': False, 'message': '请求体格式错误'}), 400
-    session_id = data.get('session_id')
-    config = data.get('config', {})
-    if not isinstance(config, dict):
-        return jsonify({'success': False, 'message': 'config 字段必须是对象'}), 400
-
-    try:
-        sess = _load_sess(session_id)
-        if sess is None:
-            return jsonify({'success': False, 'message': f'会话不存在: {session_id}'}), 400
-        processor = _get_proc(session_id, op=sess.get('operation'))
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-
-    sess['config'] = config
-    _save_sess(session_id, sess)
-
-    # Update processor attributes
-    if isinstance(processor, BellingProcessor):
-        processor.belling_length = float(config.get('belling_length', 200.0))
-        processor.wall_thickness = float(config.get('wall_thickness', 2.0))
-        processor.length_allowance = float(config.get('length_allowance', 0.0))
-        processor.resample_step_mm = float(config.get('resample_step_mm', 1.0))
-        processor.revolve_segments = int(config.get('revolve_segments', 128))
-    elif isinstance(processor, BendingProcessor):
-        processor.flattening_executed = bool(config.get('flattening_executed', False))
-        processor.num_sections = int(config.get('num_sections', 152))
-        processor.section_points = int(config.get('section_points', 96))
-        processor.loft_axial_subdiv = int(config.get('loft_axial_subdiv', 2))
-    elif isinstance(processor, FlatteningProcessor):
-        _apply_flattening_config(processor, config)
-
-    return jsonify({'success': True, 'message': '配置已保存'})
-
-
-@rfm_bp.route('/generate', methods=['POST'])
-def generate():
-    """Generate the 3D model for an RFM operation."""
-    data = request.get_json() or {}
-    session_id = data.get('session_id')
-
-    try:
-        sess = _load_sess(session_id)
-        if sess is None:
-            return jsonify({'success': False, 'message': f'会话不存在: {session_id}'}), 400
-        processor = _get_proc(session_id, op=sess.get('operation'))
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-
-    try:
-        mesh = processor.generate_model()
-        if mesh is None:
-            return jsonify({'success': False, 'message': '模型生成失败'}), 500
-
-        # STL for preview (frontend Plotly uses this)
-        buf = io.BytesIO()
-        mesh.export(file_obj=buf, file_type='stl')
-        buf.seek(0)
-        stl_bytes = buf.getvalue()
-
-        # STEP for download
-        step_bytes = processor.get_step_bytes()
-
-        # Store in session
-        import base64
-        sess['mesh_bytes_b64'] = base64.b64encode(stl_bytes).decode()
-        sess['step_bytes_b64'] = base64.b64encode(step_bytes).decode()
-        sess['generated'] = True
-        _save_sess(session_id, sess)
-
-        # Save to disk
-        op = sess['operation']
-        out_dir = os.path.join(DATA_DIR, f'rfm_{op}')
-        os.makedirs(out_dir, exist_ok=True)
-        stl_path = os.path.join(out_dir, f'{session_id}.stl')
-        step_path = os.path.join(out_dir, f'{session_id}.step')
-        with open(stl_path, 'wb') as f:
-            f.write(stl_bytes)
-        with open(step_path, 'wb') as f:
-            f.write(step_bytes)
-
-        return jsonify({
-            'success': True,
-            'stl_path': stl_path,
-            'step_path': step_path,
-            'vertices': len(mesh.vertices),
-            'faces': len(mesh.faces),
-        })
-
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-@rfm_bp.route('/generate-inner', methods=['POST'])
-def generate_inner():
-    """Generate the inner mold (only for Shaping operation)."""
-    data = request.get_json() or {}
-    session_id = data.get('session_id')
-
-    try:
-        sess = _load_sess(session_id)
-        if sess is None:
-            return jsonify({'success': False, 'message': f'会话不存在: {session_id}'}), 400
-        processor = _get_proc(session_id, op='shaping')
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-
-    try:
-        inner_mesh = processor.generate_inner_mold()
-        buf = io.BytesIO()
-        inner_mesh.export(file_obj=buf, file_type='stl')
-        buf.seek(0)
-        inner_stl_bytes = buf.getvalue()
-
-        import base64
-        sess['inner_mesh_bytes_b64'] = base64.b64encode(inner_stl_bytes).decode()
-        # STEP 是真正的 NURBS 曲面（耗时长、文件大），改为懒生成：
-        # 用户点 "下载 STEP" 时才在 download-inner-step 里现算并缓存。
-        sess.pop('inner_step_bytes_b64', None)
-        sess['inner_generated'] = True
-        _save_sess(session_id, sess)
-
-        out_dir = os.path.join(DATA_DIR, 'rfm_shaping')
-        os.makedirs(out_dir, exist_ok=True)
-        stl_path = os.path.join(out_dir, f'{session_id}_inner.stl')
-        with open(stl_path, 'wb') as f:
-            f.write(inner_stl_bytes)
-
-        return jsonify({
-            'success': True,
-            'stl_path': stl_path,
-            'step_path': os.path.join(out_dir, f'{session_id}_inner.step'),
-            'vertices': len(inner_mesh.vertices),
-            'faces': len(inner_mesh.faces),
-        })
-
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-@rfm_bp.route('/generate-cavity', methods=['POST'])
-def generate_cavity():
-    """Generate the belling outer cavity model (only for Belling operation)."""
-    data = request.get_json() or {}
-    session_id = data.get('session_id')
-
-    try:
-        sess = _load_sess(session_id)
-        if sess is None:
-            return jsonify({'success': False, 'message': f'会话不存在: {session_id}'}), 400
-        processor = _get_proc(session_id, op='belling')
-    except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
-
-    if not isinstance(processor, BellingProcessor):
-        return jsonify({'success': False, 'message': '扩口腔体只适用于扩口工序'}), 400
-
-    try:
-        cavity_mesh = processor.generate_cavity_model()
-        buf = io.BytesIO()
-        cavity_mesh.export(file_obj=buf, file_type='stl')
-        buf.seek(0)
-        cavity_stl_bytes = buf.getvalue()
-        cavity_step_bytes = processor.get_cavity_step_bytes()
-
-        import base64
-        sess['cavity_mesh_bytes_b64'] = base64.b64encode(cavity_stl_bytes).decode()
-        sess['cavity_step_bytes_b64'] = base64.b64encode(cavity_step_bytes).decode()
-        sess['cavity_generated'] = True
-        _save_sess(session_id, sess)
-
-        out_dir = os.path.join(DATA_DIR, 'rfm_belling')
-        os.makedirs(out_dir, exist_ok=True)
-        stl_path = os.path.join(out_dir, f'{session_id}_cavity.stl')
-        step_path = os.path.join(out_dir, f'{session_id}_cavity.step')
-        with open(stl_path, 'wb') as f:
-            f.write(cavity_stl_bytes)
-        with open(step_path, 'wb') as f:
-            f.write(cavity_step_bytes)
-
-        return jsonify({
-            'success': True,
-            'stl_path': stl_path,
-            'step_path': step_path,
-            'vertices': len(cavity_mesh.vertices),
-            'faces': len(cavity_mesh.faces),
-        })
-
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-# ─── Preview / Download ────────────────────────────────────────────────────────
-
-@rfm_bp.route('/preview/<session_id>', methods=['GET'])
-def preview_stl(session_id):
-    """Download the generated STL for preview / download."""
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('generated'):
-        return jsonify({'success': False, 'message': '请先生成模型'}), 400
-
-    import base64
-    mesh_bytes = base64.b64decode(sess['mesh_bytes_b64'])
-    buf = io.BytesIO(mesh_bytes)
-    buf.seek(0)
-    response = send_file(buf, as_attachment=True,
-                         download_name=f'{session_id}.stl',
-                         mimetype='application/octet-stream')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@rfm_bp.route('/download/<session_id>', methods=['GET'])
-def download_step(session_id):
-    """Download the generated model as STEP."""
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('generated'):
-        return jsonify({'success': False, 'message': '请先生成模型'}), 400
-
-    import base64
-    step_bytes = base64.b64decode(sess['step_bytes_b64'])
-    buf = io.BytesIO(step_bytes)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True,
-                     download_name=f'{session_id}.step',
-                     mimetype='application/step')
-
-
-@rfm_bp.route('/preview-inner/<session_id>', methods=['GET'])
-def preview_inner_stl(session_id):
-    """Download the inner mold STL for preview."""
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('inner_generated'):
-        return jsonify({'success': False, 'message': '请先生成内模'}), 400
-
-    import base64
-    inner_bytes = base64.b64decode(sess['inner_mesh_bytes_b64'])
-    buf = io.BytesIO(inner_bytes)
-    buf.seek(0)
-    response = send_file(buf, as_attachment=True,
-                         download_name=f'{session_id}_inner.stl',
-                         mimetype='application/octet-stream')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@rfm_bp.route('/download-inner/<session_id>', methods=['GET'])
-def download_inner_step(session_id):
-    """Download the inner mold as STEP.
-
-    STEP 是真正的 NURBS 曲面，构建时间显著（~分钟级）且文件较大。
-    为了不阻塞预览，我们在 generate-inner 阶段不生成 STEP，
-    而是在用户实际点击下载时再现算，并缓存到 session 里供下次复用。
-    """
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('inner_generated'):
-        return jsonify({'success': False, 'message': '请先生成内模'}), 400
-
-    import base64
-    step_b64 = sess.get('inner_step_bytes_b64')
-    if step_b64:
-        step_bytes = base64.b64decode(step_b64)
-    else:
-        try:
-            processor = _get_proc(session_id, op='shaping')
-        except ValueError as e:
-            return jsonify({'success': False, 'message': str(e)}), 400
-        # processor 必须有 inner_mesh + inner_rings_3d 才能产出 NURBS STEP；
-        # 若缓存的 processor 已没有这些（例如服务重启过），就重新生成一次。
-        if getattr(processor, 'inner_mesh', None) is None or \
-                not getattr(processor, 'inner_rings_3d', None):
-            try:
-                processor.generate_inner_mold()
-            except Exception as e:
-                return jsonify({
-                    'success': False,
-                    'message': f'重建内模失败: {e}',
-                }), 500
-        try:
-            step_bytes = processor.get_inner_step_bytes()
-        except Exception as e:
-            import traceback; traceback.print_exc()
-            return jsonify({
-                'success': False,
-                'message': f'STEP 导出失败: {e}',
-            }), 500
-        sess['inner_step_bytes_b64'] = base64.b64encode(step_bytes).decode()
-        _save_sess(session_id, sess)
-        out_dir = os.path.join(DATA_DIR, 'rfm_shaping')
-        os.makedirs(out_dir, exist_ok=True)
-        try:
-            with open(os.path.join(out_dir, f'{session_id}_inner.step'), 'wb') as f:
-                f.write(step_bytes)
-        except OSError:
-            pass
-
-    buf = io.BytesIO(step_bytes)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True,
-                     download_name=f'{session_id}_inner.step',
-                     mimetype='application/step')
-
-
-@rfm_bp.route('/preview-cavity/<session_id>', methods=['GET'])
-def preview_cavity_stl(session_id):
-    """Download the belling cavity STL for preview."""
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('cavity_generated'):
-        return jsonify({'success': False, 'message': '请先生成扩口腔体'}), 400
-
-    import base64
-    cavity_bytes = base64.b64decode(sess['cavity_mesh_bytes_b64'])
-    buf = io.BytesIO(cavity_bytes)
-    buf.seek(0)
-    response = send_file(buf, as_attachment=True,
-                         download_name=f'{session_id}_cavity.stl',
-                         mimetype='application/octet-stream')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@rfm_bp.route('/download-cavity/<session_id>', methods=['GET'])
-def download_cavity_step(session_id):
-    """Download the belling cavity as STEP."""
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 404
-    if not sess.get('cavity_generated'):
-        return jsonify({'success': False, 'message': '请先生成扩口腔体'}), 400
-
-    import base64
-    step_bytes = base64.b64decode(sess['cavity_step_bytes_b64'])
-    buf = io.BytesIO(step_bytes)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True,
-                     download_name=f'{session_id}_cavity.step',
-                     mimetype='application/step')
-
-
-# ─── Save to database ────────────────────────────────────────────────────────
-
-@rfm_bp.route('/save', methods=['POST'])
-def save():
-    """Save RFM session data to a JSON database file."""
-    data = request.get_json() or {}
-    session_id = data.get('session_id')
-
-    sess = _load_sess(session_id)
-    if sess is None:
-        return jsonify({'success': False, 'message': '会话不存在'}), 400
-
-    try:
-        op = sess['operation']
-        out_dir = os.path.join(DATA_DIR, f'rfm_{op}')
-        os.makedirs(out_dir, exist_ok=True)
-        db_path = os.path.join(out_dir, f'{op}_database.json')
-
-        db = {}
-        if os.path.exists(db_path):
-            try:
-                with open(db_path, encoding='utf-8') as f:
-                    content = f.read().strip()
-                    if content:
-                        db = json.loads(content)
-            except Exception:
-                db = {}
-
-        record = {
-            'session_id': session_id,
-            'operation': op,
-            'config': sess.get('config', {}),
-            'generated': sess.get('generated', False),
-        }
-        db[session_id] = record
-
-        with open(db_path, 'w', encoding='utf-8') as f:
-            json.dump(db, f, ensure_ascii=False, indent=2)
-
-        return jsonify({'success': True, 'message': '保存成功'})
-
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-# ─── Legacy / backward-compat ──────────────────────────────────────────────────
-
-PROCESSOR_MAP = {
-    'belling':    BellingProcessor,
-    'bending':    BendingProcessor,
-    'flattening': FlatteningProcessor,
-    'shaping':    ShapingProcessor,
-}
-
-
-@rfm_bp.route('/db-tubes', methods=['GET'])
-def list_db_tubes():
-    """List tubes from tube_analysis.db (backward compat)."""
-    try:
-        import pandas as pd
-        df = list_database_tubes(PP_TUBE_DB)
-        tubes = []
-        for _, row in df.iterrows():
-            tubes.append({
-                'id': int(row['ID']),
-                'display_name': str(row.get('显示名称', row.get('文件名', ''))),
-                'file_name': str(row.get('文件名', '')),
-                'centerline_length': float(row.get('中心线长度(mm)', 0)) if pd.notna(row.get('中心线长度(mm)', 0)) else 0,
-            })
-        return jsonify({'success': True, 'tubes': tubes})
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+    from api.pp import _pp_sessions, _session_lock
+    data = _body()
+    with _session_lock:
+        sess = _pp_sessions.get(data.get('pp_session_id'))
+    if not sess or not sess.get('results'):
+        raise ValueError('PP 会话不存在或分析未完成')
+    return _init(sess['results'], data.get('operation', 'belling'), source={'pp_session_id': data.get('pp_session_id')})
 
 
 @rfm_bp.route('/db-tubes/load', methods=['POST'])
 def load_db_tube():
-    """Load a tube from tube_analysis.db (legacy, reconstructs mesh)."""
-    data = request.get_json(silent=True) or {}
-    tube_id = data.get('tube_id')
-    operation = data.get('operation', 'flattening')
+    data = _body()
+    record = get_full_analysis(int(data.get('tube_id') or 0), PP_TUBE_DB)
+    if not record:
+        raise ValueError('管件记录不存在')
+    return _init(record.get('results') or {}, data.get('operation', 'flattening'), source={'tube_id': data.get('tube_id')})
 
-    if not tube_id:
-        return jsonify({'success': False, 'message': '缺少tube_id'}), 400
 
-    try:
-        record = get_full_analysis(int(tube_id), PP_TUBE_DB)
-        if record is None:
-            return jsonify({'success': False, 'message': '未找到管件记录'}), 404
+@rfm_bp.route('/db-tubes')
+def list_db_tubes():
+    tubes = []
+    for row in list_database_tubes(PP_TUBE_DB).to_dict(orient='records'):
+        length = float(row.get('中心线长度(mm)') or 0)
+        tubes.append({'id': int(row['ID']),
+                      'display_name': str(row.get('显示名称', row.get('文件名', ''))),
+                      'file_name': str(row.get('文件名', '')),
+                      'centerline_length': length if np.isfinite(length) else 0})
+    return jsonify(success=True, tubes=tubes)
 
-        results = record.get('results') or {}
-        mesh_data = results.get('mesh_data')
-        if not mesh_data or not isinstance(mesh_data, dict):
-            return jsonify({'success': False, 'message': '该记录缺少mesh_data'}), 400
 
-        vertices = np.array(mesh_data.get('vertices', []), dtype=np.float64)
-        faces = np.array(mesh_data.get('faces', []), dtype=np.int32)
-        if vertices.size % 3 != 0:
-            vertices = vertices.reshape(-1, 3)
-        if faces.size % 3 != 0:
-            faces = faces.reshape(-1, 3)
-        mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
+def _clear_outputs(sess):
+    for key in list(sess):
+        if key.endswith('_b64') or key == 'mold_info':
+            sess.pop(key)
+    for key in ('generated', 'inner_generated', 'cavity_generated'):
+        sess[key] = False
 
-        processor = get_processor(operation)
-        centerline_pts = results.get('center_line', {}).get('points', [])
-        centerline = np.array(centerline_pts) if isinstance(centerline_pts, list) and len(centerline_pts) > 0 else None
-        perimeter_data = results.get('wall_thickness_data', [])
-        if hasattr(processor, 'set_session_data'):
-            processor.set_session_data(centerline, perimeter_data)
 
-        if isinstance(processor, ShapingProcessor):
-            processor.set_mesh(mesh)
-            processor.extract_sections(delta=5.0)
-        elif hasattr(processor, 'set_mesh'):
-            processor.set_mesh(mesh)
-        elif hasattr(processor, 'load_stl'):
-            with tempfile.NamedTemporaryFile(suffix='.stl', delete=False) as tmp:
-                mesh.export(tmp.name)
-                processor.load_stl(tmp.name)
+@rfm_bp.route('/process', methods=['POST'])
+def process():
+    data = _body()
+    sid = data.get('session_id')
+    sess = _require(sid)
+    config = _config(data.get('config', {}))
+    sess['config'] = {**sess.get('config', {}), **config}
+    _clear_outputs(sess)
+    _save_sess(sid, sess)
+    return jsonify(success=True, message='配置已保存，原生成结果已失效')
 
-        session_id = f"db_{tube_id}_{operation}"
-        sess_data = {
-            'operation': operation,
-            'config': {},
-            'pp_session_id': f"db_{tube_id}",
-            'centerline': centerline_pts,
-            'perimeter_data': perimeter_data,
-            'mesh_data': mesh_data,
-            'generated': False,
-            'inner_generated': False,
-            'cavity_generated': False,
-        }
-        _save_sess(session_id, sess_data)
-        _processor_cache[session_id] = processor
 
-        wt_data = results.get('wall_thickness_data', [])
-        centerline = results.get('center_line', {}).get('points', [])
+def _generate(kind):
+    data = _body()
+    sid = data.get('session_id')
+    sess = _require(sid)
+    check_measurement_quality(sess)
+    op = sess['operation']
+    proc = _build_processor_from_sess(sess)
+    if kind == 'inner' and op != 'shaping' or kind == 'cavity' and op != 'belling':
+        raise ValueError('此工序不支持所选模型')
+    prefix = kind+'_' if kind else ''
+    sess[prefix+'generated'] = False
+    for key in (prefix+'mesh_bytes_b64', prefix+'step_bytes_b64'):
+        sess.pop(key, None)
+    _save_sess(sid, sess)
+    if kind == 'inner':
+        mesh = proc.generate_inner_mold()
+        shape = proc.inner_shape
+    elif kind == 'cavity' or (not kind and op == 'belling' and sess['config'].get('mold_enabled')):
+        mesh = proc.generate_cavity_model()
+        shape = proc.cavity_shape
+    else:
+        mesh = proc.generate_model()
+        shape = proc.shape
+    mold_info = None
+    if not kind and sess['config'].get('mold_enabled'):
+        shape, mold_info = cut_mold(shape, sess['config'])
+        mesh = mesh_from_shape(shape)
+    step = step_bytes(shape)
+    stl = mesh.export(file_type='stl')
+    sess[prefix+'mesh_bytes_b64'] = base64.b64encode(stl).decode()
+    sess[prefix+'step_bytes_b64'] = base64.b64encode(step).decode()
+    sess[prefix+'generated'] = True
+    if not kind:
+        sess['mold_info'] = mold_info
+    _save_sess(sid, sess)
+    out_dir = os.path.join(DATA_DIR, 'rfm_'+op)
+    os.makedirs(out_dir, exist_ok=True)
+    paths = {}
+    for fmt, content in (('stl', stl), ('step', step)):
+        path = os.path.join(out_dir, sid+('_'+kind if kind else '')+'.'+fmt)
+        with open(path, 'wb') as stream:
+            stream.write(content)
+        paths[fmt+'_path'] = path
+    return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),
+                   mold_info=mold_info, model_kind='mold' if mold_info else (kind or op),
+                   section_summary={
+                       'source': '原始内轮廓' if kind == 'inner' else '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
+                       'stations': len(sess.get('sections_full') or sess['perimeter_data']),
+                       'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
+                       'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
+                   }, **paths)
 
-        return jsonify({
-            'success': True,
-            'session_id': session_id,
-            'tube_id': int(tube_id),
-            'display_name': record.get('display_name', ''),
-            'centerline_length': float(record.get('centerline_length', 0)),
-            'num_sections': len(wt_data),
-        })
 
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+@rfm_bp.route('/generate', methods=['POST'])
+def generate():
+    return _generate('')
+
+
+@rfm_bp.route('/generate-inner', methods=['POST'])
+def generate_inner():
+    return _generate('inner')
+
+
+@rfm_bp.route('/generate-cavity', methods=['POST'])
+def generate_cavity():
+    return _generate('cavity')
+
+
+def _download(sid, kind='', preview=False):
+    sess = _require(sid)
+    prefix = kind+'_' if kind else ''
+    if not sess.get(prefix+'generated'):
+        raise ValueError('请先生成模型')
+    key = prefix+('mesh_bytes_b64' if preview else 'step_bytes_b64')
+    if not sess.get(key):
+        raise ValueError('旧会话缺少 CAD 实体，请重新生成')
+    content = base64.b64decode(sess[key])
+    response = send_file(io.BytesIO(content), as_attachment=True,
+                         download_name=sid+('_'+kind if kind else '')+('.stl' if preview else '.step'),
+                         mimetype='application/octet-stream' if preview else 'application/step')
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@rfm_bp.route('/preview/<session_id>')
+def preview_stl(session_id):
+    return _download(session_id, preview=True)
+
+
+@rfm_bp.route('/download/<session_id>')
+def download_step(session_id):
+    return _download(session_id)
+
+
+@rfm_bp.route('/preview-inner/<session_id>')
+def preview_inner_stl(session_id):
+    return _download(session_id, 'inner', True)
+
+
+@rfm_bp.route('/download-inner/<session_id>')
+def download_inner_step(session_id):
+    return _download(session_id, 'inner')
+
+
+@rfm_bp.route('/preview-cavity/<session_id>')
+def preview_cavity_stl(session_id):
+    return _download(session_id, 'cavity', True)
+
+
+@rfm_bp.route('/download-cavity/<session_id>')
+def download_cavity_step(session_id):
+    return _download(session_id, 'cavity')
+
+
+@rfm_bp.route('/save', methods=['POST'])
+def save():
+    sid = _body().get('session_id')
+    sess = _require(sid)
+    if not sess.get('generated'):
+        raise ValueError('请先生成模型')
+    # Keep the existing catalog contract; geometry and all inputs remain in the
+    # complete persistent session referenced by each catalog record.
+    op = sess['operation']
+    out_dir = os.path.join(DATA_DIR, 'rfm_'+op)
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, op+'_database.json')
+    catalog = {}
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as stream:
+            catalog = json.load(stream)
+        if not isinstance(catalog, dict):
+            raise ValueError('已有模型目录格式无效，未覆盖历史目录')
+    catalog[sid] = {'session_id': sid, 'operation': op, 'config': sess['config'],
+                    'generated': True, 'design_id': sess.get('design_id'),
+                    'source': sess.get('source'), 'mold_info': sess.get('mold_info')}
+    _write_json(path, catalog)
+    sess['saved'] = True
+    _save_sess(sid, sess)
+    return jsonify(success=True, message='模型、参数和来源数据已保存')

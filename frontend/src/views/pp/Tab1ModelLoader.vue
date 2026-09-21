@@ -126,18 +126,24 @@
     <template v-if="sessionId && infoReady">
       <el-divider />
 
+      <el-alert v-if="analysisQuality" :type="analysisQuality.requires_review ? 'warning' : 'success'"
+                :closable="false" style="margin-bottom: 16px" title="STP 原生截面测量">
+        中心线为法向截面外轮廓的面积质心轨迹；壁厚为截面内外壁最短距离的周向中位数。
+        非圆截面的周长等效直径为周长 ÷ π。
+        <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
+      </el-alert>
+
       <!-- 4 stat cards -->
       <el-row :gutter="16" style="margin-bottom: 20px">
         <el-col :span="6">
           <el-card shadow="hover">
-            <el-statistic title="文件名">
-              <template #formatter>{{ fileName }}</template>
-            </el-statistic>
+            <div style="color: #606266; font-size: 13px">文件名</div>
+            <div style="margin-top: 8px; overflow-wrap: anywhere">{{ fileName }}</div>
           </el-card>
         </el-col>
         <el-col :span="6">
           <el-card shadow="hover">
-            <el-statistic title="中心线长度 (mm)" :value="centerlineLength" :precision="1" />
+            <el-statistic :title="analysisQuality ? '有效测量段长度 (mm)' : '中心线长度 (mm)'" :value="centerlineLength" :precision="2" />
           </el-card>
         </el-col>
         <el-col :span="6">
@@ -157,7 +163,7 @@
       <!-- Main content area: 3D viewer + side panel -->
       <el-row :gutter="16" style="margin-bottom: 20px">
         <!-- Left: 3D model viewer (full height) -->
-        <el-col :span="16">
+        <el-col :xs="24" :sm="16">
           <el-card>
             <template #header><span>3D 模型预览</span></template>
             <Pp3dViewer
@@ -173,7 +179,7 @@
         </el-col>
 
         <!-- Right: Side panel (bend detection only) -->
-        <el-col :span="6">
+        <el-col :xs="24" :sm="8">
           <el-card>
             <template #header><span>弯曲检测结果</span></template>
             <el-alert :type="isBended ? 'warning' : 'success'" :closable="false" style="margin-bottom: 12px">
@@ -241,16 +247,16 @@
             <el-empty v-else description="暂无壁厚数据" :image-size="60" />
             <el-row :gutter="8" v-if="thicknessStats">
               <el-col :span="6">
-                <el-statistic title="中位数 (mm)" :value="thicknessStats.median_mm" :precision="1" />
+                <el-statistic title="中位数 (mm)" :value="thicknessStats.median_mm" :formatter="v => Number(v).toFixed(3)" />
               </el-col>
               <el-col :span="6">
-                <el-statistic title="平均值 (mm)" :value="thicknessStats.mean_mm" :precision="1" />
+                <el-statistic title="平均值 (mm)" :value="thicknessStats.mean_mm" :formatter="v => Number(v).toFixed(3)" />
               </el-col>
               <el-col :span="6">
-                <el-statistic title="最小值 (mm)" :value="thicknessStats.min_mm" :precision="1" />
+                <el-statistic title="沿程最低中位数 (mm)" :value="thicknessStats.min_mm" :formatter="v => Number(v).toFixed(3)" />
               </el-col>
               <el-col :span="6">
-                <el-statistic title="最大值 (mm)" :value="thicknessStats.max_mm" :precision="1" />
+                <el-statistic title="沿程最高中位数 (mm)" :value="thicknessStats.max_mm" :formatter="v => Number(v).toFixed(3)" />
               </el-col>
             </el-row>
           </el-tab-pane>
@@ -287,8 +293,10 @@
       <el-dialog v-model="csDialogVisible" :title="`截面详情 #${csIdx}`" width="420px" align-center>
         <canvas ref="csCanvasRef" width="380" height="380" class="cs-canvas" />
         <div class="cs-info">
-          <p><strong>周长:</strong> {{ csData.perimeter.toFixed(1) }} mm</p>
-          <p v-if="csData.wallThickness"><strong>壁厚:</strong> {{ csData.wallThickness.toFixed(1) }} mm</p>
+          <p><strong>外轮廓周长:</strong> {{ csData.perimeter.toFixed(3) }} mm</p>
+          <p><strong>周长等效直径:</strong> {{ (csData.perimeter / Math.PI).toFixed(3) }} mm</p>
+          <p v-if="csData.wallThickness != null"><strong>壁厚中位数:</strong> {{ csData.wallThickness.toFixed(3) }} mm</p>
+          <p v-if="csData.wallMin != null"><strong>周向壁厚范围:</strong> {{ csData.wallMin.toFixed(3) }} – {{ csData.wallMax.toFixed(3) }} mm</p>
           <p><strong>累计长度:</strong> {{ csData.cumulativeLength.toFixed(1) }} mm</p>
         </div>
       </el-dialog>
@@ -354,8 +362,11 @@ const bendLabel = computed(() =>
 )
 const dataTab = ref('perimeter')
 const sectionsFull = ref([])
+const centerlinePoints = ref([])
+const sparseSections = ref([])
 const thicknessSamples = ref([])
 const thicknessStats = ref(null)
+const analysisQuality = ref(null)
 const hoveredSectionIdx = ref(-1)
 const viewer3dRef = ref(null)
 
@@ -370,7 +381,7 @@ const pointSize = ref(4)
 // Cross-section dialog state
 const csDialogVisible = ref(false)
 const csIdx = ref(-1)
-const csData = reactive({ perimeter: 0, wallThickness: null, cumulativeLength: 0 })
+const csData = reactive({ perimeter: 0, wallThickness: null, wallMin: null, wallMax: null, cumulativeLength: 0 })
 const csCanvasRef = ref(null)
 
 const formlineSegments = ref([])
@@ -518,6 +529,9 @@ async function loadSessionInfo() {
 
     // Load sections_full from session-info response
     sectionsFull.value = d.sections_full || []
+    centerlinePoints.value = d.center_line?.points || []
+    sparseSections.value = d.sections || []
+    analysisQuality.value = d.analysis_quality || null
 
     // Load thickness data
     const thickRes = await ppApi.thicknessData(sessionId.value)
@@ -536,58 +550,15 @@ async function loadSessionInfo() {
   }
 }
 
-async function display3dOverlays() {
-  if (!viewer3dRef.value) {
-    console.warn('[3D] viewer ref not ready')
-    return
-  }
-  if (!sectionsFull.value.length) {
-    console.warn('[3D] no sections data, length =', sectionsFull.value.length)
-    return
-  }
-
-  console.log('[3D] Fetching section visual data, sessionId:', sessionId.value)
-  console.log('[3D] sectionsFull count:', sectionsFull.value.length)
-  console.log('[3D] First section sample:', sectionsFull.value[0])
-
-  // Fetch centerline and section outlines from new API
-  try {
-    console.log('[3D] Calling ppApi.sectionsVisual...')
-    const vizRes = await ppApi.sectionsVisual(sessionId.value, 25)
-    console.log('[3D] sections-visual full response:', JSON.stringify(vizRes.data).substring(0, 500))
-
-    if (vizRes.data.success) {
-      const { centerline, sections } = vizRes.data
-      console.log('[3D] centerline points:', centerline?.length, 'sections:', sections?.length)
-
-      if (centerline && centerline.length > 1) {
-        console.log('[3D] First centerline point:', centerline[0])
-        console.log('[3D] Displaying centerline...')
-        viewer3dRef.value.displayCenterline(centerline)
-      } else {
-        console.warn('[3D] Not enough centerline points:', centerline?.length)
-      }
-
-      if (sections && sections.length > 0) {
-        console.log('[3D] First section:', {
-          cumLen: sections[0].cumulative_length,
-          outlineLen: sections[0].outline?.length
-        })
-        console.log('[3D] Displaying', sections.length, 'sections...')
-        viewer3dRef.value.displaySectionsFromData(sections)
-      } else {
-        console.warn('[3D] No sections to display')
-      }
-    } else {
-      console.error('[3D] sections-visual API error:', vizRes.data.message)
-    }
-  } catch (e) {
-    console.error('[3D] Failed to load section visual data:', e)
-    console.error('[3D] Error response:', e.response?.data)
-  }
+function display3dOverlays() {
+  const viewer = viewer3dRef.value
+  if (!viewer) return
+  viewer.clearOverlays()
+  viewer.displayCenterline(centerlinePoints.value)
+  viewer.displaySectionsFromData(sparseSections.value)
+  updateVisibility()
 }
 
-// ── Cross-section drawing ──
 function drawCrossSection(idx) {
   const sec = sectionsFull.value[idx]
   if (!sec) return
@@ -603,9 +574,9 @@ function drawCrossSection(idx) {
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, W, H)
 
-  // Get outer and inner edge points (project to 2D: take X/Y coordinates)
-  const outerPts = sec.outer_edge || []
-  const innerPts = sec.inner_edge || []
+  // These coordinates are already in the actual section plane.
+  const outerPts = sec.outer_2d || []
+  const innerPts = sec.inner_2d || []
 
   if (!outerPts.length && !innerPts.length) {
     ctx.fillStyle = '#999'
@@ -726,6 +697,8 @@ function onSectionClick(idx) {
   csIdx.value = idx
   csData.perimeter = sec.perimeter || 0
   csData.wallThickness = sec.wall_thickness ?? null
+  csData.wallMin = sec.wall_thickness_min ?? null
+  csData.wallMax = sec.wall_thickness_max ?? null
   csData.cumulativeLength = sec.cumulative_length || 0
   csDialogVisible.value = true
   // Draw after dialog opens (next tick)
@@ -859,29 +832,7 @@ async function handleLoadTube() {
     const res = await ppApi.loadTube(selectedDbId.value)
     if (res.data.success) {
       sessionId.value = res.data.session_id
-      fileName.value = '从数据库加载'
-      centerlineLength.value = res.data.centerline_length || res.data.actual_z_length || 0
-      volumeCm3.value = (res.data.volume || 0) / 1000
-      isBended.value = res.data.is_bended || false
-      bendAngleVal.value = res.data.bend_angle || 0
-      engineerDecision.value = null
-      infoReady.value = true
-
-      // Load sections and thickness data
-      const infoRes = await ppApi.sessionInfo(sessionId.value)
-      if (infoRes.data.success) {
-        sectionsFull.value = infoRes.data.sections_full || []
-      }
-
-      const thickRes = await ppApi.thicknessData(sessionId.value)
-      if (thickRes.data.success) {
-        thicknessSamples.value = thickRes.data.samples || []
-        thicknessStats.value = thickRes.data.stats || null
-      }
-
-      await nextTick()
-      display3dOverlays()
-      await loadFormline()
+      await loadSessionInfo()
 
       ElMessage.success('加载成功')
       emit('ready', {

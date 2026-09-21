@@ -256,6 +256,7 @@ async function generateMold() {
   loadingViz3d.value = true
   try {
     const res = await axios.post('/api/tp/generate-mold', {
+      design_id: form.loadMode === 'design' ? selectedDesignId.value : undefined,
       session_id: sessionId.value || undefined,
       profile_data: profileData.value,
       centerline_perimeter_data: centerlineData.value,

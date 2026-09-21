@@ -13,6 +13,9 @@ export const ppApi = {
   sessionInfo(id) {
     return api.get(`/api/pp/session-info?id=${encodeURIComponent(id)}`)
   },
+  previewData(id) {
+    return api.get(`/api/pp/stl-file/${encodeURIComponent(id)}`, { responseType: 'arraybuffer' })
+  },
   thicknessData(id) {
     return api.get(`/api/pp/thickness-data/${encodeURIComponent(id)}`)
   },

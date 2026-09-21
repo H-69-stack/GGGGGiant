@@ -7,9 +7,11 @@ is not registered when tools are off. The JSON lives under DATA_DIR/dev/
 from __future__ import annotations
 
 import json
+import gzip
 import logging
 import os
 import time
+import uuid
 from typing import Any, Optional
 
 from config import BASE_DIR, DATA_DIR
@@ -81,12 +83,9 @@ def _compact_sections(sections) -> list:
 
     compact = []
     for row in sections or []:
-        item = {
-            "position": row.get("position"),
-            "perimeter": row.get("perimeter"),
-            "cumulative_length": row.get("cumulative_length"),
-            "wall_thickness": row.get("wall_thickness"),
-        }
+        # Native section geometry is required after a reload by shaping and
+        # inner-cavity generation. A size-only cache loses that information.
+        item = dict(row)
         size = xy_from_section_row(row)
         if size:
             item["x_length"] = round(float(size[0]), 4)
@@ -95,14 +94,23 @@ def _compact_sections(sections) -> list:
     return compact
 
 
-def load_cache() -> Optional[dict]:
+def _geometry_path(name):
+    if not isinstance(name, str) or name != os.path.basename(name) or not name.startswith('sections-') or not name.endswith('.json.gz'):
+        raise ValueError('Invalid DEV geometry cache name')
+    return os.path.join(CACHE_DIR, name)
+
+
+def load_cache(*, with_geometry=True) -> Optional[dict]:
     if not os.path.isfile(CACHE_PATH):
         return None
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if isinstance(data, dict) and data.get('geometry_file') and with_geometry:
+            with gzip.open(_geometry_path(data['geometry_file']), 'rt', encoding='utf-8') as f:
+                data['sections_full'] = json.load(f)
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, EOFError) as exc:
         logger.warning("DEV STP cache unreadable: %s", exc)
         return None
 
@@ -135,7 +143,7 @@ def persist_from_session(
     results = sess.get("results") or {}
     path = sess.get("file_path") or ""
     fp = file_fingerprint(path) if path else {}
-    prev = load_cache() or {}
+    prev = load_cache(with_geometry=False) or {}
     same = (
         prev.get("file_path") == path
         and prev.get("filename") == (sess.get("original_filename") or "")
@@ -150,6 +158,18 @@ def persist_from_session(
     else:
         stp_count = 1 if increment_stp else 0
         qa_count = 1 if increment_qa else 0
+    # Native contours are large and immutable during QA-only runs. Write them
+    # once per STP read, then update only the small metadata/profile JSON.
+    # UUID sidecars ensure an interrupted write cannot pair new geometry with
+    # old metadata. Legacy all-in-one JSON remains readable.
+    geometry_file = prev.get('geometry_file') if same and not increment_stp and fingerprint_matches(path, prev) else None
+    if not geometry_file or not os.path.isfile(_geometry_path(geometry_file)):
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        geometry_file = 'sections-'+uuid.uuid4().hex+'.json.gz'
+        geometry_path = _geometry_path(geometry_file)
+        with gzip.open(geometry_path+'.tmp', 'wt', encoding='utf-8', compresslevel=1) as stream:
+            json.dump(_compact_sections(results.get('sections_full')), stream, ensure_ascii=False, default=_json_default)
+        os.replace(geometry_path+'.tmp', geometry_path)
     payload = {
         "session_id": session_id,
         "filename": sess.get("original_filename") or "",
@@ -159,11 +179,16 @@ def persist_from_session(
         "algorithm": sess.get("algorithm") or (results.get("algorithm") or "A"),
         "sparse_step_mm": sess.get("sparse_step_mm") or results.get("sparse_step_mm") or 25.0,
         "centerline_length": results.get("centerline_length") or 0,
+        "centerline_endpoint_length": results.get("centerline_endpoint_length"),
+        "actual_z_length": results.get("actual_z_length"),
+        "analysis_quality": results.get("analysis_quality"),
+        "thickness_stats": results.get("thickness_stats"),
+        "volume": results.get("volume", 0),
         "is_bended": results.get("is_bended"),
         "bend_angle": results.get("bend_angle"),
         "wall_thickness_data": results.get("wall_thickness_data") or [],
         "sections": results.get("sections") or [],
-        "sections_full": _compact_sections(results.get("sections_full")),
+        "geometry_file": geometry_file,
         "center_line": results.get("center_line") or {"points": [], "total_length": 0},
         "qa": results.get("qa"),
         "stp_read_s": stp_elapsed_s if stp_elapsed_s is not None else prev.get("stp_read_s"),
@@ -177,7 +202,7 @@ def persist_from_session(
 
 
 def cache_status(payload: Optional[dict] = None) -> dict:
-    data = payload if payload is not None else load_cache()
+    data = payload if payload is not None else load_cache(with_geometry=False)
     if not data:
         return {
             "enabled": True,
@@ -218,9 +243,11 @@ def session_dict_from_cache(data: dict) -> dict:
         "sections": data.get("sections") or [],
         "sections_full": data.get("sections_full") or [],
         "centerline_length": data.get("centerline_length") or 0,
-        "actual_z_length": data.get("centerline_length") or 0,
-        "centerline_endpoint_length": data.get("centerline_length") or 0,
-        "volume": 0,
+        "actual_z_length": data.get("actual_z_length", data.get("centerline_length")) or 0,
+        "centerline_endpoint_length": data.get("centerline_endpoint_length", data.get("centerline_length")) or 0,
+        "analysis_quality": data.get("analysis_quality"),
+        "thickness_stats": data.get("thickness_stats"),
+        "volume": data.get("volume", 0),
         "is_bended": data.get("is_bended"),
         "bend_angle": data.get("bend_angle") or 0,
         "wall_thickness_data": data.get("wall_thickness_data") or [],

@@ -49,7 +49,7 @@ def hydrate_dev_session() -> None:
 
 
 def _ensure_session_from_cache():
-    data = load_cache()
+    data = load_cache(with_geometry=False)
     if not data:
         return None, None, (jsonify({
             "success": False, "code": "DEV_NO_CURRENT_STP",
@@ -60,6 +60,9 @@ def _ensure_session_from_cache():
     with lock:
         sess = sessions.get(sid)
         if not sess:
+            data = load_cache()
+            if not data:
+                return None, None, (jsonify({'success': False, 'message': '几何缓存不完整，请重新读取 STP。'}), 400)
             sess = session_dict_from_cache(data)
             sessions[sid] = sess
     return sid, sess, None
@@ -83,12 +86,9 @@ def _compact_analysis_results(analysis: dict, filename: str, algorithm: str, spa
     sections_full = []
     for sf in analysis.get("sections_full") or []:
         size = xy_from_section_row(sf)
-        compact = {
-            "position": sf.get("position"),
-            "perimeter": sf.get("perimeter"),
-            "cumulative_length": sf.get("cumulative_length"),
-            "wall_thickness": sf.get("wall_thickness"),
-        }
+        # This session can be saved and used by RFM. Retain the native contours,
+        # local bases and measurement status, not only its formline summary.
+        compact = dict(sf)
         row = {
             "中心线长度(mm)": sf.get("cumulative_length", 0),
             "外径周长(mm)": sf.get("perimeter", 0),
@@ -118,13 +118,14 @@ def _compact_analysis_results(analysis: dict, filename: str, algorithm: str, spa
         "sections": analysis.get("sections") or [],
         "sections_full": sections_full,
         "thickness_stats": analysis.get("wall_thickness_stats"),
+        "analysis_quality": analysis.get("analysis_quality"),
         "centerline_length": analysis.get("center_line_length", 0),
         "actual_z_length": analysis.get("actual_z_length", analysis.get("center_line_length", 0)),
         "centerline_endpoint_length": analysis.get(
             "centerline_endpoint_length",
             analysis.get("actual_z_length", analysis.get("center_line_length", 0)),
         ),
-        "volume": 0,
+        "volume": analysis.get("volume", 0),
         "is_bended": is_bended,
         "bend_angle": bend_angle,
         "wall_thickness_data": wt,
@@ -216,7 +217,7 @@ def dev_rerun_qa():
 @pp_dev_bp.route("/reread-stp", methods=["POST"])
 def dev_reread_stp():
     """Re-parse the current STP file, then QA."""
-    data = load_cache()
+    data = load_cache(with_geometry=False)
     if not data:
         return jsonify({
             "success": False, "code": "DEV_NO_CURRENT_STP",

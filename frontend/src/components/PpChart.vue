@@ -88,7 +88,7 @@ onBeforeUnmount(() => {
 watch(() => [
   props.sections, props.suspectSegments, props.straightSegments,
   props.rawDiameters, props.previewDiameters, props.showRaw, props.showPreview,
-  props.qaStatus, props.profileSource,
+  props.qaStatus, props.profileSource, props.thicknessStats,
 ], () => {
   renderChart()
 }, { deep: true })
@@ -368,7 +368,7 @@ function renderThicknessChart(ctx) {
             font: { size: 10 },
             usePointStyle: true,
             generateLabels: () => [{
-              text: `中位数 ${medianVal?.toFixed(1)} mm`,
+              text: `中位数 ${medianVal?.toFixed(3)} mm`,
               fillStyle: chartColors.median,
               strokeStyle: chartColors.median,
               lineWidth: 1.5,

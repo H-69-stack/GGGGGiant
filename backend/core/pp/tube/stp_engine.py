@@ -1,26 +1,13 @@
-"""STP tube analysis engine.
-
-Strategy: tessellate the STP shape into a triangle mesh once, then run
-the exact same pipeline as the STL engine. This makes the two file
-formats indistinguishable from the front-end's point of view and lets
-both benefit from the multiprocessing parallelism in the STL engine.
-
-If `cadquery` is available we use its tessellation (much higher quality
-than a naive triangulation). Otherwise we fall back to `OCP`'s
-`BRepMesh_IncrementalMesh` directly.
-"""
+"""Native STEP measurements; tessellation helpers are for display/export only."""
 
 from __future__ import annotations
 
 import logging
 import os
 import tempfile
-import time
 from typing import Callable, Optional
 
 import numpy as np
-
-from .stl_engine import analyze_stl_tube
 
 logger = logging.getLogger(__name__)
 
@@ -125,37 +112,16 @@ def analyze_stp_tube(
     progress_callback: Optional[Callable[[int, str], None]] = None,
     tessellation_tolerance: float = 0.3,
 ) -> dict:
-    t0 = time.monotonic()
+    # Keep tessellation_tolerance in the public signature for compatibility.
+    # It must not change CAD measurement results.
     try:
-        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    except OSError:
-        file_size_mb = -1.0
-    logger.info("analyze_stp_tube 开始: file=%s size=%.1fMB tol=%.3f",
-                file_path, file_size_mb, tessellation_tolerance)
-
-    _progress(progress_callback, 2, "读取 STP 文件...")
-    stl_path = _tessellate_step(file_path, tolerance=tessellation_tolerance)
-    logger.info("STP→STL tessellation 完成: stl=%s, +%.2fs",
-                bool(stl_path), time.monotonic() - t0)
-    if stl_path is None:
-        return {"error": "STP→STL 失败，请检查是否已安装 cadquery 或 OCP"}
-
-    try:
-        _progress(progress_callback, 8, "网格化完成，开始切割分析...")
-        result = analyze_stl_tube(
-            stl_path,
+        from .brep_engine import analyze_brep_tube
+        return analyze_brep_tube(
+            file_path,
             algorithm=algorithm,
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
         )
-        if "error" not in result:
-            result["tessellation_tolerance"] = tessellation_tolerance
-            result["source_format"] = "stp"
-        logger.info("analyze_stp_tube 完成: 总耗时 %.2fs error=%s",
-                    time.monotonic() - t0, result.get("error"))
-        return result
-    finally:
-        try:
-            os.remove(stl_path)
-        except OSError:
-            pass
+    except Exception as exc:
+        logger.exception("STP 原生截面分析失败: %s", file_path)
+        return {"error": f"STP 原生截面分析失败：{exc}"}

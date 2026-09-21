@@ -345,6 +345,7 @@ def upload():
                 'sections': analysis.get('sections', []),
                 'sections_full': analysis.get('sections_full', []),
                 'thickness_stats': analysis.get('wall_thickness_stats'),
+                'analysis_quality': analysis.get('analysis_quality'),
                 'bounding_box': analysis.get('bounding_box', []),
                 'mesh_source': mesh_source,
                 'mesh_data': mesh_data,
@@ -357,7 +358,7 @@ def upload():
                     'centerline_endpoint_length',
                     analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
                 ),
-                'volume': 0,
+                'volume': analysis.get('volume', 0),
             }
 
             # Bend detection from center_line_points
@@ -389,6 +390,8 @@ def upload():
                 if size:
                     entry['x_length'] = round(float(size[0]), 4)
                     entry['y_length'] = round(float(size[1]), 4)
+                if sf.get('position') is not None:
+                    entry.update(zip(('x', 'y', 'z'), sf['position']))
                 wt_data.append(entry)
             session_results['wall_thickness_data'] = wt_data
             session_results['centerline_perimeter_data'] = wt_data
@@ -516,6 +519,7 @@ def session_info():
         'sections': r.get('sections', []),
         'sections_full': r.get('sections_full', []),
         'thickness_stats': r.get('thickness_stats'),
+        'analysis_quality': r.get('analysis_quality'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
         'mesh_data': r.get('mesh_data'),
         'manual_segments': r.get('manual_segments'),
@@ -738,11 +742,32 @@ def thickness_data(session_id):
 
 @pp_bp.route('/stl-file/<session_id>', methods=['GET'])
 def serve_stl_file(session_id):
-    """Serve the STL file for 3D viewer."""
+    """Serve STL bytes, including for STEP sessions (never send STEP as STL)."""
     with _session_lock:
         sess = _pp_sessions.get(session_id)
     if not sess:
         return jsonify({'success': False, 'message': '会话不存在'}), 404
+
+    if sess.get('file_type') in ('stp', 'step'):
+        try:
+            import io
+            import trimesh
+            results = sess.get('results') or {}
+            mesh_data = results.get('mesh_data')
+            if not mesh_data:
+                from core.pp.step_analyzer import read_step
+                from core.pp.mesh_converter import shape_to_mesh
+                mesh_data = shape_to_mesh(read_step(sess['file_path']))
+                results['mesh_data'] = mesh_data
+            mesh = trimesh.Trimesh(
+                vertices=np.asarray(mesh_data['vertices']).reshape(-1, 3),
+                faces=np.asarray(mesh_data['faces']).reshape(-1, 3), process=False,
+            )
+            return send_file(io.BytesIO(mesh.export(file_type='stl')), mimetype='model/stl',
+                             download_name='preview.stl')
+        except Exception as exc:
+            logger.exception('STP 预览网格生成失败')
+            return jsonify({'success': False, 'message': f'STP 预览失败：{exc}'}), 500
     
     file_path = sess.get('file_path', '')
     if not file_path or not os.path.exists(file_path):
@@ -773,6 +798,11 @@ def viz_3d():
 
 # ─────────────────────────── Apply to optimization ───────────────────────────
 
+def _measurement_blocks_optimization(results):
+    quality = results.get('analysis_quality') or {}
+    return bool(quality.get('review_station_count') or quality.get('rejected_sections'))
+
+
 @pp_bp.route('/apply-to-optimization', methods=['POST'])
 def apply_to_optimization():
     """Mark session ready for TAB2. Requires an explicit non-empty formline choice."""
@@ -784,6 +814,9 @@ def apply_to_optimization():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
+    quality = sess['results'].get('analysis_quality') or {}
+    if quality.get('review_station_count') or quality.get('rejected_sections'):
+        return jsonify({'success': False, 'message': '存在缺测或法向未通过校核的截面，请复核模型及截面数据后再用于工艺优化。'}), 400
     qa = sess['results'].get('qa')
     if not qa:
         try:
@@ -934,6 +967,8 @@ def tubes_load():
             except Exception as _mig_err:
                 logger.warning("tubes_load: 旧记录端到端长度迁移失败，沿用原 actual_z_length (err=%s)", _mig_err)
 
+        quality = results.get('analysis_quality') or {}
+        ready_for_tab2 = not (quality.get('review_station_count') or quality.get('rejected_sections'))
         session_id = f"db_{tube_id}"
         with _session_lock:
             _pp_sessions[session_id] = {
@@ -947,7 +982,7 @@ def tubes_load():
                     'done': True, 'error': None,
                 },
                 'results': results,
-                'ready_for_tab2': True,
+                'ready_for_tab2': ready_for_tab2,
                 'tube_id': int(tube_id),
             }
 
@@ -975,7 +1010,7 @@ def tubes_load():
             'actual_z_length': results.get('actual_z_length', 0),
             'centerline_endpoint_length': results.get('centerline_endpoint_length', results.get('actual_z_length', 0)),
             'sections_count': len(results.get('sections_full') or []),
-            'ready_for_tab2': True,
+            'ready_for_tab2': ready_for_tab2,
         })
     except Exception as e:
         logger.error(f"PP tubes_load error: {e}", exc_info=True)
@@ -1096,21 +1131,9 @@ def tubes_save():
                         xs.append(s)
                         ps.append(per)
 
-                    if xs and ps:
-                        per_by_s = {round(x, 6): p for x, p in zip(xs, ps)}
-                        upgraded_sections = []
-                        for sf in sec_full:
-                            sf2 = dict(sf)
-                            cl = sf2.get('cumulative_length')
-                            try:
-                                key = round(float(cl), 6)
-                            except (TypeError, ValueError):
-                                key = None
-                            if key in per_by_s:
-                                sf2['perimeter'] = per_by_s[key]
-                            upgraded_sections.append(sf2)
-                        results['sections_full'] = upgraded_sections
-                for sf in results.get('sections_full') or []:
+                    # The confirmed process curve must not overwrite the
+                    # measured section perimeter/geometry used by RFM shaping.
+                for sf in ([] if xs else results.get('sections_full') or []):
                     cl = sf.get('cumulative_length')
                     per = sf.get('perimeter')
                     if cl is None or per is None:
@@ -1123,8 +1146,9 @@ def tubes_save():
 
                 wt_records = []
                 if xs and ps:
-                    x_arr = np.asarray(xs, dtype=float)
-                    p_arr = np.asarray(ps, dtype=float)
+                    order = np.argsort(xs)
+                    x_arr = np.asarray(xs, dtype=float)[order]
+                    p_arr = np.asarray(ps, dtype=float)[order]
                     for pt in final_curve:
                         try:
                             s = float(pt.get('s', 0))
@@ -1153,6 +1177,10 @@ def tubes_save():
                         })
 
                 if wt_records:
+                    # Keep the latest QA key-section dimensions when wall
+                    # thickness confirmation rebuilds the process rows.
+                    from core.pp.profile_qa.key_section import records_with_section_sizes
+                    wt_records = records_with_section_sizes(wt_records, results.get('sections_full'))
                     results['wall_thickness_data'] = wt_records
                     results['centerline_perimeter_data'] = wt_records
             sess['results'] = results
@@ -1461,6 +1489,9 @@ def apply_to_tab3():
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
 
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
+
     sess['ready_for_tab3'] = True
     return jsonify({'success': True, 'message': '已解锁工艺参数优化'})
 
@@ -1549,6 +1580,9 @@ def run_optimize():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析会话不存在'}), 400
+
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
 
     results = sess['results']
 
@@ -1702,6 +1736,9 @@ def optimize_recalc():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析会话不存在'}), 400
+
+    if _measurement_blocks_optimization(sess['results']):
+        return jsonify({'success': False, 'message': '存在缺测或未通过校核的截面，不能用于自动工艺优化。'}), 400
 
     results = sess['results']
     derived_segments = _build_segments_for_optimization(results)
@@ -2657,5 +2694,3 @@ def design_delete():
         return jsonify({'success': False, 'message': '未提供要删除的 ids'}), 400
     count = delete_pp_designs(ids)
     return jsonify({'success': True, 'deleted': count})
-
-

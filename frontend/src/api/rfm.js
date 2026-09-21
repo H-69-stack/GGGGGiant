@@ -21,12 +21,7 @@ export const rfmApi = {
     return api.post('/api/rfm/generate', { session_id: sessionId }, { timeout: 300000 })
   },
 
-  /**
-   * Generate inner mold (shaping only).
-   * 内径模型对长管件做 1mm 切片 + 192 角点重采样 + 多重平滑 + Taubin，
-   * 大网格上仍可能跑 1~2 分钟，单独把 timeout 放宽到 5 分钟，避免在
-   * 默认 120s 上误判为失败。STEP 已改为下载时再算。
-   */
+  /** Build measured inner contours as a CAD solid and persist both STEP and preview. */
   generateInner(sessionId) {
     return api.post('/api/rfm/generate-inner', { session_id: sessionId }, { timeout: 300000 })
   },

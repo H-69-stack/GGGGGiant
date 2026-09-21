@@ -110,6 +110,16 @@ def load_design():
     if not design:
         return jsonify({'success': False, 'message': '设计不存在'}), 404
 
+    if design.get('source_tube_id'):
+        from core.pp.thickness_db import get_full_analysis
+        from api.rfm import check_measurement_quality
+        source = get_full_analysis(int(design['source_tube_id']))
+        if source:
+            try:
+                check_measurement_quality(source.get('results') or {})
+            except ValueError as exc:
+                return jsonify(success=False, message=str(exc)), 400
+
     params_table = _tp_params_from_design(design)
     params = {row['参数']: row['值'] for row in params_table}
 
@@ -126,6 +136,13 @@ def load_design():
                 results = tube_record['results']
                 mesh_data = results.get('mesh_data')
                 stl_path = tube_record.get('source_file_path', '')
+                if (not mesh_data and stl_path and os.path.exists(stl_path)
+                        and os.path.splitext(stl_path)[1].lower() in ('.stp', '.step')):
+                    # Native STEP records need CAD tessellation for this legacy
+                    # optional viewer; STLAnalyzer cannot directly read STEP.
+                    from core.pp.step_analyzer import read_step
+                    from core.pp.mesh_converter import shape_to_mesh
+                    mesh_data = shape_to_mesh(read_step(stl_path), tolerance=.3)
                 if mesh_data and mesh_data.get('vertices'):
                     from core.pp.verify.stl_analyzer import STLAnalyzer
                     analyzer = STLAnalyzer(subdivision_level=2)
@@ -430,25 +447,34 @@ def generate_mold():
     T_D_diam = data.get('T_D_diam')   # large-end inner diameter (mm)
     D_diam = data.get('D_diam')       # small-end inner diameter (mm)
 
-    if not session_id:
-        session_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
 
     try:
-        from core.tp.mold_generator import TPMoldProcessor
+        if data.get('design_id'):
+            from core.pp.thickness_db import get_full_analysis
+            from api.rfm import check_measurement_quality
+            design = get_design(int(data['design_id']))
+            if not design or not design.get('source_tube_id'):
+                raise ValueError('工艺设计缺少来源管件')
+            source = get_full_analysis(int(design['source_tube_id']))
+            if not source:
+                raise ValueError('来源管件不存在')
+            check_measurement_quality(source.get('results') or {})
+        from core.tp.mold_generator import TPMoldProcessor, select_tp_segment
+        import numpy as np
 
         if centerline_perimeter_data and len(centerline_perimeter_data) > 0:
             perimeter_data = centerline_perimeter_data
         elif profile_data and len(profile_data) > 0:
             perimeter_data = [
-                {'中心线长度(mm)': float(row['X']), '外径周长(mm)': float(row['Y']) * 3.14159}
+                {'中心线长度(mm)': float(row['X']), '外径周长(mm)': float(row['Y']) * np.pi}
                 for row in profile_data
-                if row.get('X') and row.get('Y')
+                if row.get('X') is not None and row.get('Y') is not None
             ]
         else:
             return jsonify({'success': False, 'message': '无外径周长数据'}), 400
 
         proc = TPMoldProcessor()
-        proc.set_profile_data(perimeter_data)
 
         # Determine T_L, T_D, T_d
         if T_D_length is not None and D_length is not None:
@@ -460,7 +486,7 @@ def generate_mold():
             else:
                 return jsonify({'success': False, 'message': '无法确定TP段长度'}), 400
 
-        if T_D_diam is not None and T_D_diam > 0:
+        if T_D_diam is not None and float(T_D_diam) > 0:
             large_id = float(T_D_diam)
         elif T_D_length is not None and perimeter_data:
             import numpy as np
@@ -471,7 +497,7 @@ def generate_mold():
         else:
             return jsonify({'success': False, 'message': '无法确定大端内径'}), 400
 
-        if D_diam is not None and D_diam > 0:
+        if D_diam is not None and float(D_diam) > 0:
             small_id = float(D_diam)
         elif D_length is not None and perimeter_data:
             import numpy as np
@@ -482,6 +508,13 @@ def generate_mold():
         else:
             return jsonify({'success': False, 'message': '无法确定小端内径'}), 400
 
+        if centerline_perimeter_data:
+            if T_D_length is None or D_length is None:
+                raise ValueError('使用管件周长数据时必须提供 TP 段的两个站位')
+            perimeter_data = select_tp_segment(perimeter_data, T_D_length, D_length, large_id, small_id)
+        # Profile-only requests already contain the selected drawing profile;
+        # its station origin (usually 9 mm) is normalized by the processor.
+        proc.set_profile_data(perimeter_data)
         proc.set_tp_params(T_L=T_L, T_D=large_id, T_d=small_id)
 
         mesh = proc.generate_model()
@@ -517,6 +550,8 @@ def generate_mold():
             'stl_download_url': f'/api/tp/download-mold/{session_id}?format=stl',
         })
 
+    except ValueError as e:
+        return jsonify({'success': False, 'message': str(e)}), 400
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({'success': False, 'message': f'生成失败: {e}'}), 500

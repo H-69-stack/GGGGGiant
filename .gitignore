@@ -20,6 +20,7 @@ dist-python/
 
 # ─── Virtual environments ────────────────────────────────
 .venv/
+.venv-stp-validation/
 venv/
 env/
 .env
@@ -90,3 +91,16 @@ giant_tube.pid
 *.bak
 # 临时查询/导出文件
 /query
+/reports/stp_validation_20260921/ui_runtime/
+/reports/stp_validation_20260921/experiments/
+/reports/mold_validation_20260921/ui_runtime/
+/reports/mold_validation_20260921/*.step
+/reports/mold_validation_20260921/*.stl
+/reports/merge_validation_20260921/measured/
+/reports/merge_validation_20260921/runtime/
+/reports/merge_validation_20260921/test_runtime/
+/reports/merge_validation_20260921/models/
+/reports/merge_validation_20260921/tests_first.txt
+/reports/merge_validation_20260921/tests.txt
+/reports/merge_validation_20260921/premerge_untracked/
+/reports/merge_validation_20260921/reread_final/

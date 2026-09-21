@@ -43,7 +43,9 @@
       element-loading-background="rgba(255,255,255,0.85)"
     >
       <template #header><span>操作参数</span></template>
+      <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
       <slot :config="config" />
+      <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
         <el-button type="primary" @click="handleGenerate" :loading="generating">
           生成模型
@@ -57,22 +59,30 @@
     <!-- Result -->
     <el-card v-if="sessionReady" class="section-card">
       <template #header><span>生成结果</span></template>
+      <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
+      <p v-if="resultInfo.mold_info">模体 XYZ：{{ resultInfo.mold_info.size_xyz_mm.map(v => v.toFixed(1)).join(' × ') }} mm；最小单侧余量：{{ resultInfo.mold_info.minimum_margin_mm.toFixed(2) }} mm。</p>
+      <p v-if="resultInfo.section_summary">截面来源：{{ resultInfo.section_summary.source }}；原始站位：{{ resultInfo.section_summary.stations }} 个。</p>
+      <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
       <el-descriptions :column="2" border size="small" style="margin-bottom:12px">
         <el-descriptions-item label="顶点数">{{ resultInfo.vertices?.toLocaleString() }}</el-descriptions-item>
         <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
       </el-descriptions>
 
       <!-- 3D Preview — operations with paired models use two viewers -->
-      <div v-if="props.operation === 'shaping'">
+      <div v-if="resultInfo.model_kind === 'mold'" class="viewer-wrap">
+        <el-switch v-model="cutaway" active-text="剖开查看内部（仅影响预览）" />
+        <StlViewer :key="previewKey" :url="previewUrl" :cutaway="cutaway" height="440" />
+      </div>
+      <div v-else-if="props.operation === 'shaping'">
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
           <el-tab-pane label="外径形腔" name="outer">
             <div class="viewer-wrap">
-              <StlViewer ref="outerViewerRef" :key="outerPreviewKey" :url="outerPreviewUrl" height="380" />
+              <StlViewer v-if="activePreviewTab === 'outer'" ref="outerViewerRef" :key="outerPreviewKey" :url="outerPreviewUrl" height="380" />
             </div>
           </el-tab-pane>
           <el-tab-pane label="实心内径" name="inner">
             <div class="viewer-wrap">
-              <StlViewer ref="innerViewerRef" :key="innerPreviewKey" :url="innerPreviewUrl" height="380" />
+              <StlViewer v-if="activePreviewTab === 'inner' && hasInnerMold" ref="innerViewerRef" :key="innerPreviewKey" :url="innerPreviewUrl" height="380" />
             </div>
           </el-tab-pane>
         </el-tabs>
@@ -81,12 +91,12 @@
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
           <el-tab-pane label="扩口芯轴" name="mandrel">
             <div class="viewer-wrap">
-              <StlViewer ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
+              <StlViewer v-if="activePreviewTab === 'mandrel'" ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
             </div>
           </el-tab-pane>
           <el-tab-pane label="扩口腔体" name="cavity">
             <div class="viewer-wrap">
-              <StlViewer ref="cavityViewerRef" :key="cavityPreviewKey" :url="cavityPreviewUrl" height="380" />
+              <StlViewer v-if="activePreviewTab === 'cavity' && hasCavityModel" ref="cavityViewerRef" :key="cavityPreviewKey" :url="cavityPreviewUrl" height="380" />
             </div>
           </el-tab-pane>
         </el-tabs>
@@ -95,7 +105,7 @@
         <StlViewer ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
       </div>
 
-      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
+      <div v-if="!configChanged" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
         <el-button type="warning" @click="handleDownload">{{ primaryDownloadText }}</el-button>
         <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载实心内径STEP</el-button>
@@ -111,6 +121,7 @@ import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
 import StlViewer from '@/components/StlViewer.vue'
+import MoldOutputOptions from '@/components/rfm/MoldOutputOptions.vue'
 import { saveBlob } from '@/utils/download'
 
 const props = defineProps({
@@ -128,6 +139,7 @@ const sessionReady = ref(false)
 const hasInnerMold = ref(false)
 const hasCavityModel = ref(false)
 const resultInfo = ref({ vertices: 0, faces: 0 })
+const analysisWarnings = ref('')
 const previewKey = ref(0)
 const outerPreviewKey = ref(0)
 const innerPreviewKey = ref(0)
@@ -142,42 +154,51 @@ const viewerRef = ref(null)
 const outerViewerRef = ref(null)
 const innerViewerRef = ref(null)
 const cavityViewerRef = ref(null)
-const config = reactive({})
-const _configInitialized = ref(false)
+const config = reactive({ mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
+const cutaway = ref(true)
+const generatedConfig = ref('')
+const configChanged = computed(() => generatedConfig.value !== JSON.stringify(config))
 
 const primaryDownloadText = computed(() => {
+  if (resultInfo.value.model_kind === 'mold') return '下载反切模具 STEP'
   if (props.operation === 'belling') return '下载扩口芯轴STEP'
   if (props.operation === 'shaping') return '下载外径形腔STEP'
   return '下载STEP'
 })
 
 watch(
-  () => rfmStore.designParams,
-  (params) => {
-    if (!params || Object.keys(params).length === 0) return
-    // Only reset config on first load; don't reset if user already modified it
-    if (_configInitialized.value) return
-    _configInitialized.value = true
+  () => rfmStore.designRecord?.id,
+  () => {
+    if (!rfmStore.hasSession) return
+    sessionReady.value = false
+    analysisWarnings.value = ''
+    for (const key of Object.keys(config)) delete config[key]
+    Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
     if (props.operation === 'belling') {
       config.belling_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
-      config.resample_step_mm = 1.0
-      config.revolve_segments = 128
     } else if (props.operation === 'flattening') {
       config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.flattening_allowance = 0
-      config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 0
+      config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : undefined
       config.transition_length = 150.0
       config.num_sections = 200
-      config.section_points = 96
-      config.loft_axial_subdiv = 2
     } else if (props.operation === 'bending') {
       config.num_sections = 152
-      config.section_points = 96
-      config.loft_axial_subdiv = 2
       config.flattening_executed = false
+      config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
+      config.transition_length = 150
+      config.flattening_allowance = 0
+      const previous = rfmStore.processConfigs.flattening
+      if (previous) {
+        for (const key of ['ellipse_x', 'ellipse_y', 'flattening_length', 'transition_length', 'flattening_allowance', 'total_length', 'num_sections']) {
+          if (previous[key] !== undefined) config[key] = previous[key]
+        }
+        config.flattening_executed = true
+      }
     }
+    Object.assign(config, rfmStore.processConfigs[props.operation] || {})
   },
   { immediate: true }
 )
@@ -200,8 +221,12 @@ async function handleGenerate() {
       return
     }
     const sid = initRes.data.session_id
+    analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
     generatingStage.value = '正在应用操作参数…'
-    await rfmApi.process(sid, { ...config })
+    const effectiveConfig = { ...initRes.data.config, ...config }
+    if (!effectiveConfig.total_length) effectiveConfig.total_length = initRes.data.config.total_length
+    const processRes = await rfmApi.process(sid, effectiveConfig)
+    if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
     generatingStage.value = '正在生成模型（复杂管件可能需要数分钟，请勿关闭页面）…'
     const genRes = await rfmApi.generate(sid)
@@ -213,10 +238,18 @@ async function handleGenerate() {
     resultInfo.value = {
       vertices: genRes.data.vertices,
       faces: genRes.data.faces,
+      model_kind: genRes.data.model_kind,
+      mold_info: genRes.data.mold_info,
+      section_summary: genRes.data.section_summary,
     }
     rfmSessionId.value = sid
 
-    if (props.operation === 'shaping') {
+    if (genRes.data.model_kind === 'mold') {
+      previewUrl.value = rfmApi.previewUrl(sid, Date.now())
+      previewKey.value++
+      const sizes = genRes.data.mold_info.size_xyz_mm
+      for (const [i, axis] of ['x', 'y', 'z'].entries()) config['mold_size_' + axis] = sizes[i]
+    } else if (props.operation === 'shaping') {
       activePreviewTab.value = 'outer'
       const outerCacheKey = Date.now()
       outerPreviewUrl.value = rfmApi.previewUrl(sid, outerCacheKey)
@@ -266,8 +299,10 @@ async function handleGenerate() {
     }
 
     sessionReady.value = true
+    rfmStore.rememberProcessConfig(props.operation, effectiveConfig)
+    generatedConfig.value = JSON.stringify(config)
     emit('generated')
-    ElMessage.success('模型生成成功')
+    ElMessage.success(genRes.data.model_kind === 'mold' ? '反切模具生成成功' : '模型生成成功')
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '生成失败')
   } finally {
@@ -298,7 +333,7 @@ async function handleDownload() {
   if (!rfmSessionId.value) return
   try {
     const res = await rfmApi.download(rfmSessionId.value)
-    const name = props.operation === 'belling'
+    const name = resultInfo.value.model_kind === 'mold' ? '反切模具.step' : props.operation === 'belling'
       ? '扩口芯轴.step'
       : props.operation === 'shaping'
         ? '外径形腔.step'
