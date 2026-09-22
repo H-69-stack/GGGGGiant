@@ -275,32 +275,27 @@ def trim_and_extrapolate_centerline(
     positions: np.ndarray,
     trim: int = 10,
     n_fit: int = 5,
+    stations: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Discard the first/last `trim` centerline points and replace them with
-    straight segments that still reach the original endpoints.
+    """Replace endpoint XYZ using interior linear trends at unchanged stations.
 
-    The interior ``core`` region is kept for denoising; head/tail are linearly
-    interpolated so the polyline still starts/ends at the original positions.
-    This prevents the arc length from being shortened after end trimming.
-
-    ``positions`` is (N, 3).
+    Unreliable original endpoint coordinates must not anchor the new line.
+    The number of points and the caller's station/length array are unchanged.
     """
     n = len(positions)
     if n <= trim * 2 + n_fit + 2:
         return positions
 
-    core = positions[trim: n - trim]
-    if len(core) < n_fit + 2:
-        return positions
-
-    orig_start = positions[0]
-    orig_end = positions[-1]
-
-    # Anchor endpoints at the original slice extents; only the interior
-    # transition into ``core`` is smoothed with a straight segment.
-    head_points = np.linspace(orig_start, core[0], trim + 1, endpoint=False)
-    tail_points = np.linspace(core[-1], orig_end, trim + 1, endpoint=True)[1:]
-    return np.vstack([head_points, core, tail_points])
+    out = np.array(positions, dtype=float, copy=True)
+    s = np.arange(n, dtype=float) if stations is None else np.asarray(stations, float)
+    if len(s) != n or not np.all(np.diff(s) > 0):
+        raise ValueError('中心线站位必须严格递增且与中心点一一对应')
+    for anchor, fit_indices, targets in ((trim, np.arange(trim,trim+n_fit),np.arange(trim)),
+                                       (n-trim-1,np.arange(n-trim-n_fit,n-trim),np.arange(n-trim,n))):
+        x = s[fit_indices]-s[anchor]
+        slope = np.tensordot(x, out[fit_indices]-out[anchor], axes=1)/float(x@x)
+        out[targets] = out[anchor]+(s[targets]-s[anchor])[:,None]*slope
+    return out
 
 
 def smooth_centerline_savgol(points: np.ndarray, window: int = 11, poly: int = 3) -> np.ndarray:

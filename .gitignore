@@ -104,3 +104,6 @@ giant_tube.pid
 /reports/merge_validation_20260921/tests.txt
 /reports/merge_validation_20260921/premerge_untracked/
 /reports/merge_validation_20260921/reread_final/
+/reports/endpoint_validation_20260922/measured/
+/reports/endpoint_validation_20260922/runtime/
+/reports/endpoint_validation_20260922/models/

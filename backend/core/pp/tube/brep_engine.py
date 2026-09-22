@@ -137,6 +137,8 @@ def recover_missing_sections(shape, sections):
                     sec = section_shape(shape, p, n, deflection=.0005)
                     if sec["valid"]:
                         value = section_record(sec, p)
+                        if 'cumulative_length' in previous and 'cumulative_length' in row:
+                            value['cumulative_length'] = float((1-ratio)*previous['cumulative_length']+ratio*row['cumulative_length'])
                         value["recovered_station"] = True
                         rows.append(value)
                         recovered += 1
@@ -146,7 +148,7 @@ def recover_missing_sections(shape, sections):
     return rows, failed, recovered
 
 
-def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None):
+def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None, end_treatment=None):
     started = time.monotonic()
     _progress(progress_callback, 2, "读取 STP 原生曲面...")
     shape = read_shape(file_path)
@@ -189,8 +191,8 @@ def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_
                           f"中心线法向校正 {iteration + 1}/3：{i + 1}/{len(grid)}")
         spline, ts = _fit(np.asarray(refined), axis, origin)
         iteration_shift.append(float(max(shifts)) if shifts else None)
-    # Refine the measured boundary to 0.25 mm; do not fabricate partial end
-    # contours or silently extrapolate their perimeter/thickness.
+    # First measure complete rings; the final end-treatment stage explicitly
+    # restores missing end stations and labels their values as extrapolated.
     start, end = float(ts[0]), float(ts[-1])
     for side in (-1, 1):
         boundary = start if side < 0 else end
@@ -217,32 +219,45 @@ def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_
                              "position": predicted.tolist(), "normal": (normal / np.linalg.norm(normal)).tolist()})
             continue
         entry = section_record(sec, predicted)
+        entry['cumulative_length'] = float(stations[i])
         sections.append(entry)
         if i % 20 == 0:
             _progress(progress_callback, 56 + 42 * i / len(target_t), f"精确截面测量 {i + 1}/{len(target_t)}")
     if len(sections) < 4:
         raise ValueError("法向截面测量失败：有效截面不足")
     _progress(progress_callback, 98, "校核局部中心线法向与实际截面...")
+    original_rejected = rejected
     sections, rejected, recovered = recover_missing_sections(shape, sections)
+    for failure in original_rejected:
+        if min(np.linalg.norm(np.array(s['position'])-failure['position']) for s in sections) > .55:
+            if not any(np.linalg.norm(np.array(r['position'])-failure['position']) < .55 for r in rejected):
+                rejected.append(failure)
     normal_quality = verify_section_normals(sections)
-    trimmed_ends = trim_unreliable_ends(sections)
-    normal_quality, rejected, excluded_rejections = finalize_section_quality(sections, rejected, axis)
-    start = float((np.array(sections[0]['position']) - origin) @ axis)
-    end = float((np.array(sections[-1]['position']) - origin) @ axis)
-    normal_quality['max_normal_deviation_deg'] = max(s.get('normal_deviation_deg', 0) for s in sections)
-    normal_quality['p95_normal_deviation_deg'] = float(np.percentile([s.get('normal_deviation_deg', 0) for s in sections], 95))
+    for section in sections:
+        section['measurement_status'] = 'needs_review' if _section_needs_review(section) else 'measured'
+    from .end_treatment import complete_ends, planar_end_faces
+    planes = planar_end_faces(shape, axis)
+    if planes is None:
+        planes = [dict(point=(origin+t*axis).tolist(), normal=axis.tolist(), source='axial_support_plane') for t in (lo, hi)]
     if np.mean([s["perimeter"] for s in sections[-10:]]) > np.mean([s["perimeter"] for s in sections[:10]]) + 1e-5:
+        reference_last = sections[-1]['cumulative_length']
         sections.reverse()
+        planes.reverse()
         for s in sections:
+            s['cumulative_length'] = reference_last-s['cumulative_length']
             s["normal"] = (-np.array(s["normal"])).tolist()
             s["basis_v"] = (-np.array(s["basis_v"])).tolist()
             for key in ("outer_2d", "inner_2d"):
                 s[key] = [[x, -y] for x, y in s[key]]
+    sections, end_info = complete_ends(sections, planes, end_treatment)
     centerline = np.array([s["position"] for s in sections])
-    lengths = _arc(centerline)
-    for i, (s, length) in enumerate(zip(sections, lengths)):
-        s["cumulative_length"] = float(length)
-        s["index"] = i
+    lengths = np.array([s['cumulative_length'] for s in sections])
+    measured = [s for s in sections if s['measurement_status'] != 'extrapolated']
+    limits = sorted([np.dot(measured[0]['position'], axis), np.dot(measured[-1]['position'], axis)])
+    excluded_rejections = [r for r in rejected if not limits[0]-1e-6 <= np.dot(r['position'], axis) <= limits[1]+1e-6]
+    rejected = [r for r in rejected if limits[0]-1e-6 <= np.dot(r['position'], axis) <= limits[1]+1e-6]
+    normal_quality['max_normal_deviation_deg'] = max(s.get('normal_deviation_deg', 0) for s in measured)
+    normal_quality['p95_normal_deviation_deg'] = float(np.percentile([s.get('normal_deviation_deg', 0) for s in measured], 95))
     sparse = []
     for i in sparse_indices_by_arc_length(lengths, step_mm=sparse_step_mm):
         s = sections[i]
@@ -257,11 +272,9 @@ def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_
     bbox = Bnd_Box()
     BRepBndLib.AddOptimal_s(shape, bbox)
     wt = np.array([s["wall_thickness"] for s in sections])
-    residual = max(s["centroid_residual_mm"] for s in sections)
-    excluded = [max(0., start - lo), max(0., hi - end)]
-    warnings = []
-    if sum(excluded) > .5:
-        warnings.append(f"斜切/开口端部轴向共 {sum(excluded):.2f} mm 无完整双闭环，未外推测量值；中心线长度仅覆盖有效截面。")
+    residual = max(s["centroid_residual_mm"] for s in measured)
+    excluded = [e['trim_length_mm'] for e in end_info['ends']]
+    warnings = [f"两端舍弃并线性外推 {excluded[0]:.2f} / {excluded[1]:.2f} mm，补齐 {end_info['extrapolated_station_count']} 个站位；长度坐标保持完整，外推值已单独标记。"]
     if rejected:
         warnings.append(f"有效范围内 {len(rejected)} 个截面测量失败；保留缺测记录，不填造数值。")
     if residual > .2:
@@ -271,19 +284,22 @@ def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_
         warnings.append(f"{review_count} 个截面的法向或最薄壁位置需人工复核，不能直接用于工艺计算。")
     quality = {
         "engine": "native_brep_v1", "center_definition": "outer_area_centroid_of_normal_sections",
-        "post_trim_quality_version": 2,
+        "post_trim_quality_version": 3,
+        "end_treatment": end_info,
         "centroid_method": "CAD_intersection_contour_area_at_0.003mm_deflection",
         "thickness_definition": "section_plane_shortest_distance_outer_to_inner",
         "thickness_summary": "median_of_192_uniform_outer_arc_samples",
         "contour_deflection_mm": .003, "station_step_mm": 1.,
-        "excluded_axial_ends_mm": excluded, "axial_span_mm": hi - lo,
-        "coverage_ratio": (end - start) / (hi - lo), "rejected_sections": rejected,
+        "extrapolated_end_lengths_mm": excluded, "axial_span_mm": hi - lo,
+        "coverage_ratio": 1., "rejected_sections": rejected,
         "excluded_end_rejections": excluded_rejections,
         "recovered_stations": recovered,
         "rejection_counts": dict(Counter(s["reason"] for s in rejected)),
         "max_centroid_residual_mm": residual, "iteration_max_shift_mm": iteration_shift,
-        "warnings": warnings, "requires_review": bool(warnings),
-        "unreliable_end_stations_removed": len(trimmed_ends),
+        "warnings": warnings, "requires_review": bool(review_count or rejected),
+        "unreliable_end_stations_removed": 0,
+        "extrapolated_station_count": end_info['extrapolated_station_count'],
+        "geometric_centerline_length_mm": float(_arc(centerline)[-1]),
         "review_station_count": review_count,
         "elapsed_seconds": time.monotonic() - started,
         **normal_quality,

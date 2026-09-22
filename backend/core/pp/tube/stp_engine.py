@@ -111,6 +111,7 @@ def analyze_stp_tube(
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     tessellation_tolerance: float = 0.3,
+    end_treatment: Optional[dict] = None,
 ) -> dict:
     # Keep tessellation_tolerance in the public signature for compatibility.
     # It must not change CAD measurement results.
@@ -121,6 +122,7 @@ def analyze_stp_tube(
             algorithm=algorithm,
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
+            end_treatment=end_treatment,
         )
     except Exception as exc:
         logger.exception("STP 原生截面分析失败: %s", file_path)

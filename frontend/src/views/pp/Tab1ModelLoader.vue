@@ -41,6 +41,11 @@
       <!-- Advanced options -->
       <el-collapse style="margin-bottom: 12px">
         <el-collapse-item title="高级选项" name="advanced">
+          <el-form :inline="true">
+            <el-form-item label="起点舍弃(mm)"><el-input-number v-model="endTrimStart" :min="0" placeholder="自动识别" /></el-form-item>
+            <el-form-item label="终点舍弃(mm)"><el-input-number v-model="endTrimEnd" :min="0" placeholder="自动识别" /></el-form-item>
+          </el-form>
+          <p style="font-size:12px;color:#666">STP 两端舍弃后线性外推中心点、周长和壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</p>
           <el-button size="small" @click="handleClearCache">清除网格缓存</el-button>
         </el-collapse-item>
       </el-collapse>
@@ -128,7 +133,7 @@
 
       <el-alert v-if="analysisQuality" :type="analysisQuality.requires_review ? 'warning' : 'success'"
                 :closable="false" style="margin-bottom: 16px" title="STP 原生截面测量">
-        中心线为法向截面外轮廓的面积质心轨迹；壁厚为截面内外壁最短距离的周向中位数。
+        可靠区间采用法向截面外轮廓的面积质心与截面内壁厚中位数；端部外推值单独标记。
         非圆截面的周长等效直径为周长 ÷ π。
         <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
       </el-alert>
@@ -143,7 +148,7 @@
         </el-col>
         <el-col :span="6">
           <el-card shadow="hover">
-            <el-statistic :title="analysisQuality ? '有效测量段长度 (mm)' : '中心线长度 (mm)'" :value="centerlineLength" :precision="2" />
+            <el-statistic :title="analysisQuality?.end_treatment ? '完整长度坐标 (mm)' : analysisQuality ? '有效测量段长度（旧数据）(mm)' : '中心线长度 (mm)'" :value="centerlineLength" :precision="2" />
           </el-card>
         </el-col>
         <el-col :span="6">
@@ -332,6 +337,8 @@ const loadMode = ref('upload')
 
 // ── Upload mode state ──
 const algorithm = ref('A')
+const endTrimStart = ref(undefined)
+const endTrimEnd = ref(undefined)
 const selectedFile = ref(null)
 const analyzing = ref(false)
 const sessionId = ref('')
@@ -464,6 +471,7 @@ async function handleAnalyze() {
   const formData = new FormData()
   formData.append('file', selectedFile.value)
   formData.append('algorithm', algorithm.value)
+  formData.append('end_treatment', JSON.stringify({ start_trim_mm: endTrimStart.value ?? null, end_trim_mm: endTrimEnd.value ?? null }))
 
   try {
     const res = await ppApi.upload(formData)

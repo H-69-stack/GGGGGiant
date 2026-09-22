@@ -37,6 +37,7 @@ def analyze_tube(
     n_sections: int = 30,
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
+    end_treatment: Optional[dict] = None,
 ):
     """Dispatch to the correct engine.
 
@@ -67,6 +68,7 @@ def analyze_tube(
             algorithm=algorithm,
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
+            end_treatment=end_treatment,
         )
     return {"error": f"不支持的文件类型: {file_type}"}
 

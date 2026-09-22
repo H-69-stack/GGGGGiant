@@ -266,8 +266,14 @@ class BendingProcessor(FlatteningProcessor):
         cl = self.centerline
         if cl is None or len(cl) < 2 or not np.all(np.isfinite(cl)):
             raise ValueError('压弯缺少有效中心线，请重新读取管件')
-        arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cl, axis=0), axis=1))]
-        if np.any(np.diff(arc) < 1e-8):
+        if self.sections_full and len(self.sections_full) == len(cl):
+            arc = np.array([row['cumulative_length'] for row in self.sections_full], float)
+            arc -= arc[0]
+        else:
+            arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cl, axis=0), axis=1))]
+        if not np.all(np.isfinite(arc)) or np.any(np.diff(arc) < 1e-8):
+            raise ValueError('中心线站位必须有限且严格递增')
+        if np.any(np.linalg.norm(np.diff(cl,axis=0),axis=1) < 1e-8):
             raise ValueError('中心线存在重复点')
         if arc[-1] > s[-1]+max(.05, s[-1]*.001):
             raise ValueError('中心线长度超出工艺截面数据范围')
@@ -297,7 +303,7 @@ class ShapingProcessor(BaseProcessor):
         key = 'inner_2d' if inner else 'outer_2d'
         rings = []
         for sec in self.sections_full:
-            if sec.get('measurement_status', 'measured') not in ('ok', 'measured'):
+            if sec.get('measurement_status', 'measured') not in ('ok', 'measured', 'extrapolated'):
                 raise ValueError('截面存在待复核站位，不能自动生成成型模具')
             if not sec.get(key) or not sec.get('basis_u') or not sec.get('basis_v'):
                 raise ValueError('截面缺少局部轮廓或坐标基，请重新分析 STP')

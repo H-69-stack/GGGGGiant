@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT/'reports/merge_validation_20260921'
+OUT = Path(os.environ.get('GTAPP_VALIDATION_OUTPUT', ROOT/'reports/merge_validation_20260921'))
 RUNTIME = OUT/'runtime'
 os.environ['GTAPP_DATA_DIR'] = str(RUNTIME)
 sys.path.insert(0, str(ROOT/'backend'))
@@ -33,13 +33,26 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('case')
     parser.add_argument('--fixtures', type=Path, required=True)
+    parser.add_argument('--measured', type=Path, help='Explicit measured result JSON; records its provenance')
     args = parser.parse_args()
     RUNTIME.mkdir(parents=True, exist_ok=True)
     models = OUT/'models'
     models.mkdir(exist_ok=True)
-    raw = json.loads((OUT/'measured'/(args.case+'.json')).read_text(encoding='utf8'))
+    raw = json.loads((args.measured or OUT/'measured'/(args.case+'.json')).read_text(encoding='utf8'))
     record = {'case': args.case, 'source': raw['validation'],
               'quality': raw['analysis_quality'], 'operations': {}}
+    record['measurement_basis'] = raw.get('end_stage_validation_basis', 'full native STEP read')
+    if raw.get('end_stage_validation_basis'):
+        # End-only fixtures reuse old measurements; keep the old quality text
+        # separate so "ends were excluded" cannot describe the completed model.
+        previous_quality = record.pop('quality')
+        record['prior_measurement_quality'] = previous_quality
+        record['quality'] = {
+            'engine': previous_quality['engine'],
+            'end_treatment': previous_quality['end_treatment'],
+            'review_station_count': previous_quality['review_station_count'],
+            'rejected_sections': previous_quality.get('rejected_sections', []),
+        }
     stp = args.fixtures/raw['validation']['file']
     assert hashlib.sha256(stp.read_bytes()).hexdigest() == raw['validation']['sha256']
     preview = shape_to_mesh(read_shape(stp), tolerance=.12, angular_tolerance=.2)

@@ -50,6 +50,12 @@
             </label>
           </div>
 
+          <div class="row-2">
+            <label class="label-group">起点舍弃(mm)<input type="number" v-model.number="endTrimStart" min="0" step="1" placeholder="自动识别"></label>
+            <label class="label-group">终点舍弃(mm)<input type="number" v-model.number="endTrimEnd" min="0" step="1" placeholder="自动识别"></label>
+          </div>
+          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">STP 端部舍弃后线性外推中心点、周长和壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</div>
+
           <button class="analyze-btn" :disabled="!selectedFile || analyzing" @click="handleAnalyze">
             {{ analyzing ? '分析中...' : '开始分析' }}
           </button>
@@ -112,14 +118,14 @@
       </div>
 
       <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" style="flex-shrink: 0">
-        中心线为法向截面外轮廓面积质心轨迹；壁厚为截面内最短距离的周向中位数。
+        可靠区间采用法向截面外轮廓面积质心与截面内壁厚中位数；端部标记为线性外推值。
         <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
       </el-alert>
       <!-- Metrics -->
       <div class="metrics" v-if="infoReady">
         <div class="stats-card">
           <h3>中心线</h3>
-          <div class="metric-row"><span class="metric-label">{{ analysisQuality ? '有效测量长' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
           <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}</span></div>
         </div>
         <div class="stats-card">
@@ -148,7 +154,7 @@
         <div class="table-scroll">
           <table class="data-table">
             <thead>
-              <tr><th>序号</th><th>累计长度<br>(mm)</th><th>周长(mm)</th><th>壁厚(mm)</th></tr>
+              <tr><th>序号</th><th>累计长度<br>(mm)</th><th>周长(mm)</th><th>壁厚(mm)</th><th>来源</th></tr>
             </thead>
             <tbody>
               <tr
@@ -163,6 +169,7 @@
                 <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
                 <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
                 <td>{{ sec.wall_thickness?.toFixed(3) ?? '-' }}</td>
+                <td :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : '' }">{{ sec.measurement_status === 'extrapolated' ? '外推' : sec.measurement_status === 'needs_review' ? '待复核' : '测量' }}</td>
               </tr>
             </tbody>
           </table>
@@ -190,6 +197,7 @@
           </label>
           <span class="legend">
             <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
+            <span v-if="analysisQuality?.end_treatment"><i class="swatch" style="background:#ed901a"></i>端部线性外推</span>
             <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
           </span>
           <span class="viewport-scroll-hint">滚轮上滑页面，Ctrl+滚轮缩放模型</span>
@@ -561,6 +569,8 @@ const qaShowRaw = ref(true)
 const qaShowPreview = ref(false)
 const loadMode = ref('upload')
 const algorithm = ref('A')
+const endTrimStart = ref('')
+const endTrimEnd = ref('')
 const subdivisionLevel = ref(2)
 const sampleInterval = ref(1.0)
 const selectedFile = ref(null)
@@ -1422,6 +1432,16 @@ function displayCenterLine(points) {
   const lineMat = new THREE.LineBasicMaterial({ color: 0x1478ff, depthTest: false })
   const line = new THREE.Line(g, lineMat)
   centerObj.add(line)
+  if (sectionsFull.value.length === points.length) {
+    for (const side of ['start', 'end']) {
+      const indices = sectionsFull.value.map((sec, i) => sec.extrapolation_side === side ? i : -1).filter(i => i >= 0)
+      if (!indices.length) continue
+      const a = Math.max(0, indices[0] - 1), b = Math.min(points.length - 1, indices[indices.length - 1] + 1)
+      const eg = new THREE.BufferGeometry().setFromPoints(points.slice(a, b + 1).map(p => new THREE.Vector3(...p)))
+      const el = new THREE.Line(eg, new THREE.LineBasicMaterial({ color: 0xed901a, depthTest: false, linewidth: 3 }))
+      centerObj.add(el)
+    }
+  }
 
   const ptsMat = new THREE.PointsMaterial({ color: 0x1478ff, size: 2, sizeAttenuation: false, depthTest: false })
   centerObj.add(new THREE.Points(g.clone(), ptsMat))
@@ -1699,6 +1719,7 @@ async function handleAnalyze() {
   const formData = new FormData()
   formData.append('file', selectedFile.value)
   formData.append('algorithm', algorithm.value)
+  formData.append('end_treatment', JSON.stringify({ start_trim_mm: endTrimStart.value, end_trim_mm: endTrimEnd.value }))
   formData.append('subdivision_level', subdivisionLevel.value)
   formData.append('sample_interval', sampleInterval.value)
 

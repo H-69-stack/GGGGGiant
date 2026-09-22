@@ -1,0 +1,632 @@
+[
+  {
+    "case": "24TK_1324-1",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "e5be105c88018a21b79a3b6e29a305d4c9e16362c2034f2e2d83ddc3a15e26bf",
+    "old_trimmed_length_mm": 746.0046826049254,
+    "full_station_length_mm": 757.3167550458321,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 757.3167550458321,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 11.017963659968277,
+          "anchor_station_mm": 11.017963659968277,
+          "boundary": {
+            "point": [
+              756.245598544404,
+              6.735814212461569,
+              -8.924941239505721e-07
+            ],
+            "normal": [
+              -0.9999603358049896,
+              -0.008906560322172382,
+              1.1801175776855675e-09
+            ],
+            "source": "axial_support_plane"
+          },
+          "perimeter_slope": -1.089255157358049,
+          "wall_slope": 0.0005287963201889887,
+          "position_slope": [
+            -0.9781448688211725,
+            -0.20788029724052515,
+            -9.424764748380252e-08
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.2941087809384726,
+          "anchor_station_mm": 757.0226462648936,
+          "boundary": {
+            "point": [
+              -0.2634194399024701,
+              -0.0023462541938080997,
+              3.108782420682098e-10
+            ],
+            "normal": [
+              -0.9999603358049896,
+              -0.008906560322172382,
+              1.1801175776855675e-09
+            ],
+            "source": "axial_support_plane"
+          },
+          "perimeter_slope": 0.0012118944040156385,
+          "wall_slope": -1.673754929747869e-14,
+          "position_slope": [
+            -0.9999999999999503,
+            -6.17938107623572e-07,
+            -2.8557382520599045e-09
+          ]
+        }
+      ],
+      "extrapolated_station_count": 13,
+      "measured_interval_mm": [
+        11.017963659968277,
+        757.0226462648936
+      ],
+      "reference_offset_mm": 11.017963659968277,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 760,
+    "endpoint_plane_error_mm": [
+      2.3096622582510133e-14,
+      6.870473454364914e-17
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 0,
+    "endpoint_values": [
+      {
+        "position": [
+          756.2574463886043,
+          5.405629063916079,
+          1.4069561944698792e-06
+        ],
+        "perimeter": 227.1139566201948,
+        "wall_thickness": 2.019771225649563,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          -0.23205090993261887,
+          -3.524164400338583,
+          1.2474151837385545e-06
+        ],
+        "perimeter": 177.40188542813044,
+        "wall_thickness": 1.9999342937282076,
+        "cumulative_length": 757.3167550458321
+      }
+    ]
+  },
+  {
+    "case": "24TK_1324-2",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "9ad08630d1fa4b056f5ffb3eb476cec51dc78b184629964276c8c94c8b17bebf",
+    "old_trimmed_length_mm": 752.0097702304479,
+    "full_station_length_mm": 767.6408471504492,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 767.6408471504492,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 15.46243860933474,
+          "anchor_station_mm": 15.46243860933474,
+          "boundary": {
+            "point": [
+              720.0,
+              61.50874769787885,
+              -0.0002996410485087083
+            ],
+            "normal": [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -1.085682108232273,
+          "wall_slope": 4.420301239200887e-05,
+          "position_slope": [
+            -0.9699888438053165,
+            -0.24314941366740483,
+            -3.9520028956721327e-07
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.16863831066655166,
+          "anchor_station_mm": 767.4722088397826,
+          "boundary": {
+            "point": [
+              -44.99999999999999,
+              32.36259444440883,
+              -0.010564141771550073
+            ],
+            "normal": [
+              -1.0,
+              -1.42343238744617e-16,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -3.873981020848286e-05,
+          "wall_slope": -1.673547338735638e-07,
+          "position_slope": [
+            -0.9999999999807447,
+            -5.509519195912078e-06,
+            -2.9458485352615284e-06
+          ]
+        }
+      ],
+      "extrapolated_station_count": 17,
+      "measured_interval_mm": [
+        15.46243860933474,
+        767.4722088397826
+      ],
+      "reference_offset_mm": 15.46243860933474,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 770,
+    "endpoint_plane_error_mm": [
+      0.0,
+      1.382634522669416e-18
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 11,
+    "endpoint_values": [
+      {
+        "position": [
+          720.0,
+          56.517969046317226,
+          8.62377856088263e-06
+        ],
+        "perimeter": 313.1619355570609,
+        "wall_thickness": 2.5020722511342055,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          -44.99999999999999,
+          32.35288106051463,
+          -0.00015754249165482188
+        ],
+        "perimeter": 198.6096828880463,
+        "wall_thickness": 2.500042443657661,
+        "cumulative_length": 767.6408471504492
+      }
+    ]
+  },
+  {
+    "case": "24TK_1324-31",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "c0f341228b702b72432c77475431b2e6b403e42944b67484b8bf9475981d712d",
+    "old_trimmed_length_mm": 610.6640513176507,
+    "full_station_length_mm": 611.0363363106784,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 611.0363363106784,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 0.18539659075792508,
+          "anchor_station_mm": 0.18539659075792508,
+          "boundary": {
+            "point": [
+              585.0,
+              29.624340197911213,
+              -0.004081024378370779
+            ],
+            "normal": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -0.07878663131721605,
+          "wall_slope": -3.8720718786207265e-06,
+          "position_slope": [
+            -0.9999999247004396,
+            -0.00038806213097961626,
+            1.970684548129082e-06
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.1868884022698012,
+          "anchor_station_mm": 610.8494479084086,
+          "boundary": {
+            "point": [
+              -24.84112481289735,
+              -2.817865208541818,
+              0.0027309625357759227
+            ],
+            "normal": [
+              -0.9942766295707473,
+              -0.10683624801271803,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -0.00046747894999191127,
+          "wall_slope": 4.253314264483021e-05,
+          "position_slope": [
+            -0.9942848440132074,
+            -0.10675976919027011,
+            -2.5436622287737773e-05
+          ]
+        }
+      ],
+      "extrapolated_station_count": 3,
+      "measured_interval_mm": [
+        0.18539659075792508,
+        610.8494479084086
+      ],
+      "reference_offset_mm": 0.18539659075792508,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 615,
+    "endpoint_plane_error_mm": [
+      0.0,
+      1.6909217082083927e-15
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 0,
+    "endpoint_values": [
+      {
+        "position": [
+          585.0,
+          29.68786290761534,
+          3.871839558207558e-05
+        ],
+        "perimeter": 149.72213441936364,
+        "wall_thickness": 1.7003679780432475,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          -24.844880728442934,
+          -2.782910601663685,
+          -0.0007563551742936149
+        ],
+        "perimeter": 103.34833200705404,
+        "wall_thickness": 1.7012633328555447,
+        "cumulative_length": 611.0363363106784
+      }
+    ]
+  },
+  {
+    "case": "24TK_1442-1",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "a2598e5b2c51e471778e39c0e9e51bea13f8cbf7226ac4f24b2a82d3434918b8",
+    "old_trimmed_length_mm": 707.0015856074394,
+    "full_station_length_mm": 725.1256860240172,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 725.1256860240172,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 17.799473700893866,
+          "anchor_station_mm": 17.799473700893866,
+          "boundary": {
+            "point": [
+              668.0,
+              1.0322510441531156,
+              -0.0063138944139883935
+            ],
+            "normal": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -0.5578546255616407,
+          "wall_slope": -0.0009427410896901766,
+          "position_slope": [
+            -0.9969630375166314,
+            -0.07747979951812248,
+            4.853007407104856e-05
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.3246267156839622,
+          "anchor_station_mm": 724.8010593083333,
+          "boundary": {
+            "point": [
+              -57.0,
+              -4.681446263662183,
+              -0.0005403741048775662
+            ],
+            "normal": [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": 7.847643905185057e-09,
+          "wall_slope": -1.072748322930873e-06,
+          "position_slope": [
+            -0.9999253694891866,
+            -0.012217002080879133,
+            3.770893308246203e-06
+          ]
+        }
+      ],
+      "extrapolated_station_count": 20,
+      "measured_interval_mm": [
+        17.799473700893866,
+        724.8010593083333
+      ],
+      "reference_offset_mm": 17.799473700893866,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 728,
+    "endpoint_plane_error_mm": [
+      0.0,
+      0.0
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 0,
+    "endpoint_values": [
+      {
+        "position": [
+          668.0,
+          1.6689015305555863,
+          -0.0011524065676667599
+        ],
+        "perimeter": 200.12198970161833,
+        "wall_thickness": 1.2656902786322528,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          -57.0,
+          -4.903654156780063,
+          2.139457939343557e-05
+        ],
+        "perimeter": 165.49255085953047,
+        "wall_thickness": 1.2403036674608352,
+        "cumulative_length": 725.1256860240172
+      }
+    ]
+  },
+  {
+    "case": "24TK_2052-2",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "420bc1ddc75946d628d68afd925f00dfd5472603a68c20129cf06129d2ffb7d7",
+    "old_trimmed_length_mm": 466.0308756932966,
+    "full_station_length_mm": 473.4944948908492,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 473.4944948908492,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 19.297748672692876,
+          "anchor_station_mm": 19.297748672692876,
+          "boundary": {
+            "point": [
+              13.417762551369803,
+              -0.004192593946700948,
+              5.462847791079913
+            ],
+            "normal": [
+              0.8573997366852573,
+              0.0,
+              -0.5146510385999931
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -0.7626781326023497,
+          "wall_slope": 9.332408573948081e-05,
+          "position_slope": [
+            -0.7438735685924467,
+            1.2134573152460723e-05,
+            0.6681912780792704
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.19440683390610047,
+          "anchor_station_mm": 473.3000880569431,
+          "boundary": {
+            "point": [
+              -442.0,
+              -0.0019719646335468344,
+              83.94532978318875
+            ],
+            "normal": [
+              1.0,
+              0.0,
+              -1.38777878078145e-17
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": 2.206924990307842e-05,
+          "wall_slope": 5.305851327586319e-07,
+          "position_slope": [
+            -0.9999999999997077,
+            -2.640243022903304e-08,
+            -8.093643458029971e-08
+          ]
+        }
+      ],
+      "extrapolated_station_count": 21,
+      "measured_interval_mm": [
+        19.297748672692876,
+        473.3000880569431
+      ],
+      "reference_offset_mm": 7.269212363646483,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 473,
+    "endpoint_plane_error_mm": [
+      3.552713678800501e-15,
+      2.4611970893010994e-19
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 0,
+    "endpoint_values": [
+      {
+        "position": [
+          12.200730026264715,
+          -0.0007745589580882979,
+          3.4352926356466487
+        ],
+        "perimeter": 108.37903537346736,
+        "wall_thickness": 1.7006935887919983,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          -442.0,
+          -0.00171625611877605,
+          83.96306457725957
+        ],
+        "perimeter": 51.9320840987235,
+        "wall_thickness": 1.499995004118903,
+        "cumulative_length": 473.4944948908492
+      }
+    ]
+  },
+  {
+    "case": "H0A2Z3-DT",
+    "basis": "previous SHA-verified native sections; new end stage only",
+    "source_sha256": "dfb3923e7db43db79ec2051b93b5924a1cf3138cdbc77835b5176a7177e7d79a",
+    "old_trimmed_length_mm": 623.9999172208663,
+    "full_station_length_mm": 633.8170559107004,
+    "end_treatment": {
+      "method": "linear_end_extrapolation_v1",
+      "options": {
+        "start_trim_mm": null,
+        "end_trim_mm": null,
+        "fit_window_mm": 10.0
+      },
+      "reference_length_mm": 633.8170559107004,
+      "length_policy": "station_axis_frozen_before_end_value_replacement",
+      "ends": [
+        {
+          "side": "start",
+          "trim_length_mm": 9.573261684320093,
+          "anchor_station_mm": 9.573261684320093,
+          "boundary": {
+            "point": [
+              27.12955659292267,
+              0.010317180607380818,
+              631.6000725071888
+            ],
+            "normal": [
+              -0.000363401373190853,
+              0.0,
+              0.999999933969719
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": -0.6453830094195078,
+          "wall_slope": 4.471557941405688e-05,
+          "position_slope": [
+            -0.18950341114159897,
+            -1.1354458125130871e-08,
+            -0.9818785749740757
+          ]
+        },
+        {
+          "side": "end",
+          "trim_length_mm": 0.24387700551403668,
+          "anchor_station_mm": 633.5731789051864,
+          "boundary": {
+            "point": [
+              3.848300652680636,
+              0.0029984595981421072,
+              -0.40842966488878574
+            ],
+            "normal": [
+              -0.0003634013731594478,
+              -7.55254680025491e-13,
+              0.999999933969719
+            ],
+            "source": "cad_planar_end_face"
+          },
+          "perimeter_slope": 4.156213612809729e-14,
+          "wall_slope": 1.1748178187851657e-15,
+          "position_slope": [
+            0.0003634013731893715,
+            2.267015023055584e-15,
+            -0.9999999339697827
+          ]
+        }
+      ],
+      "extrapolated_station_count": 11,
+      "measured_interval_mm": [
+        9.573261684320093,
+        633.5731789051864
+      ],
+      "reference_offset_mm": 9.573261684320093,
+      "contour_policy": "nearest_reliable_shape_scaled_to_linear_perimeter_and_wall"
+    },
+    "stations": 636,
+    "endpoint_plane_error_mm": [
+      1.3997212677113735e-14,
+      4.347650711666873e-17
+    ],
+    "unchanged_measured_interior": true,
+    "remaining_review_stations": 0,
+    "endpoint_values": [
+      {
+        "position": [
+          27.62672624612457,
+          1.0038525182435891e-07,
+          631.6002531793354
+        ],
+        "perimeter": 213.50416401825356,
+        "wall_thickness": 1.1998701317599934,
+        "cumulative_length": 0.0
+      },
+      {
+        "position": [
+          3.457416612047359,
+          -7.72696648235407e-06,
+          -0.40857171269527975
+        ],
+        "perimeter": 144.50643387730102,
+        "wall_thickness": 1.10020333093201,
+        "cumulative_length": 633.8170559107004
+      }
+    ]
+  }
+]

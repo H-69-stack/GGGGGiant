@@ -94,6 +94,9 @@ def _compact_analysis_results(analysis: dict, filename: str, algorithm: str, spa
             "外径周长(mm)": sf.get("perimeter", 0),
             "壁厚(mm)": sf.get("wall_thickness"),
         }
+        if sf.get('position') is not None:
+            row.update(zip(('x', 'y', 'z'), sf['position']))
+        row['measurement_status'] = sf.get('measurement_status', 'measured')
         if size:
             compact["x_length"] = round(float(size[0]), 4)
             compact["y_length"] = round(float(size[1]), 4)
@@ -234,7 +237,8 @@ def dev_reread_stp():
     return _analyze_and_store(path, data.get("filename") or os.path.basename(path),
                               data.get("algorithm") or "A",
                               float(data.get("sparse_step_mm") or 25.0),
-                              session_id=data.get("session_id"))
+                              session_id=data.get("session_id"),
+                              end_treatment=(data.get('analysis_quality') or {}).get('end_treatment', {}).get('options'))
 
 
 @pp_dev_bp.route("/load-fixture", methods=["POST"])
@@ -254,12 +258,13 @@ def dev_load_fixture():
     except (TypeError, ValueError):
         sparse = 25.0
     sid = os.path.splitext(os.path.basename(path))[0]
-    return _analyze_and_store(path, os.path.basename(path), algorithm, sparse, session_id=sid)
+    return _analyze_and_store(path, os.path.basename(path), algorithm, sparse, session_id=sid,
+                              end_treatment=body.get('end_treatment'))
 
 
-def _analyze_and_store(path: str, filename: str, algorithm: str, sparse: float, session_id: str):
+def _analyze_and_store(path: str, filename: str, algorithm: str, sparse: float, session_id: str, end_treatment=None):
     t0 = time.perf_counter()
-    analysis = analyze_tube(path, file_type="stp", algorithm=algorithm, sparse_step_mm=sparse)
+    analysis = analyze_tube(path, file_type="stp", algorithm=algorithm, sparse_step_mm=sparse, end_treatment=end_treatment)
     stp_s = time.perf_counter() - t0
     if "error" in analysis:
         return jsonify({"success": False, "code": "DEV_STP_READ_FAILED", "message": analysis["error"]}), 400

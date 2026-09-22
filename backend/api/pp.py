@@ -1,5 +1,6 @@
 """Process Planning API — Upload, analyze, optimize."""
 import math
+import json
 import os
 import shutil
 import threading
@@ -277,6 +278,11 @@ def upload():
     if algorithm not in ('A', 'B'):
         algorithm = 'A'
     try:
+        from core.pp.tube.end_treatment import end_options
+        endpoint_options = end_options(json.loads(request.form.get('end_treatment') or '{}'))
+    except (ValueError, TypeError) as exc:
+        return jsonify({'success': False, 'message': f'端部修正参数无效：{exc}'}), 400
+    try:
         sparse_step_mm = float(request.form.get('sparse_step_mm', 25.0))
     except (TypeError, ValueError):
         sparse_step_mm = 25.0
@@ -311,6 +317,7 @@ def upload():
                 algorithm=algorithm,
                 sparse_step_mm=sparse_step_mm,
                 progress_callback=progress_cb,
+                end_treatment=endpoint_options,
             )
             stp_elapsed_s = time.perf_counter() - t_stp
 
@@ -385,6 +392,7 @@ def upload():
                     '中心线长度(mm)': sf.get('cumulative_length', 0),
                     '外径周长(mm)': sf.get('perimeter', 0),
                     '壁厚(mm)': sf.get('wall_thickness'),
+                    'measurement_status': sf.get('measurement_status', 'measured'),
                 }
                 size = xy_from_section_row(sf)
                 if size:
