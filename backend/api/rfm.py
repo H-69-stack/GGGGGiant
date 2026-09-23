@@ -302,6 +302,8 @@ def _generate(kind):
     sess[prefix+'step_bytes_b64'] = base64.b64encode(step).decode()
     sess[prefix+'generated'] = True
     if not kind and op == 'belling' and not mold_info:
+        # Keep the legacy primary output, but always expose the mandrel through
+        # its own stable route, even when another output is generated afterward.
         for key in ('mesh_bytes_b64', 'step_bytes_b64', 'generated'):
             sess['mandrel_'+key] = sess[key]
     if not kind:
