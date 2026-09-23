@@ -98,7 +98,11 @@ def _config(config):
     }
     result = {}
     for key, value in config.items():
-        if key in ('mold_enabled', 'mold_auto_size', 'flattening_executed'):
+        if key == 'wall_thickness_source':
+            if value not in ('data', 'constant'):
+                raise ValueError('芯轴壁厚来源必须是 data 或 constant')
+            result[key] = value
+        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
             result[key] = value
@@ -159,6 +163,7 @@ def _init(results, operation, design=None, source=None):
     if operation == 'belling':
         config['belling_length'] = min(float(params.get('L1') or 200), length)
         config['wall_thickness'] = float(params.get('T3') or 2)
+        config['wall_thickness_source'] = 'constant' if params.get('T3') else 'data'
     if operation in ('flattening', 'bending'):
         config['flattening_length'] = min(float(params.get('L1') or 200), length)
         config['transition_length'] = min(150., max(0., length-config['flattening_length']))
@@ -170,7 +175,7 @@ def _init(results, operation, design=None, source=None):
             'tube_number': design.get('tube_number', ''), 'centerline': centerline,
             'sections_full': sections, 'perimeter_data': rows,
             'analysis_quality': results.get('analysis_quality', {}),
-            'generated': False, 'inner_generated': False, 'cavity_generated': False}
+            'generated': False, 'inner_generated': False, 'cavity_generated': False, 'mandrel_generated': False}
     _save_sess(sid, sess)
     return jsonify(success=True, session_id=sid, operation=operation, design_params=params,
                    pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
@@ -226,7 +231,7 @@ def _clear_outputs(sess):
     for key in list(sess):
         if key.endswith('_b64') or key == 'mold_info':
             sess.pop(key)
-    for key in ('generated', 'inner_generated', 'cavity_generated'):
+    for key in ('generated', 'inner_generated', 'cavity_generated', 'mandrel_generated'):
         sess[key] = False
 
 
@@ -249,7 +254,7 @@ def _generate(kind):
     check_measurement_quality(sess)
     op = sess['operation']
     proc = _build_processor_from_sess(sess)
-    if kind == 'inner' and op != 'shaping' or kind == 'cavity' and op != 'belling':
+    if kind == 'inner' and op != 'shaping' or kind in ('cavity', 'mandrel') and op != 'belling':
         raise ValueError('此工序不支持所选模型')
     prefix = kind+'_' if kind else ''
     sess[prefix+'generated'] = False
@@ -259,6 +264,9 @@ def _generate(kind):
     if kind == 'inner':
         mesh = proc.generate_inner_mold()
         shape = proc.inner_shape
+    elif kind == 'mandrel':
+        mesh = proc.generate_mandrel()
+        shape = proc.shape
     elif kind == 'cavity' or (not kind and op == 'belling' and sess['config'].get('mold_enabled')):
         mesh = proc.generate_cavity_model()
         shape = proc.cavity_shape
@@ -274,6 +282,11 @@ def _generate(kind):
     sess[prefix+'mesh_bytes_b64'] = base64.b64encode(stl).decode()
     sess[prefix+'step_bytes_b64'] = base64.b64encode(step).decode()
     sess[prefix+'generated'] = True
+    if not kind and op == 'belling' and not mold_info:
+        # Keep the legacy primary output, but always expose the mandrel through
+        # its own stable route, even when another output is generated afterward.
+        for key in ('mesh_bytes_b64', 'step_bytes_b64', 'generated'):
+            sess['mandrel_'+key] = sess[key]
     if not kind:
         sess['mold_info'] = mold_info
     _save_sess(sid, sess)
@@ -286,7 +299,8 @@ def _generate(kind):
             stream.write(content)
         paths[fmt+'_path'] = path
     return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),
-                   mold_info=mold_info, model_kind='mold' if mold_info else (kind or op),
+                   mold_info=mold_info, model_kind='mold' if mold_info else ('mandrel' if op == 'belling' and not kind else (kind or op)),
+                   belling_profile=(getattr(proc, 'mandrel_profile', None) or getattr(proc, 'cavity_profile', None)) if op == 'belling' else None,
                    section_summary={
                        'source': '原始内轮廓' if kind == 'inner' else '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
                        'stations': len(sess.get('sections_full') or sess['perimeter_data']),
@@ -308,6 +322,11 @@ def generate_inner():
 @rfm_bp.route('/generate-cavity', methods=['POST'])
 def generate_cavity():
     return _generate('cavity')
+
+
+@rfm_bp.route('/generate-mandrel', methods=['POST'])
+def generate_mandrel():
+    return _generate('mandrel')
 
 
 def _download(sid, kind='', preview=False):
@@ -356,6 +375,16 @@ def download_cavity_step(session_id):
     return _download(session_id, 'cavity')
 
 
+@rfm_bp.route('/preview-mandrel/<session_id>')
+def preview_mandrel_stl(session_id):
+    return _download(session_id, 'mandrel', True)
+
+
+@rfm_bp.route('/download-mandrel/<session_id>')
+def download_mandrel_step(session_id):
+    return _download(session_id, 'mandrel')
+
+
 @rfm_bp.route('/save', methods=['POST'])
 def save():
     sid = _body().get('session_id')
@@ -377,6 +406,9 @@ def save():
     catalog[sid] = {'session_id': sid, 'operation': op, 'config': sess['config'],
                     'generated': True, 'design_id': sess.get('design_id'),
                     'source': sess.get('source'), 'mold_info': sess.get('mold_info')}
+    if op == 'belling':
+        catalog[sid].update(mandrel_generated=sess.get('mandrel_generated', False),
+                            cavity_generated=sess.get('cavity_generated', False))
     _write_json(path, catalog)
     sess['saved'] = True
     _save_sess(sid, sess)

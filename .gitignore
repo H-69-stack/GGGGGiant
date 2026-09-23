@@ -107,3 +107,6 @@ giant_tube.pid
 /reports/endpoint_validation_20260922/measured/
 /reports/endpoint_validation_20260922/runtime/
 /reports/endpoint_validation_20260922/models/
+/reports/belling_validation_20260923/runtime/
+/reports/belling_validation_20260923/models/
+/frontend/.belling-validation/

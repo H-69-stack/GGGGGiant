@@ -176,6 +176,7 @@ class BellingProcessor(BaseProcessor):
         super().__init__()
         self.belling_length = 200.
         self.wall_thickness = 2.
+        self.wall_thickness_source = 'constant'
         self.length_allowance = 0.
         self.resample_step_mm = 1.
         self.revolve_segments = 96
@@ -188,23 +189,52 @@ class BellingProcessor(BaseProcessor):
             raise ValueError('扩口长度必须在已确认的周长数据范围内')
         grid = np.unique(np.r_[0, s[(s > 0) & (s < length)], length])
         radii = np.interp(grid, s, p)/(2*np.pi)
+        outer_diameters = 2*radii.copy()
+        wall = None
         if mandrel:
-            radii -= float(self.wall_thickness)
+            if self.wall_thickness_source == 'data':
+                try:
+                    values = np.array([row['壁厚(mm)'] for row in rows], float)
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError('前序型线缺少壁厚，请补齐数据或指定统一壁厚')
+                if not np.all(np.isfinite(values)) or np.any(values <= 0):
+                    raise ValueError('前序壁厚必须为有限正数')
+                wall = np.interp(grid, s, values)
+            elif self.wall_thickness_source == 'constant':
+                wall = np.full(len(grid), float(self.wall_thickness))
+                if not np.all(np.isfinite(wall)) or np.any(wall <= 0):
+                    raise ValueError('指定壁厚必须为有限正数')
+            else:
+                raise ValueError('未知芯轴壁厚来源')
+            radii -= wall
             allowance = float(self.length_allowance)
             if allowance < 0:
                 raise ValueError('长度余量不能为负')
             if allowance:
                 grid = np.r_[grid, length+allowance]
                 radii = np.r_[radii, radii[-1]]
+                outer_diameters = np.r_[outer_diameters, outer_diameters[-1]]
+                wall = np.r_[wall, wall[-1]]
         if np.any(radii <= 0):
             raise ValueError('壁厚过大，芯轴半径必须大于零')
         # A planar profile revolved by CAD keeps true circles and fractional ends.
         shape = revolve_profile(np.r_[grid, grid[-1], grid[0]], np.r_[radii, 0, 0])
+        summary = {
+            'profile_interval_mm': [0., length], 'model_length_mm': float(grid[-1]),
+            'stations_mm': grid.tolist(), 'diameters_mm': (2*radii).tolist(),
+            'outer_diameters_mm': outer_diameters.tolist(),
+            'wall_thickness_mm': wall.tolist() if wall is not None else None,
+            'wall_thickness_source': self.wall_thickness_source if mandrel else None,
+        }
+        setattr(self, 'mandrel_profile' if mandrel else 'cavity_profile', summary)
         theta = np.arange(96)*2*np.pi/96
         rings = [np.column_stack((r*np.cos(theta), r*np.sin(theta), np.full(96, z))) for z, r in zip(grid, radii)]
         return shape, rings
 
     def generate_model(self):
+        return self.generate_mandrel()
+
+    def generate_mandrel(self):
         shape, self._mandrel_rings_3d = self._build(True)
         return self._finish(shape)
 
