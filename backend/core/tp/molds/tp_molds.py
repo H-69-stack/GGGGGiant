@@ -13,6 +13,7 @@ except ImportError:
     ezdxf = None
 
 from config import STATIC_DIR
+from core.common.params import format_dxf_text, format_length_value
 
 _STANDARD_DXF_ROOT = os.path.join(STATIC_DIR, 'standard_dxf', 'tp', 'DC0128')
 
@@ -116,7 +117,7 @@ class BaseMoldClass:
             label = text_entity.dxf.text
             if label not in self.parameters:
                 continue
-            value = self.parameters[label]
+            value = format_dxf_text(label, self.parameters[label])
             if label == '图号':
                 parts = str(value).split('-')
                 val = parts[1] if len(parts) > 1 else parts[0]
@@ -204,8 +205,8 @@ class DC0128_ADIE(BaseMoldClass):
         self.parameters['图号'] = 'DC0128-' + external_params['图号']
         self.parameters['T_s'] = str(round(D, 2))
         self.parameters['T_D'] = str(round(T_D, 2))
-        self.parameters['T_L'] = str(round(T_L, 2))
-        self.parameters['T_e'] = str(round(T_L + 10, 2))
+        self.parameters['T_L'] = format_length_value(T_L)
+        self.parameters['T_e'] = format_length_value(T_L + 10)
         self.parameters['line'] = '正常读取'
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -229,8 +230,8 @@ class DC0128_ADIE_(BaseMoldClass):
         self.parameters['图号'] = 'DC0128-' + external_params['图号']
         self.parameters['T_s'] = str(round(D, 2))
         self.parameters['T_D'] = str(round(T_D, 2))
-        self.parameters['T_L'] = str(round(T_L, 2))
-        self.parameters['T_e'] = str(round(T_L + 10, 2))
+        self.parameters['T_L'] = format_length_value(T_L)
+        self.parameters['T_e'] = format_length_value(T_L + 10)
         self.parameters['line'] = '正常读取'
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
@@ -265,13 +266,13 @@ class DC0128_ADBT(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = 'DC0128'
         self.parameters['图号'] = 'DC0128-' + external_params['图号']
-        self.parameters['L1'] = str(round(l1 + 5, 2))
+        self.parameters['L1'] = format_length_value(l1 + 5)
         self.parameters['M1'] = str(round(m1, 2))
-        self.parameters['L2'] = str(round(l2, 2))
+        self.parameters['L2'] = format_length_value(l2)
         self.parameters['M2'] = str(round(m2, 2))
-        self.parameters['L3'] = str(round(l3, 2))
-        self.parameters['IL'] = str(self.interference_length)
-        self.parameters['L4'] = str(round(T_L, 2))
+        self.parameters['L3'] = format_length_value(l3)
+        self.parameters['IL'] = format_length_value(self.interference_length)
+        self.parameters['L4'] = format_length_value(T_L)
         self.parameters['%%Cd1'] = str(round(D - 2 * t1, 2))
         self.parameters['%%Cd2'] = str(round(D - 2 * t2, 2))
         self.parameters['%%Cd3'] = str(round(D - 2 * t3, 2))
@@ -309,13 +310,13 @@ class DC0128_ADBT_(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = 'DC0128'
         self.parameters['图号'] = 'DC0128-' + external_params['图号']
-        self.parameters['L1'] = str(round(l1 + 5, 2))
+        self.parameters['L1'] = format_length_value(l1 + 5)
         self.parameters['M1'] = str(round(m1, 2))
-        self.parameters['L2'] = str(round(l2, 2))
+        self.parameters['L2'] = format_length_value(l2)
         self.parameters['M2'] = str(round(m2, 2))
-        self.parameters['L3'] = str(round(l3, 2))
+        self.parameters['L3'] = format_length_value(l3)
         self.parameters['IL'] = '0'
-        self.parameters['L4'] = str(round(T_L, 2))
+        self.parameters['L4'] = format_length_value(T_L)
         self.parameters['%%Cd1'] = str(round(D - 2 * t1 + 1, 2))
         self.parameters['%%Cd2'] = str(round(D - 2 * t2 + 1, 2))
         self.parameters['%%Cd3'] = str(round(D - 2 * t3 + 1, 2))

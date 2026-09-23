@@ -20,6 +20,7 @@ from core.pp.wall_thickness_segments import (
     detect_wall_thickness_segments,
     thickness_curve_from_tl_t,
 )
+from core.pp.process_length import process_length
 from core.pp.thickness_db import (
     init_database, list_database_tubes, get_tube_by_id,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
@@ -62,6 +63,22 @@ def _build_segments_for_optimization(results: dict) -> dict:
     seg = dict(results.get('segments') or {})
     wt = results.get('wall_thickness_data') or []
     manual = results.get('manual_segments') or {}
+    qa = results.get('qa') or {}
+    wt_info = qa.get('wall_thickness') if isinstance(qa, dict) else {}
+    qa_vals = {}
+    if isinstance(wt_info, dict):
+        qa_vals = wt_info.get('parsed') or wt_info.get('values') or {}
+    if isinstance(qa_vals, dict):
+        for key in ('TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4', 'T1', 'T2', 'T3', 'T4'):
+            raw = qa_vals.get(key)
+            if raw in (None, ''):
+                continue
+            try:
+                fv = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0:
+                seg[key] = fv
 
     # ----- Diameters (D1: max perimeter, D3: min perimeter) -----
     if not seg.get('D1') or not seg.get('D3'):
@@ -127,8 +144,7 @@ def _build_segments_for_optimization(results: dict) -> dict:
             boundaries = [float(b) for b in (manual.get('boundaries') or [])]
             total = float(
                 manual.get('centerline_length_mm')
-                or results.get('actual_z_length')
-                or results.get('centerline_length')
+                or process_length(results)
                 or 0
             )
             tl = [0.0, 0.0, 0.0, 0.0]
@@ -647,7 +663,7 @@ def formline():
     confirmed = [s for s in (qa.get('straight_segments') or []) if s.get('status') == 'confirmed']
     if confirmed:
         sess['results']['L4'] = float(qa.get('L4') or 0)
-        cl = float(sess['results'].get('centerline_length') or sess['results'].get('actual_z_length') or 0)
+        cl = float(process_length(sess['results']) or 0)
         sess['results']['formline_length'] = max(0.0, cl - sess['results']['L4'])
     elif fl.get('has_segments'):
         sess['results']['L4'] = fl['statistics']['total_length']
@@ -849,7 +865,7 @@ def apply_to_optimization():
             choose_profile,
             working_to_wall_thickness_records,
         )
-        clen = sess['results'].get('centerline_length') or sess['results'].get('actual_z_length')
+        clen = process_length(sess['results']) or None
         choice = data.get('profile_choice') or qa.get('profile_choice')
         qa = choose_profile(qa, choice, centerline_length=clen)
         overlay = working_to_wall_thickness_records(qa, sess['results'].get('wall_thickness_data') or [])
@@ -1091,7 +1107,7 @@ def tubes_save():
                 choose_profile,
                 working_to_wall_thickness_records,
             )
-            clen = results.get('centerline_length') or results.get('actual_z_length')
+            clen = process_length(results) or None
             choice = data.get('profile_choice') or qa.get('profile_choice')
             qa = choose_profile(qa, choice, centerline_length=clen)
             overlay = working_to_wall_thickness_records(qa, results.get('wall_thickness_data') or [])
@@ -1334,14 +1350,8 @@ def save_manual_params():
 
     # Validation
     results = sess['results']
-    # 修复要点：actual_z_length 现在的语义是中心线两端点直线距离（端到端）。
-    # 用它来校验 manual panel 的 TL 之和，会让弯管（折线长 > 端到端）的合法输入被误判。
-    # 改用 centerline_length（折线弧长，几何上最接近用户 TL 之和）做校验。
-    model_length = (
-        results.get('centerline_length')
-        or results.get('actual_z_length')
-        or 0.0
-    )
+    # 用修正后的中心线长度（图纸长度）校验 TL 之和，不用 actual_z_length。
+    model_length = process_length(results) or 0.0
     errors = []
     try:
         from core.pp.profile_qa.wall_thickness_confirm import validate_wall_thickness
@@ -1414,7 +1424,6 @@ def save_manual_params():
     sess['results']['centerline_perimeter_data'] = wt_records
     sess['results']['segments'] = tl_t_values
     sess['results']['centerline_length'] = total_input_length
-    sess['results']['actual_z_length'] = total_input_length
     sess['manual_params'] = tl_t_values
 
     return jsonify({
@@ -1471,7 +1480,6 @@ def upload_manual_file():
 
         total_length = df['中心线长度(mm)'].max() if not df.empty else 0
         sess['results']['centerline_length'] = total_length
-        sess['results']['actual_z_length'] = total_length
 
         return jsonify({
             'success': True,
@@ -1518,7 +1526,7 @@ def optimize_recommend():
         return jsonify({'success': False, 'message': '会话不存在或分析尚未完成'}), 400
     results = sess['results']
 
-    cl = float(results.get('actual_z_length') or results.get('centerline_length') or 0)
+    cl = float(process_length(results) or 0)
     wt = results.get('wall_thickness_data') or []
     perimeters = [float(r.get('外径周长(mm)', 0)) for r in wt if float(r.get('外径周长(mm)', 0)) > 0]
     max_d = max(perimeters) / np.pi if perimeters else 0
@@ -1610,11 +1618,7 @@ def run_optimize():
     analysis_input = {
         'wall_thickness_data': results.get('wall_thickness_data', []),
         'segments': derived_segments,
-        'actual_z_length': (
-            results.get('actual_z_length')
-            or results.get('centerline_length')
-            or 0
-        ),
+        'centerline_length': process_length(results),
         'volume': volume,
         'L4': float(results.get('L4') or 0),
     }
@@ -1759,11 +1763,7 @@ def optimize_recalc():
     analysis_input = {
         'wall_thickness_data': results.get('wall_thickness_data', []),
         'segments': derived_segments,
-        'actual_z_length': (
-            results.get('actual_z_length')
-            or results.get('centerline_length')
-            or 0
-        ),
+        'centerline_length': process_length(results),
         'volume': volume,
     }
     def _n(val, default):
@@ -2500,11 +2500,7 @@ def design_preview():
         seg_in = merged
     # 回写，避免后续仍读到缺 TLM 的旧 segments
     results['segments'] = seg_in
-    total_length = float(
-        results.get('actual_z_length')
-        or results.get('centerline_length')
-        or 0
-    )
+    total_length = float(process_length(results) or 0)
 
     try:
         modified_df, segments2 = apply_modify_thick(
@@ -2517,6 +2513,11 @@ def design_preview():
     except Exception as exc:
         logger.error("design_preview 计算修改后壁厚失败: %s", exc, exc_info=True)
         modified_df, segments2 = None, dict(seg_in)
+
+    segments2 = segments2 or {}
+    for key in ('TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4', 'T1', 'T2', 'T3', 'T4'):
+        if float(seg_in.get(key) or 0) > 0:
+            segments2[key] = seg_in[key]
 
     # 仅TP抽 / 普通抽+TP抽：工艺不改壁厚，表格两列必须一致
     no_thick_change = pp_method in ('仅TP抽', '普通抽+TP抽')

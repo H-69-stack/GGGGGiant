@@ -13,6 +13,7 @@ except ImportError:
     np = None
 
 from config import STATIC_DIR
+from core.common.params import format_dxf_text, format_length_value
 
 _TAPER_DXF_ROOT = os.path.join(STATIC_DIR, 'standard_dxf', 'taper')
 
@@ -51,7 +52,7 @@ def _base_modify_dxf(self):
         label = te.dxf.text
         if label not in self.parameters:
             continue
-        val = self.parameters[label]
+        val = format_dxf_text(label, self.parameters[label])
         if label == '图号':
             parts = str(val).split('-')
             val = parts[1] if len(parts) > 1 else parts[0]
@@ -152,7 +153,7 @@ class EC0120_B000:
         self.parameters['图号'] = external_params['图号']
         self.parameters['%%CD'] = str(D)
         L_val = TL + self.tp_length
-        self.parameters['L'] = str(L_val)
+        self.parameters['L'] = format_length_value(L_val)
         self.parameters['%%CA'] = str(round(D + 10 * (D - m_D) / L_val, 1))
         self.parameters['%%CB'] = str(m_D)
         self.parameters['L_m'] = 400 if TL <= 300 else 480
@@ -183,7 +184,7 @@ class EC0120_B000:
         max_x = float(np.max(line_arr[:, 0].astype(float)))
         # line_i = max_x - np_line[sampled[i]][0]
         line_vals = [max_x - float(line_arr[sampled[i]][0]) for i in range(15)]
-        self.parameters['L_s'] = str(round(abs(line_vals[0] - line_vals[1]), 2))
+        self.parameters['L_s'] = format_length_value(abs(line_vals[0] - line_vals[1]))
         for i in range(15):
             self.parameters[f'line{i + 1}'] = str(round(float(line_arr[sampled[i]][1]), 3))
 
@@ -209,7 +210,7 @@ class EC0120_B000:
                 _find_value_by_insert(
                     texts,
                     (te.dxf.insert.x, te.dxf.insert.y + HEIGHT),
-                    self.parameters[label]
+                    format_dxf_text(label, self.parameters[label])
                 )
 
     def save_dxf(self, output_path, filename):
@@ -235,7 +236,7 @@ class EC0121_B000:
         self.parameters['图号'] = external_params['图号']
         self.parameters['%%CD'] = str(D)
         L_val = TL + self.tp_length
-        self.parameters['L'] = str(L_val)
+        self.parameters['L'] = format_length_value(L_val)
         self.parameters['%%CA'] = str(round(D + 10 * (D - m_D) / L_val, 1))
         self.parameters['%%CB'] = str(m_D)
         self.parameters['L_m'] = 500 if TL <= 400 else 800
@@ -263,7 +264,7 @@ class EC0121_B000:
         sampled = np.linspace(left_index, len(line_arr) - 1, 15, dtype=int)
         max_x = float(np.max(line_arr[:, 0].astype(float)))
         line_vals = [max_x - float(line_arr[sampled[i]][0]) for i in range(15)]
-        self.parameters['L_s'] = str(round(abs(line_vals[0] - line_vals[1]), 2))
+        self.parameters['L_s'] = format_length_value(abs(line_vals[0] - line_vals[1]))
         for i in range(15):
             self.parameters[f'line{i + 1}'] = str(round(float(line_arr[sampled[i]][1]), 3))
 
@@ -289,7 +290,7 @@ class EC0121_B000:
                 _find_value_by_insert(
                     texts,
                     (te.dxf.insert.x, te.dxf.insert.y + HEIGHT),
-                    self.parameters[label]
+                    format_dxf_text(label, self.parameters[label])
                 )
 
     def save_dxf(self, output_path, filename):

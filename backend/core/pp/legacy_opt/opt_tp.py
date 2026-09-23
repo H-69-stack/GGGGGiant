@@ -5,6 +5,7 @@ import random
 from typing import Dict, Any, List
 import time
 import math
+from core.pp.process_length import require_process_length
 #7.14仅taper抽，因为只能使外径变小，所以D0=D1，不用求解D0，仅求解适应度
 #7.20判断是否需要增加普通抽，普通抽改变外径和壁厚
 
@@ -119,22 +120,8 @@ class OPT_TP:
             raise ValueError("无法提取有效的直径值：计算结果无效或为零。请检查外径周长数据是否正确。")
 
     def _calculate_total_length(self):
-        """计算管件总长度"""
-        # 必须使用actual_z_length获取真实Z轴长度
-        def get_actual_length(analysis_results):
-            """获取管件的实际长度，必须使用actual_z_length（真实Z轴长度）"""
-            if analysis_results is None:
-                raise ValueError("分析结果为空，无法获取管件长度")
-            
-            # 必须使用actual_z_length (真实Z轴长度)
-            if 'actual_z_length' in analysis_results and analysis_results['actual_z_length'] is not None:
-                return analysis_results['actual_z_length']
-            
-            # 如果没有actual_z_length，抛出错误
-            raise ValueError("缺少actual_z_length（真实Z轴长度）数据，无法进行工艺优化。请确保管件分析完成并包含实际Z轴长度信息。")
-        
-        # 使用get_actual_length函数获取实际长度
-        self.L = get_actual_length(self.analysis_results)
+        """计算管件总长度：修正后的中心线/图纸长度，不用 actual_z_length。"""
+        self.L = require_process_length(self.analysis_results)
 
 
 
@@ -439,7 +426,7 @@ class OPT_TP:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
         # 确定D0的搜索范围，取整数
-        D0 = round(self.D1,self.d_precision)+1
+        D0 = round(self.D1,self.d_precision) #D0=D1
         min_T0 = round(self.T1, 1) + 0.1
         max_T0 = 5.0
         all_solutions = []

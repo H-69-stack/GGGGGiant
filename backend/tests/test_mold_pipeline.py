@@ -138,6 +138,25 @@ def test_tp_profile_preserves_non_monotone_axial_shape_and_rejects_unmatched_des
     assert not compute_tp_profile(data,{'T_D':70,'D':30})['success']
 
 
+def test_tp_profile_excludes_l4_straight_before_locating():
+    from core.common.profile_compute import compute_tp_profile
+    # 整管 80，大小径在两端；工艺 T_L = L−L4 = 50。不扣 L4 会拿整管 80 而对不上。
+    data = [{'中心线长度(mm)': z, '外径周长(mm)': d * np.pi}
+            for z, d in [(0, 50), (40, 40), (80, 30)]]
+    without = compute_tp_profile(data, {'T_D': 50, 'D': 30, 'T_L': 50})
+    assert not without['success']
+    with_l4 = compute_tp_profile(data, {'T_D': 50, 'D': 30, 'T_L': 50, 'L4': 30})
+    assert with_l4['success'], with_l4
+    assert abs(with_l4['T_L'] - 50) <= 2
+    large_end = compute_tp_profile(
+        [{'中心线长度(mm)': z, '外径周长(mm)': d * np.pi}
+         for z, d in [(0, 50), (30, 50), (80, 30)]],
+        {'T_D': 50, 'D': 30, 'T_L': 50, 'L4': 30},
+    )
+    assert large_end['success'], large_end
+    assert abs(large_end['T_L'] - 50) <= 2
+
+
 def test_curved_bending_keeps_ellipse_dimensions():
     p=BendingProcessor();p.flattening_executed=True;p.flattening_length=60.65;p.transition_length=0
     angle=np.linspace(0,60.65/120,61)
@@ -178,6 +197,39 @@ def test_tp_api_selects_interval_exports_solid_and_rejects_bad_profile(tmp_path,
     # Full data without explicit interval must not silently become a whole-tube mold.
     del payload['T_D_length']
     assert client.post('/api/tp/generate-mold',json=payload).status_code==400
+
+
+def test_rfm_init_uses_corrected_formline_not_stp_section_length(tmp_path, monkeypatch):
+    import api.rfm as api
+    monkeypatch.setattr(api, '_SESS_DIR', str(tmp_path))
+    monkeypatch.setattr(api, 'DATA_DIR', str(tmp_path))
+    app = Flask(__name__)
+    app.register_blueprint(api.rfm_bp)
+    overlay = [{'中心线长度(mm)': z, '外径周长(mm)': 50 * np.pi, 'x_length': 50, 'y_length': 50, '壁厚(mm)': 2}
+               for z in (0.0, 500.0, 1000.0)]
+    result = {
+        'sections_full': [{'cumulative_length': 0.0, 'position': [0, 0, 0], 'perimeter': 50 * np.pi},
+                          {'cumulative_length': 1050.0, 'position': [0, 0, 1050], 'perimeter': 50 * np.pi}],
+        'wall_thickness_data': overlay,
+        'centerline_length': 1000.0,
+        'actual_z_length': 1040.0,
+        'analysis_quality': {},
+        'length_validation': {
+            'status': 'trimmed',
+            'correction_side': 'end',
+            'small_end_correction_mm': -50,
+            'large_end_correction_mm': 0,
+        },
+    }
+    design = {'id': 1, 'params': {'LL': 1000, 'L1': 120, 'T3': 2},
+              'centerline_perimeter_data': overlay}
+    with app.test_request_context():
+        initialized = api._init(result, 'belling', design).get_json()
+    assert initialized['success']
+    assert initialized['centerline_length'] == pytest.approx(1000)
+    sess = api._load_sess(initialized['session_id'])
+    assert sess['sections_full'][-1]['cumulative_length'] == pytest.approx(1000)
+    assert sess['centerline'][-1][2] == pytest.approx(1000)
 
 
 def test_api_restores_geometry_config_invalidates_outputs_and_blocks_bad_measurements(tmp_path,monkeypatch):

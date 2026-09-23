@@ -31,6 +31,18 @@ export const rfmApi = {
     return api.post('/api/rfm/generate-cavity', { session_id: sessionId }, { timeout: 300000 })
   },
 
+  generateMandrel(sessionId) {
+    return api.post('/api/rfm/generate-mandrel', { session_id: sessionId }, { timeout: 300000 })
+  },
+
+  downloadMandrel(sessionId) {
+    return api.get(`/api/rfm/download-mandrel/${sessionId}`, { responseType: 'blob' })
+  },
+
+  previewMandrelUrl(sessionId, cacheKey = '') {
+    return `/api/rfm/preview-mandrel/${sessionId}${cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''}`
+  },
+
   /** Save to database */
   save(sessionId) {
     return api.post('/api/rfm/save', { session_id: sessionId })

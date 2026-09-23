@@ -58,6 +58,7 @@ def _analysis_input():
             "D1": 47.67, "D3": 32.88,
             "T1": 1.7, "T2": 1.7, "T3": 1.7, "T4": 0, "TL1": 612.39,
         },
+        "centerline_length": 612.39,
         "actual_z_length": 611.0,
         "volume": 127058.45,
         "L4": 0,

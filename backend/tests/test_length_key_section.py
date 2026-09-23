@@ -143,8 +143,74 @@ class TestQaLengthsPassedToProcessPlanning:
         }
         apply_qa_lengths_to_results(payload, qa)
         assert payload["centerline_length"] == pytest.approx(1000, abs=1e-6)
-        assert payload["actual_z_length"] == pytest.approx(1000, abs=1e-6)
+        assert payload["actual_z_length"] == pytest.approx(1040, abs=1e-6)
         assert payload["formline_length"] == pytest.approx(1000 - float(qa.get("L4") or 0), abs=1e-6)
+        assert payload["segments"]["TL1"] == pytest.approx(1000, abs=1e-6)
+        from core.pp.process_length import process_length
+        assert process_length(payload) == pytest.approx(1000, abs=1e-6)
+        assert process_length({
+            "centerline_length": 1000,
+            "actual_z_length": 1040,
+        }) == pytest.approx(1000, abs=1e-6)
+        xs = [float(r["中心线长度(mm)"]) for r in payload.get("wall_thickness_data") or []]
+        assert xs
+        assert max(xs) == pytest.approx(1000, abs=1e-3)
+        from core.pp.process_length import rfm_process_length
+        stale_tube = {
+            "centerline_length": 1050.0,
+            "actual_z_length": 1040.0,
+            "sections_full": [{"cumulative_length": 1050.0}],
+        }
+        assert rfm_process_length(
+            stale_tube,
+            payload.get("wall_thickness_data"),
+            {"params": {"LL": 1000}},
+        ) == pytest.approx(1000, abs=1e-3)
+
+    def test_3d_sections_follow_small_and_large_end_deltas(self):
+        s, d = _taper(1050, 50, 40)
+        qa = initialize_qa_from_records(_records(s, d), centerline_length=1050)
+        qa = confirm_wall_and_validate_length(
+            qa, {"T1": 2.0, "TL1": 1000}, small_end_correction_mm=-20.0,
+        )
+        lv = qa["length_validation"]
+        assert lv["small_end_correction_mm"] == pytest.approx(-20)
+        assert lv["large_end_correction_mm"] == pytest.approx(-30)
+        sections = [
+            {"cumulative_length": float(z), "position": [0.0, 0.0, float(z)], "perimeter": 40 * np.pi}
+            for z in (0.0, 350.0, 700.0, 1050.0)
+        ]
+        payload = {
+            "centerline_length": 1050.0,
+            "actual_z_length": 1040.0,
+            "sections_full": sections,
+        }
+        apply_qa_lengths_to_results(payload, qa)
+        remapped = payload["sections_full"]
+        assert payload["stp_sections_full"][-1]["cumulative_length"] == pytest.approx(1050)
+        assert remapped[0]["cumulative_length"] == pytest.approx(0, abs=1e-6)
+        assert remapped[-1]["cumulative_length"] == pytest.approx(1000, abs=1e-3)
+        # 小端在 end：先截 20，大端 start 截 30，剩余 1000。
+        assert remapped[0]["position"][2] == pytest.approx(30, abs=1e-3)
+        assert remapped[-1]["position"][2] == pytest.approx(1030, abs=1e-3)
+        apply_qa_lengths_to_results(payload, qa)
+        assert payload["sections_full"][-1]["cumulative_length"] == pytest.approx(1000, abs=1e-3)
+        assert payload["actual_z_length"] == pytest.approx(1040)
+
+    def test_3d_sections_extend_from_small_end(self):
+        s, d = _taper(1050, 50, 40)
+        qa = initialize_qa_from_records(_records(s, d), centerline_length=1050)
+        qa = confirm_wall_and_validate_length(qa, {"T1": 2.0, "TL1": 1100})
+        sections = [
+            {"cumulative_length": float(z), "position": [0.0, 0.0, float(z)], "perimeter": 40 * np.pi}
+            for z in (0.0, 525.0, 1050.0)
+        ]
+        payload = {"sections_full": sections, "actual_z_length": 1040.0}
+        apply_qa_lengths_to_results(payload, qa)
+        remapped = payload["sections_full"]
+        assert remapped[-1]["cumulative_length"] == pytest.approx(1100, abs=1e-3)
+        assert remapped[-1]["position"][2] == pytest.approx(1100, abs=1e-3)
+        assert remapped[-1]["measurement_status"] == "extrapolated"
 
 
 class Test3bTrimFromSmallEnd:

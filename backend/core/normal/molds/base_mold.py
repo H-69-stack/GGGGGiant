@@ -11,6 +11,7 @@ except ImportError:
     ezdxf = None
 
 from config import STATIC_DIR
+from core.common.params import format_dxf_text
 
 _STANDARD_DXF_ROOT = os.path.join(STATIC_DIR, 'standard_dxf', 'normal')
 
@@ -126,7 +127,7 @@ class BaseMoldClass:
             label = text_entity.dxf.text
             if label not in self.parameters:
                 continue
-            value = self.parameters[label]
+            value = format_dxf_text(label, self.parameters[label])
             if label == '图号':
                 # Strip machine prefix; truncate to first 4 + last 4 chars if long
                 parts = str(value).split('-')

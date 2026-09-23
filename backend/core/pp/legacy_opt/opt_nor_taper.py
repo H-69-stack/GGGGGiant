@@ -4,6 +4,7 @@ import numpy as np
 import random
 from typing import Dict, Any, List
 import time
+from core.pp.process_length import require_process_length
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -121,16 +122,8 @@ class OPT_Nor_Taper:
             raise ValueError("无法提取有效的直径值：计算结果无效或为零。请检查外径周长数据是否正确。")
 
     def _calculate_total_length(self):
-        """计算管件总长度"""
-        def get_actual_length(analysis_results):
-            """获取管件的实际长度，必须使用actual_z_length（真实Z轴长度）"""
-            if analysis_results is None:
-                raise ValueError("分析结果为空，无法获取管件长度")
-            if 'actual_z_length' in analysis_results and analysis_results['actual_z_length'] is not None:
-                return analysis_results['actual_z_length']
-            raise ValueError(
-                "缺少actual_z_length（真实Z轴长度）数据，无法进行工艺优化。请确保管件分析完成并包含实际Z轴长度信息。")
-        self.L = get_actual_length(self.analysis_results)
+        """计算管件总长度：修正后的中心线/图纸长度，不用 actual_z_length。"""
+        self.L = require_process_length(self.analysis_results)
 
     def _calculate_material_length(self, D0, T0) -> float:
         """计算素材长度，考虑加工余量"""

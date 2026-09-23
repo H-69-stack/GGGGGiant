@@ -48,7 +48,7 @@
       <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
         <el-button type="primary" @click="handleGenerate" :loading="generating">
-          生成模型
+          {{ props.operation === 'belling' ? '生成芯轴与型腔' : '生成模型' }}
         </el-button>
         <el-button v-if="sessionReady" @click="regenerate" :loading="generating">
           重新生成
@@ -58,18 +58,18 @@
 
     <!-- Result -->
     <el-card v-if="sessionReady" class="section-card">
-      <template #header><span>生成结果</span></template>
+      <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span></span></template>
       <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
-      <p v-if="resultInfo.mold_info">模体 XYZ：{{ resultInfo.mold_info.size_xyz_mm.map(v => v.toFixed(1)).join(' × ') }} mm；最小单侧余量：{{ resultInfo.mold_info.minimum_margin_mm.toFixed(2) }} mm。</p>
+      <p v-if="resultInfo.mold_info && (props.operation !== 'belling' || activePreviewTab === 'mold')">模体 XYZ：{{ resultInfo.mold_info.size_xyz_mm.map(v => v.toFixed(1)).join(' × ') }} mm；最小单侧余量：{{ resultInfo.mold_info.minimum_margin_mm.toFixed(2) }} mm。</p>
       <p v-if="resultInfo.section_summary">截面来源：{{ resultInfo.section_summary.source }}；原始站位：{{ resultInfo.section_summary.stations }} 个。</p>
       <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
-      <el-descriptions :column="2" border size="small" style="margin-bottom:12px">
+      <el-descriptions v-if="props.operation !== 'belling'" :column="2" border size="small" style="margin-bottom:12px">
         <el-descriptions-item label="顶点数">{{ resultInfo.vertices?.toLocaleString() }}</el-descriptions-item>
         <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
       </el-descriptions>
 
       <!-- 3D Preview — operations with paired models use two viewers -->
-      <div v-if="resultInfo.model_kind === 'mold'" class="viewer-wrap">
+      <div v-if="resultInfo.model_kind === 'mold' && props.operation !== 'belling'" class="viewer-wrap">
         <el-switch v-model="cutaway" active-text="剖开查看内部（仅影响预览）" />
         <StlViewer :key="previewKey" :url="previewUrl" :cutaway="cutaway" height="440" />
       </div>
@@ -88,16 +88,22 @@
         </el-tabs>
       </div>
       <div v-else-if="props.operation === 'belling'">
+        <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">芯轴：型线区间 0～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
+        <p v-if="cavityInfo && activePreviewTab === 'cavity'">型腔：全长 {{ cavityInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ cavityInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ cavityInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
-          <el-tab-pane label="扩口芯轴" name="mandrel">
+          <el-tab-pane label="扩口芯轴" name="mandrel" :disabled="!hasMandrel">
             <div class="viewer-wrap">
-              <StlViewer v-if="activePreviewTab === 'mandrel'" ref="viewerRef" :key="previewKey" :url="previewUrl" height="380" />
+              <StlViewer v-if="activePreviewTab === 'mandrel' && hasMandrel" :key="mandrelPreviewKey" :url="mandrelPreviewUrl" color="#e79b35" height="380" />
             </div>
           </el-tab-pane>
-          <el-tab-pane label="扩口腔体" name="cavity">
+          <el-tab-pane label="扩口型腔（全长）" name="cavity" :disabled="!hasCavityModel">
             <div class="viewer-wrap">
               <StlViewer v-if="activePreviewTab === 'cavity' && hasCavityModel" ref="cavityViewerRef" :key="cavityPreviewKey" :url="cavityPreviewUrl" height="380" />
             </div>
+          </el-tab-pane>
+          <el-tab-pane v-if="resultInfo.model_kind === 'mold'" label="外部反切模具" name="mold">
+            <el-switch v-model="cutaway" active-text="剖开查看内部（仅影响预览）" />
+            <StlViewer v-if="activePreviewTab === 'mold'" :key="previewKey" :url="previewUrl" :cutaway="cutaway" height="380" />
           </el-tab-pane>
         </el-tabs>
       </div>
@@ -108,6 +114,7 @@
       <div v-if="!configChanged" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
         <el-button type="warning" @click="handleDownload">{{ primaryDownloadText }}</el-button>
+        <el-button v-if="hasMandrel && resultInfo.model_kind === 'mold'" type="warning" @click="handleDownloadMandrel">下载扩口芯轴STEP</el-button>
         <el-button v-if="hasInnerMold" type="info" @click="handleDownloadInner">下载实心内径STEP</el-button>
         <el-button v-if="hasCavityModel" type="info" @click="handleDownloadCavity">下载扩口腔体STEP</el-button>
       </div>
@@ -138,6 +145,11 @@ const saving = ref(false)
 const sessionReady = ref(false)
 const hasInnerMold = ref(false)
 const hasCavityModel = ref(false)
+const hasMandrel = ref(false)
+const mandrelInfo = ref(null)
+const cavityInfo = ref(null)
+const mandrelPreviewUrl = ref('')
+const mandrelPreviewKey = ref(0)
 const resultInfo = ref({ vertices: 0, faces: 0 })
 const analysisWarnings = ref('')
 const previewKey = ref(0)
@@ -175,9 +187,10 @@ watch(
     for (const key of Object.keys(config)) delete config[key]
     Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
     if (props.operation === 'belling') {
-      config.belling_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
+      config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
+      config.wall_thickness_source = rfmStore.T3 > 0 ? 'constant' : 'data'
     } else if (props.operation === 'flattening') {
       config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
       config.flattening_allowance = 0
@@ -213,6 +226,9 @@ async function handleGenerate() {
   sessionReady.value = false
   hasInnerMold.value = false
   hasCavityModel.value = false
+  hasMandrel.value = false
+  mandrelInfo.value = null
+  cavityInfo.value = null
   try {
     const designId = rfmStore.designRecord?.id
     const initRes = await rfmApi.initFromDesign(designId, props.operation)
@@ -249,6 +265,25 @@ async function handleGenerate() {
       previewKey.value++
       const sizes = genRes.data.mold_info.size_xyz_mm
       for (const [i, axis] of ['x', 'y', 'z'].entries()) config['mold_size_' + axis] = sizes[i]
+    }
+    if (props.operation === 'belling') {
+      generatingStage.value = '正在生成扩口芯轴…'
+      const mandrelRes = genRes.data.model_kind === 'mandrel' ? genRes : await rfmApi.generateMandrel(sid)
+      if (!mandrelRes.data.success) throw new Error(mandrelRes.data.message || '芯轴生成失败')
+      hasMandrel.value = true
+      mandrelInfo.value = mandrelRes.data.belling_profile
+      mandrelPreviewUrl.value = rfmApi.previewMandrelUrl(sid, Date.now())
+      mandrelPreviewKey.value++
+      activePreviewTab.value = 'mandrel'
+      generatingStage.value = '芯轴已生成，正在生成扩口型腔…'
+      const cavityRes = await rfmApi.generateCavity(sid)
+      if (!cavityRes.data.success) throw new Error(cavityRes.data.message || '扩口型腔生成失败')
+      hasCavityModel.value = true
+      cavityInfo.value = cavityRes.data.belling_profile
+      cavityPreviewUrl.value = rfmApi.previewCavityUrl(sid, Date.now())
+      cavityPreviewKey.value++
+    } else if (genRes.data.model_kind === 'mold') {
+      // Primary mold preview was set above.
     } else if (props.operation === 'shaping') {
       activePreviewTab.value = 'outer'
       const outerCacheKey = Date.now()
@@ -271,27 +306,6 @@ async function handleGenerate() {
         ElMessage.error(e.response?.data?.message || e.message || '实心内径生成失败')
       }
       rfmSessionId.value = sid
-    } else if (props.operation === 'belling') {
-      activePreviewTab.value = 'mandrel'
-      previewUrl.value = rfmApi.previewUrl(sid, Date.now())
-      previewKey.value++
-      sessionReady.value = true
-
-      try {
-        generatingStage.value = '扩口芯轴已生成，正在生成扩口腔体…'
-        const cavityRes = await rfmApi.generateCavity(sid)
-        if (!cavityRes.data.success) {
-          throw new Error(cavityRes.data.message || '扩口腔体生成失败')
-        }
-        hasCavityModel.value = true
-        cavityPreviewUrl.value = rfmApi.previewCavityUrl(sid, Date.now())
-        cavityPreviewKey.value++
-      } catch (e) {
-        hasCavityModel.value = false
-        cavityPreviewUrl.value = ''
-        ElMessage.error(e.response?.data?.message || e.message || '扩口腔体生成失败')
-      }
-      rfmSessionId.value = sid
     } else {
       previewUrl.value = rfmApi.previewUrl(sid, Date.now())
       previewKey.value++
@@ -302,7 +316,7 @@ async function handleGenerate() {
     rfmStore.rememberProcessConfig(props.operation, effectiveConfig)
     generatedConfig.value = JSON.stringify(config)
     emit('generated')
-    ElMessage.success(genRes.data.model_kind === 'mold' ? '反切模具生成成功' : '模型生成成功')
+    ElMessage.success(props.operation === 'belling' ? '扩口芯轴与型腔已生成' : genRes.data.model_kind === 'mold' ? '反切模具生成成功' : '模型生成成功')
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '生成失败')
   } finally {
@@ -354,6 +368,15 @@ async function handleDownloadInner() {
   } catch {
     ElMessage.error('下载失败，请确认已登录')
   }
+}
+
+async function handleDownloadMandrel() {
+  if (!rfmSessionId.value) return
+  try {
+    const res = await rfmApi.downloadMandrel(rfmSessionId.value)
+    saveBlob(res.data, '扩口芯轴.step')
+    ElMessage.success('下载成功')
+  } catch { ElMessage.error('芯轴下载失败，请重新生成') }
 }
 
 async function handleDownloadCavity() {

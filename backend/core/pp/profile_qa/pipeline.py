@@ -17,6 +17,8 @@ from .config import (
     QA_QUANTITY,
     QA_STORAGE_QUANTITY,
     SECTION_MATCH_TOLERANCE_MM,
+    WALL_LENGTH_KEYS,
+    WALL_THICKNESS_KEYS,
 )
 from .key_section import (
     build_saved_record,
@@ -27,7 +29,11 @@ from .key_section import (
     search_key_sections,
     section_dims_usable,
 )
-from .length_correction import validate_profile_length
+from .length_correction import (
+    apply_split_length_correction_to_sections,
+    correction_args_from_validation,
+    validate_profile_length,
+)
 from .manual_profile_parser import parse_manual_xlsx
 from .models import ProfileArrays, empty_qa_bundle
 from .monotonic_validator import validate_monotonic_profile
@@ -223,15 +229,80 @@ def refresh_length_metrics(bundle: dict, *, centerline_length: Optional[float] =
 
 
 def apply_qa_lengths_to_results(results: dict, bundle: dict) -> dict:
-    """Write QA-effective total / L4 / formline length onto the PP session payload."""
+    """Write QA-effective total / L4 / formline length onto the PP session payload.
+
+    Subsequent process design uses ``centerline_length`` (drawing length after
+    correction). ``actual_z_length`` stays the STP endpoint measurement.
+    """
     refresh_length_metrics(bundle)
     total = float(bundle.get("centerline_length_mm") or 0)
     results["L4"] = float(bundle.get("L4") or 0)
     results["formline_length"] = bundle.get("formline_length")
     if total > 0:
         results["centerline_length"] = total
-        results["actual_z_length"] = total
+    wt_info = bundle.get("wall_thickness") or {}
+    qa_vals = wt_info.get("parsed") or wt_info.get("values") or {}
+    if isinstance(qa_vals, dict):
+        seg = dict(results.get("segments") or {})
+        for key in WALL_LENGTH_KEYS + WALL_THICKNESS_KEYS:
+            raw = qa_vals.get(key)
+            if raw in (None, ""):
+                continue
+            try:
+                fv = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0:
+                seg[key] = fv
+        results["segments"] = seg
+    original = results.get("wall_thickness_data") or results.get("centerline_perimeter_data") or []
+    overlay = working_to_wall_thickness_records(bundle, original)
+    if overlay:
+        results["wall_thickness_data"] = overlay
+        results["centerline_perimeter_data"] = overlay
+    _apply_length_correction_to_sections(results, bundle)
     return results
+
+
+def _sync_centerline_from_sections(results: dict, sections: list) -> None:
+    points = [s.get("position") for s in sections if s.get("position")]
+    if not points:
+        return
+    last_s = 0.0
+    try:
+        last_s = float(sections[-1].get("cumulative_length") or 0)
+    except (TypeError, ValueError, IndexError):
+        last_s = 0.0
+    cl = dict(results.get("center_line") or {})
+    cl["points"] = points
+    if last_s > 0:
+        cl["total_length"] = last_s
+        results["center_line_length"] = last_s
+    results["center_line"] = cl
+    if results.get("center_line_points") is not None:
+        results["center_line_points"] = points
+
+
+def _apply_length_correction_to_sections(results: dict, bundle: dict) -> None:
+    """Remap 3D stations with the same small/large-end deltas as the formline."""
+    lv = bundle.get("length_validation") or {}
+    results["length_validation"] = lv
+    args = correction_args_from_validation(lv)
+    for key, raw_key in (("sections_full", "stp_sections_full"), ("sections", "stp_sections")):
+        current = results.get(key) or []
+        if not current:
+            continue
+        if raw_key not in results:
+            results[raw_key] = deepcopy(current)
+        if not args:
+            continue
+        try:
+            results[key] = apply_split_length_correction_to_sections(results[raw_key], **args)
+        except ValueError:
+            continue
+    remapped = results.get("sections_full") or []
+    if remapped:
+        _sync_centerline_from_sections(results, remapped)
 
 
 def _remember_auto_profile(bundle: dict) -> None:

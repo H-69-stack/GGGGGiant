@@ -28,6 +28,7 @@ from core.pp.profile_qa.pipeline import (
     search_key_sections_in_bundle,
     working_to_wall_thickness_records,
 )
+from core.pp.process_length import process_length
 from core.pp.profile_qa.key_section import records_with_section_sizes
 from core.pp.profile_qa.manual_profile_parser import build_xlsx_template_bytes
 from core.pp.profile_qa.state import QA_PASS, QaStateError
@@ -90,16 +91,15 @@ def _store(sess: dict, qa: dict) -> dict:
     results = sess.setdefault("results", {})
     apply_qa_lengths_to_results(results, qa)
     results["qa"] = qa
-    if qa.get("profile_choice") or qa.get("status") == QA_PASS:
-        original = sess["results"].get("wall_thickness_data") or []
-        try:
-            overlay = working_to_wall_thickness_records(qa, original)
-            if overlay:
-                sess["results"]["wall_thickness_data"] = overlay
-                sess["results"]["centerline_perimeter_data"] = overlay
-        except Exception:
-            logger.debug("QA overlay skipped", exc_info=True)
-        sess["results"]["qa_final_ready"] = bool(qa.get("profile_choice") or qa.get("status") == QA_PASS)
+    original = sess["results"].get("wall_thickness_data") or []
+    try:
+        overlay = working_to_wall_thickness_records(qa, original)
+        if overlay:
+            sess["results"]["wall_thickness_data"] = overlay
+            sess["results"]["centerline_perimeter_data"] = overlay
+    except Exception:
+        logger.debug("QA overlay skipped", exc_info=True)
+    sess["results"]["qa_final_ready"] = bool(qa.get("profile_choice") or qa.get("status") == QA_PASS)
     return qa
 
 
@@ -312,6 +312,7 @@ def qa_confirm_wall_length():
             "qa": qa,
             "summary": qa_summary(qa),
             "length_validation": qa.get("length_validation"),
+            "centerline_length": process_length(sess["results"]),
         }
         if (qa.get("length_validation") or {}).get("status") == "ambiguous_end":
             payload["needs_side"] = True
@@ -407,7 +408,7 @@ def qa_select_profile():
         return err
     try:
         qa = ensure_qa(sess)
-        clen = sess["results"].get("centerline_length") or sess["results"].get("actual_z_length")
+        clen = process_length(sess["results"]) or None
         qa = choose_profile(qa, data.get("choice") or "", centerline_length=clen)
         _store(sess, qa)
         return jsonify({"success": True, "qa": qa, "summary": qa_summary(qa)})

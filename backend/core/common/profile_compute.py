@@ -46,6 +46,36 @@ def _find_closest_length(perimeter: float, data: pd.DataFrame) -> float:
     return float(data.iloc[closest_index]['中心线长度(mm)'])
 
 
+def _end_diameter_spread(stations, diameters, start, end) -> float:
+    samples = np.interp(np.linspace(start, end, 8), stations, diameters)
+    return float(np.ptp(samples))
+
+
+def _tp_search_window(stations, diameters, l4: float, t_lr: float) -> tuple[float, float]:
+    """Exclude L4 straight (and optional large-end T_LR) before locating TP ends.
+
+    L4 is clipped from the end whose diameter is more constant over that length.
+    T_LR (LL1) is clipped from the large-diameter end when present.
+    """
+    s0, s1 = float(stations[0]), float(stations[-1])
+    lo, hi = s0, s1
+    if l4 > 0.5 and (s1 - s0) > l4 + 0.5:
+        spread_start = _end_diameter_spread(stations, diameters, s0, s0 + l4)
+        spread_end = _end_diameter_spread(stations, diameters, s1 - l4, s1)
+        if spread_start <= spread_end:
+            lo = s0 + l4
+        else:
+            hi = s1 - l4
+    if t_lr > 0.5 and (hi - lo) > t_lr + 0.5:
+        if float(diameters[0]) >= float(diameters[-1]):
+            lo = max(lo, s0 + t_lr)
+        else:
+            hi = min(hi, s1 - t_lr)
+    if hi - lo < 0.5:
+        return s0, s1
+    return lo, hi
+
+
 def compute_tp_profile(centerline_perimeter_data, tube_params):
     """Locate the requested endpoint diameters without changing design dimensions."""
     data = _normalize_centerline_df(centerline_perimeter_data)
@@ -58,10 +88,18 @@ def compute_tp_profile(centerline_perimeter_data, tube_params):
         large = _param_value(tube_params, 'T_D')
         small = _param_value(tube_params, 'D')
         expected_length = _param_value(tube_params, 'T_L')
+        l4 = _param_value(tube_params, 'L4')
+        t_lr = _param_value(tube_params, 'T_LR')
         if not 0 < small < large:
             raise ValueError('TP 大小径必须满足 0 < D < T_D')
+        lo, hi = _tp_search_window(stations, diameters, l4, t_lr)
+        d_lo = float(np.interp(lo, stations, diameters))
+        d_hi = float(np.interp(hi, stations, diameters))
+        small_snap = lo if d_lo <= d_hi else hi
+        large_snap = hi if d_lo <= d_hi else lo
+        clipped = abs(hi - lo) < abs(float(stations[-1]) - float(stations[0])) - 0.5
 
-        def candidates(target):
+        def candidates(target, snap=None):
             points = []
             for i in range(len(stations)-1):
                 d0, d1 = diameters[i:i+2]
@@ -71,14 +109,21 @@ def compute_tp_profile(centerline_perimeter_data, tube_params):
                     points.append(stations[i]+(target-d0)/(d1-d0)*(stations[i+1]-stations[i]))
             if abs(diameters[-1]-target) < 1e-7:
                 points.append(stations[-1])
+            points = [p for p in points if lo - 1e-6 <= p <= hi + 1e-6]
             if not points:
-                nearest = int(np.argmin(abs(diameters-target)))
-                if abs(diameters[nearest]-target) > .1:
+                inside = np.where((stations >= lo - 1e-6) & (stations <= hi + 1e-6))[0]
+                pool = inside if inside.size else np.arange(len(stations))
+                nearest = int(pool[int(np.argmin(abs(diameters[pool] - target)))])
+                if abs(diameters[nearest]-target) <= .1:
+                    points.append(stations[nearest])
+                elif clipped and snap is not None:
+                    points.append(snap)
+                else:
                     raise ValueError('工艺大小径不在测量型线范围内，请确认工艺参数与管件阶段')
-                points.append(stations[nearest])
             return np.unique(points)
 
-        pairs = [(a, b) for a in candidates(large) for b in candidates(small) if abs(a-b) > .01]
+        pairs = [(a, b) for a in candidates(large, large_snap)
+                 for b in candidates(small, small_snap) if abs(a-b) > .01]
         if not pairs:
             raise ValueError('无法定位非零长度的 TP 段')
         if expected_length > 0:

@@ -4,6 +4,7 @@ Normal Module - Mold classes for DC0124, DC0121, DC0125 machines.
 import math
 from datetime import date
 from .base_mold import BaseMoldClass
+from core.common.params import format_length_value
 
 # Size lookup table shared by ADIE and DIEO
 D_TO_D2_TABLE = {
@@ -128,10 +129,10 @@ class ADBT(BaseMoldClass):
         l1 = Lx.get('L1', 0)
         l2 = Lx.get('L2', 0)
         l3 = Lx.get('L3', 0)
-        self.parameters['L1'] = str(round(l1 + 5, 2))
-        self.parameters['L2'] = str(round(l2, 2))
-        self.parameters['L3'] = str(round(l3, 2))
-        self.parameters['L4'] = str(round(L, 2))
+        self.parameters['L1'] = format_length_value(l1 + 5)
+        self.parameters['L2'] = format_length_value(l2)
+        self.parameters['L3'] = format_length_value(l3)
+        self.parameters['L4'] = format_length_value(L)
 
         # M螺纹 from max diameter
         d4_val = D - 2 * Tx.get('T3', 0) - 0.5 + offset
@@ -361,7 +362,7 @@ class DC0125_SS01(BaseMoldClass):
         else:
             self.parameters['LT'] = '1140'
         self.parameters['BXB'] = '25X25'
-        self.parameters['L1'] = str(round(L + 10, 2))
+        self.parameters['L1'] = format_length_value(L + 10)
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -563,7 +564,7 @@ class DC0125_SS01(BaseMoldClass):
         else:
             self.parameters['LT'] = '1140'
         self.parameters['BXB'] = '25X25'
-        self.parameters['L1'] = str(round(L + 10, 2))
+        self.parameters['L1'] = format_length_value(L + 10)
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']

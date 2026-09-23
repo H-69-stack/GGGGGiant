@@ -1,5 +1,31 @@
 import pandas as pd
 
+# Axial / length labels written into mold DXF TEXT (mm). Diameters stay as-is.
+DXF_LENGTH_LABELS = frozenset({
+    'L', 'L0', 'L1', 'L2', 'L3', 'L4', 'Ln', 'LT', 'LL', 'LL1',
+    'L_s', 'L_m', 'TL', 'T_L', 'T_e', 'T_LR', 'IL',
+})
+
+
+def format_length_value(value):
+    """Round a length in mm to the nearest integer string for mold / DXF fill."""
+    if value in (None, '/'):
+        return '/' if value == '/' else ''
+    text = str(value).strip()
+    if text in ('', '/'):
+        return text
+    try:
+        return str(int(round(float(text))))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def format_dxf_text(label, value):
+    """Format a DXF TEXT fill: length labels become integers, others unchanged."""
+    if label in DXF_LENGTH_LABELS:
+        return format_length_value(value)
+    return str(value)
+
 
 def df_to_dict(df):
     """

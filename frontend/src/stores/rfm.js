@@ -102,7 +102,9 @@ export const useRfmStore = defineStore('rfm', {
         const raw = rec.raw_payload || {}
         const results = raw.results || {}
 
-        this.centerlineLength = parseFloat(results.centerline_length || results.center_line_length || cp.at(-1)?.['中心线长度(mm)'] || 0)
+        const formlineSpan = parseFloat(cp.at(-1)?.['中心线长度(mm)'] || 0)
+        const drawingLL = parseFloat(this.designParams.LL || 0)
+        this.centerlineLength = formlineSpan || drawingLL || parseFloat(results.centerline_length || results.center_line_length || 0)
         const sectionsFull = results.sections_full || []
         this.sectionsCount = sectionsFull.length
         this.sectionsFull = sectionsFull

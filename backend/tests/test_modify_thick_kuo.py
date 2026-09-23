@@ -131,3 +131,14 @@ def test_ga_taper_thick_writes_l3_as_tlm():
     _, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+TP抽+Taper+扩口", Taper_thick=True)
     assert float(seg.get("TLM1") or 0) == 29
     assert float(seg.get("TLM2") or 0) == 0
+
+
+def test_tp_only_keeps_confirmed_single_segment_tl1():
+    """仅TP抽单段时不得用 STP 形线重测覆盖图纸 TL1。"""
+    sol = {"D0": 40, "D1": 40, "D3": 32, "D2": 32, "L1": 0, "L2": 100}
+    wt = [{"中心线长度(mm)": float(i), "壁厚(mm)": 1.7} for i in range(200)]
+    _, seg = apply_modify_thick(
+        wt, sol, "仅TP抽", segments={"T1": 1.7, "TL1": 180.0},
+    )
+    assert float(seg.get("TL1") or 0) == 180.0
+    assert float(seg.get("T1") or 0) == 1.7

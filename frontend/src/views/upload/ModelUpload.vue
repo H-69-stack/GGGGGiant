@@ -1105,6 +1105,22 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
     }
     needsTrimSide.value = !!res.data.needs_side
     applyQaPayload(res.data.qa)
+    const drawn = Number(
+      res.data.centerline_length
+      || res.data.qa?.centerline_length_mm
+      || res.data.qa?.length_validation?.drawing_length
+      || 0
+    )
+    if (drawn > 0) centerlineLength.value = drawn
+    try {
+      const info = await ppApi.sessionInfo(sessionId.value)
+      if (info.data?.success) {
+        if (info.data.sections_full?.length) sectionsFull.value = info.data.sections_full
+        if (Number(info.data.centerline_length) > 0) {
+          centerlineLength.value = Number(info.data.centerline_length)
+        }
+      }
+    } catch (_) { /* keep QA drawing length already applied */ }
     const lv = res.data.length_validation || res.data.qa?.length_validation
     if (lv?.small_end_correction_mm != null && lv.status !== 'matched') {
       smallEndCorrection.value = Number(lv.small_end_correction_mm)

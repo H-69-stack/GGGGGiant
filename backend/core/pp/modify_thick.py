@@ -608,13 +608,13 @@ class Modify_thick_pt:
         df_output = pd.DataFrame({'中心线长度(mm)': x1, '壁厚(mm)': x2})
         seg_in = dict(segments) if segments else {}
 
-        # 手工 TL/T（含过渡段）已完整时直接沿用，避免再检测误差
+        # 手工 / QA 已给出 T 与 TL（含单段 T1+TL1）时直接沿用，避免再按 STP 形线检测覆盖图纸长
         n_t = sum(1 for k in ('T1', 'T2', 'T3', 'T4') if float(seg_in.get(k) or 0) > 0)
         has_structure = any(
             float(seg_in.get(k) or 0) > 0
             for k in ('TLM1', 'TLM2', 'TLM3', 'TL1', 'TL2', 'TL3', 'TL4')
         )
-        if n_t >= 2 and has_structure:
+        if n_t >= 1 and has_structure:
             return df_output, seg_in
 
         # 分段识别允许对副本 round，不影响返回曲线

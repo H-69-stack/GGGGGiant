@@ -80,6 +80,7 @@ def _tp_params_from_design(design: dict) -> list[dict]:
         {'参数': 'D', '值': f('D2')},
         {'参数': 'T_LR', '值': f('LL1')},
         {'参数': 'T_L', '值': f('L2')},
+        {'参数': 'L4', '值': f('L4')},
         {'参数': '车种规格', '值': vehicle},
     ]
     return mapped

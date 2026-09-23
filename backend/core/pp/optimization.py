@@ -8,6 +8,7 @@ import random
 import time
 from typing import Dict, Any, List, Callable, Tuple
 
+from .process_length import require_process_length
 from .legacy_opt import (
     opt_nor_kuo,
     opt_nor_taper,
@@ -439,10 +440,7 @@ class ProcessOptimizer:
         self.D1 = round(float(np.max(valid)) / np.pi, 2)
 
     def _calculate_total_length(self):
-        if 'actual_z_length' in self.analysis_results and self.analysis_results['actual_z_length']:
-            self.L = self.analysis_results['actual_z_length']
-        else:
-            raise ValueError("缺少actual_z_length数据。")
+        self.L = require_process_length(self.analysis_results)
         self.L4 = self.segments.get('TL4', 0)
 
     def _initialize_population(self, population_size=None):
@@ -761,6 +759,7 @@ def available_pp_methods() -> List[str]:
 def _prepare_analysis_results_for_legacy(analysis_results: Dict[str, Any]) -> Dict[str, Any]:
     """Legacy optimizers expect pandas DataFrame in wall_thickness_data."""
     out = dict(analysis_results or {})
+    out.pop("actual_z_length", None)
     wt = out.get("wall_thickness_data") or []
     out["wall_thickness_data"] = _coerce_wall_thickness_table(wt)
     return out
