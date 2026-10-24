@@ -6,6 +6,7 @@ from typing import Dict, Any, List
 import time
 import math
 from core.pp.process_length import require_process_length
+from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
 #7.14仅taper抽，因为只能使外径变小，所以D0=D1，不用求解D0，仅求解适应度
 #7.20判断是否需要增加普通抽，普通抽改变外径和壁厚
 
@@ -269,6 +270,15 @@ class OPT_TP:
         L4 = self.L4  # 获取直线段长度
         L2 = max(0, self.L - L4)
         self.L2 = L2
+        adjusted_d0 = assign_draw_blank_d0(
+            self, individual, '普通抽+TP抽', Dn, T0,
+            d2=self.D2, l1=L1, l2=L2, max_d0=150, provisional_d0=D0,
+        )
+        mandrel_ok = adjusted_d0 is not None
+        if mandrel_ok:
+            D0 = adjusted_d0
+        elif D0 <= 2 * T0:
+            D0 = round(2 * T0 + 1, self.d_precision)
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.Ln = self.calculate_new_length(D0,T0,L0,self.Dn,self.T3)
@@ -380,6 +390,8 @@ class OPT_TP:
             # print(T0,self.T1,self.T2)
             #print('不满足壁厚约束')
 
+        if not mandrel_ok:
+            fitness -= MANDREL_INFEASIBLE_PENALTY
 
         return fitness
 
@@ -509,21 +521,15 @@ class OPT_TP:
             raise ValueError("无效的直径范围：D1必须大于D3")
 
         self.Dn = self.D1
-        # 确定D0的搜索范围，取整数
         min_D0 = int(self.Dn) + 1
-        max_D0 = 150
         min_T0 = round(self.T1, 1) + 0.1
         max_T0 = 5.0
         all_solutions = []
-        for D0 in range(min_D0, max_D0 + 1):
-            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
-                T0 = round(float(T0), 1)
-                individual = {'D0': D0, 'T0': T0}
-                # 计算适应度
-                fitness = self._calculate_fitness2(individual)
-                # 保存当前方案
-                all_solutions.append((D0, T0, fitness))
-                # 按适应度从高到低排序
+        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+            T0 = round(float(T0), 1)
+            individual = {'D0': min_D0, 'T0': T0}
+            fitness = self._calculate_fitness2(individual)
+            all_solutions.append((individual['D0'], T0, fitness))
         all_solutions.sort(key=lambda x: x[2], reverse=True)
 
         # 提取前三个最佳方案
@@ -542,7 +548,7 @@ class OPT_TP:
                 'description': self._get_solution_description(i + 1, fitness),
 
                 # 素材参数 - 使用传入的精度参数
-                'D0': round(D0, self.d_precision),  # 素材外径
+                'D0': round(individual['D0'], self.d_precision),  # 素材外径
                 'T0': round(T0, self.t_precision),  # 素材壁厚
                 'L0': round(L0, self.l_precision),  # 素材长度
 

@@ -52,7 +52,8 @@
               </el-select>
             </el-form-item>
             <el-form-item label="额外壁厚">
-              <el-switch v-model="form.normalAdd" />
+              <el-switch v-model="form.normalAdd" :disabled="extraWallLocked" />
+              <span v-if="extraWallLocked" class="switch-hint">壁厚不超过两段时不能开启</span>
             </el-form-item>
           </el-col>
         </el-row>
@@ -150,6 +151,22 @@ const allMoldsMap = ref({})
 const designOptions = ref([])
 const selectedDesignId = ref(null)
 
+function positiveWallCount(rows) {
+  let count = 0
+  for (const row of rows || []) {
+    const name = String(row['参数'] ?? '').trim()
+    if (!/^T\d+$/.test(name)) continue
+    const value = Number.parseFloat(row['值'])
+    if (Number.isFinite(value) && value > 0) count += 1
+  }
+  return count
+}
+
+const extraWallLocked = computed(() => {
+  if (!tubeParams.value.length) return false
+  return positiveWallCount(tubeParams.value) <= 2
+})
+
 const availableMolds = computed(() => {
   const moldKey = form.normalAdd ? `${form.machineType} forming` : form.machineType
   return allMoldsMap.value[moldKey] || allMoldsMap.value[form.machineType] || []
@@ -189,6 +206,10 @@ onMounted(async () => {
 watch(() => form.machineType, (newType) => {
   const moldKey = form.normalAdd ? `${newType} forming` : newType
   form.moldList = [...(allMoldsMap.value[moldKey] || allMoldsMap.value[newType] || [])]
+})
+
+watch(extraWallLocked, (locked) => {
+  if (locked) form.normalAdd = false
 })
 
 watch(() => form.normalAdd, () => {
@@ -237,6 +258,7 @@ async function handleLoad() {
 }
 
 async function handleCalculate() {
+  if (extraWallLocked.value) form.normalAdd = false
   loadingCalc.value = true
   try {
     const { userName, license } = getCalcAuth()
@@ -348,5 +370,10 @@ async function handleExport() {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+.switch-hint {
+  margin-left: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 </style>

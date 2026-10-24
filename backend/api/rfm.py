@@ -160,7 +160,6 @@ def _get_proc(sid, op=None):
 
 
 def _init(results, operation, design=None, source=None):
-    check_measurement_quality(results)
     if operation not in PROCESSOR_MAP:
         raise ValueError('未知操作')
     design = design or {}
@@ -270,7 +269,6 @@ def _generate(kind):
     data = _body()
     sid = data.get('session_id')
     sess = _require(sid)
-    check_measurement_quality(sess)
     op = sess['operation']
     proc = _build_processor_from_sess(sess)
     if kind == 'inner' and op != 'shaping' or kind in ('cavity', 'mandrel') and op != 'belling':

@@ -1,5 +1,6 @@
 """Normal Shrink Tube API."""
 import os
+import re
 import uuid
 import tempfile
 from flask import Blueprint, request, jsonify, send_file
@@ -14,6 +15,22 @@ normal_bp = Blueprint('normal', __name__)
 
 # Session-based calculator storage
 _normal_sessions = {}
+
+
+def positive_wall_count(tube_params) -> int:
+    """大于 0 的壁厚段数。只统计 T1、T2 这类壁厚，长度不计入。"""
+    count = 0
+    for row in tube_params or []:
+        name = str((row or {}).get('参数', '')).strip()
+        if not re.fullmatch(r'T\d+', name):
+            continue
+        try:
+            value = float(row.get('值') or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            count += 1
+    return count
 
 
 def _format_calc_response(calc: ShrinkTubeCalculator) -> dict:
@@ -40,9 +57,11 @@ def _normal_params_from_design(design: dict) -> list[dict]:
         {'参数': 'T1', '值': f('T1')},
         {'参数': 'T2', '值': f('T2')},
         {'参数': 'T3', '值': f('T3')},
+        {'参数': 'T4', '值': f('T4')},
         {'参数': 'L1', '值': f('TL1')},
         {'参数': 'L2', '值': f('TL2')},
         {'参数': 'L3', '值': f('TL3')},
+        {'参数': 'L4', '值': f('TL4')},
         {'参数': 'M1', '值': f('TLM1')},
         {'参数': 'M2', '值': f('TLM2')},
         {'参数': 'L', '值': f('Ln')},
@@ -132,7 +151,7 @@ def calculate():
     data = request.get_json()
     tube_params = data.get('tube_params')
     user_name = data.get('user_name', '/')
-    normal_add = data.get('normal_add', False)
+    normal_add = bool(data.get('normal_add', False)) and positive_wall_count(tube_params) > 2
     mold_list = data.get('mold_list', [])
     machine_type = data.get('machine_type', 'DC0124')
     session_id = data.get('session_id')
@@ -220,7 +239,7 @@ def export():
         calc.load_tube_from_params(df)
         calc.calculate(
             data.get('user_name', '/'),
-            data.get('normal_add', False),
+            bool(data.get('normal_add', False)) and positive_wall_count(tube_params) > 2,
             data.get('mold_list', []),
             data.get('machine_type', 'DC0124')
         )

@@ -949,6 +949,14 @@ def optimize_process_parameters_by_method(
         }
 
 
+def _with_blank_d0(updates, params):
+    """重算后把芯轴约束写回的 D0 交给前端。"""
+    out = dict(updates)
+    if isinstance(params, dict) and params.get("D0") not in (None, ""):
+        out["D0"] = params.get("D0")
+    return out
+
+
 def recalc_solution_by_method(
     analysis_results: Dict[str, Any],
     *,
@@ -995,7 +1003,7 @@ def recalc_solution_by_method(
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
-                "updates": {
+                "updates": _with_blank_d0({
                     "T0": T0, "L1": L1, "L2": L2, "L3": L3, "L0": L0, "Ln": Ln,
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
@@ -1004,7 +1012,7 @@ def recalc_solution_by_method(
                         "area_change4": float(area4) * 100,
                     },
                     "extension_ratio": {"outer": float(ext) * 100},
-                },
+                }, params),
             }
         if pp_method == "加长Taper+TP抽+扩口":
             optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
@@ -1037,7 +1045,7 @@ def recalc_solution_by_method(
                 updates = {"L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}
             else:
                 fit, T0, Ln, L1, L2, L0, area1, area2, area3, area4 = optimizer._calculate_fitness_change2(params)
-                updates = {
+                updates = _with_blank_d0({
                     "T0": T0, "Ln": Ln, "L1": L1, "L2": L2, "L0": L0,
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
@@ -1045,7 +1053,7 @@ def recalc_solution_by_method(
                         "area_change3": float(area3) * 100,
                         "area_change4": float(area4) * 100,
                     },
-                }
+                }, params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
         if pp_method == "普通抽+扩口":
             optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
@@ -1053,14 +1061,14 @@ def recalc_solution_by_method(
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
-                "updates": {
+                "updates": _with_blank_d0({
                     "T0": T0, "L1": L1, "Ln": Ln, "L0": L0,
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
                         "area_change2": float(area2) * 100,
                         "area_change3": float(area3) * 100,
                     },
-                },
+                }, params),
             }
         if pp_method == "TP抽+扩口":
             optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
@@ -1078,7 +1086,7 @@ def recalc_solution_by_method(
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
-                "updates": {
+                "updates": _with_blank_d0({
                     "T0": T0, "L1": L1, "L3": L3, "Ln": Ln, "L0": L0,
                     "Dn": safe_params.get("Dn"),
                     "area_change_rate": {
@@ -1087,7 +1095,7 @@ def recalc_solution_by_method(
                         "area_change3": float(area3) * 100,
                     },
                     "extension_ratio": {"outer": float(ext) * 100},
-                },
+                }, safe_params),
             }
         if pp_method == "普通抽+Taper":
             optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
@@ -1096,7 +1104,7 @@ def recalc_solution_by_method(
             return {
                 "success": True,
                 "fitness": round(float(fit), 4),
-                "updates": {
+                "updates": _with_blank_d0({
                     "T0": T0, "L3": L3, "Ln": Ln, "L0": L0,
                     "area_change_rate": {
                         "area_change1": float(area1) * 100,
@@ -1104,7 +1112,7 @@ def recalc_solution_by_method(
                         "area_change3": float(area3) * 100,
                     },
                     "extension_ratio": {"outer": float(ext) * 100},
-                },
+                }, params),
             }
         return {"success": False, "error": f"不支持的模式: {pp_method}"}
     except Exception as e:

@@ -136,9 +136,9 @@
         </div>
         <div class="stats-card" v-if="thicknessStats">
           <h3>壁厚</h3>
-          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(3) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(3) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(3) }} / {{ thicknessStats.max_mm?.toFixed(3) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(2) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(2) }} mm</span></div>
+          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(2) }} / {{ thicknessStats.max_mm?.toFixed(2) }} mm</span></div>
           <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value">{{ thicknessStats.count }}</span></div>
         </div>
       </div>
@@ -168,7 +168,7 @@
                 <td>{{ i }}</td>
                 <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
                 <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
-                <td>{{ sec.wall_thickness?.toFixed(3) ?? '-' }}</td>
+                <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
                 <td :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : '' }">{{ sec.measurement_status === 'extrapolated' ? '外推' : sec.measurement_status === 'needs_review' ? '待复核' : '测量' }}</td>
               </tr>
             </tbody>
@@ -250,7 +250,7 @@
 
             <div class="manual-row">
               <span class="manual-label">各段壁厚 (mm)</span>
-              <div class="thk-inputs">
+              <div class="thk-inputs with-rec">
                 <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
                   <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
                   <input
@@ -261,44 +261,14 @@
                     min="0"
                     @input="updateThickness(i, $event.target.value)"
                   >
-                </div>
-              </div>
-            </div>
-
-            <div class="manual-row" v-if="manualSegmentCount > 1">
-              <span class="manual-label">壁厚区间</span>
-              <div class="slider-block">
-                <div
-                  ref="sliderTrackRef"
-                  class="slider-track"
-                  @mousedown="onTrackMouseDown"
-                >
-                  <div
-                    v-for="(zone, i) in zoneRanges"
-                    :key="`zone-${i}`"
-                    class="slider-zone"
-                    :class="{ transition: zone.isTransition }"
-                    :style="{
-                      left: (zone.start / centerlineLength * 100) + '%',
-                      width: ((zone.end - zone.start) / centerlineLength * 100) + '%',
-                      background: zone.color,
-                    }"
-                  ></div>
-                  <div
-                    v-for="(b, i) in manualBoundaries"
-                    :key="`thumb-${i}`"
-                    class="slider-thumb"
-                    :class="{ dragging: draggingIdx === i }"
-                    :style="{ left: (b / centerlineLength * 100) + '%' }"
-                    @mousedown.stop="startDrag(i, $event)"
-                  ></div>
+                  <span class="thk-rec">推荐 {{ recommendationText(`T${i + 1}`) }}</span>
                 </div>
               </div>
             </div>
 
             <div class="manual-row">
               <span class="manual-label">图纸长度 (mm)</span>
-              <div class="thk-inputs">
+              <div class="thk-inputs with-rec">
                 <div class="thk-input-block" v-for="key in drawingLengthKeys" :key="`draw-${key}`">
                   <span class="thk-tag" :class="{ transition: key.startsWith('TLM') }">{{ key }}</span>
                   <input
@@ -310,6 +280,7 @@
                     :placeholder="drawingLengthPlaceholder(key)"
                     @input="updateDrawingLength(key, $event.target.value)"
                   >
+                  <span class="thk-rec">推荐 {{ recommendationText(key) }}</span>
                 </div>
               </div>
               <div class="drawing-total">
@@ -541,7 +512,23 @@
       </div>
 
       <div class="save-bar" v-if="infoReady">
-        <span class="save-bar-hint">确认壁厚分段与形线来源后保存</span>
+        <div class="grind-allowance">
+          <span class="grind-label">加研磨余量</span>
+          <el-switch v-model="grindAllowanceOn" />
+          <template v-if="grindAllowanceOn">
+            <el-input-number
+              v-model="grindAllowanceMm"
+              :min="0"
+              :step="0.1"
+              :precision="3"
+              :controls="false"
+              placeholder="余量"
+            />
+            <span class="grind-unit">mm</span>
+            <span class="save-bar-hint">壁厚增加该余量，外径周长按直径增加两倍余量，内径不变</span>
+          </template>
+          <span v-else class="save-bar-hint">确认壁厚分段与形线来源后保存</span>
+        </div>
         <button class="action-btn primary" @click="handleSaveToDb">保存到数据库</button>
       </div>
     </main>
@@ -576,6 +563,8 @@ const sampleInterval = ref(1.0)
 const selectedFile = ref(null)
 const isDragOver = ref(false)
 const analyzing = ref(false)
+const grindAllowanceOn = ref(false)
+const grindAllowanceMm = ref(0.2)
 const sessionId = ref('')
 const progressPct = ref(0)
 const progressMsg = ref('')
@@ -644,8 +633,11 @@ let thickChart = null
 // stable thickness zones; transitions linearly interpolate.
 const manualSegmentCount = ref(2)
 const manualThicknesses = ref([])
-const manualBoundaries = ref([])
 const drawingLengths = ref({ TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null })
+const wallRecommendations = ref({
+  T1: null, T2: null, T3: null, T4: null,
+  TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
+})
 const lengthBusy = ref(false)
 const lengthHint = ref('')
 const needsTrimSide = ref(false)
@@ -657,8 +649,6 @@ const keyBusy = ref(false)
 const keyCandidates = ref([])
 const keySearchMessage = ref('')
 const selectedKeyCandidate = ref(null)
-const sliderTrackRef = ref(null)
-const draggingIdx = ref(-1)
 const segPalette = ['#1478ff', '#5fb8b0', '#ffa726', '#ef5350']
 
 // File input ref
@@ -705,12 +695,6 @@ const perimeterChartSubtitle = computed(() => {
 })
 
 // ── Manual segmentation: helpers + computed ──
-function hexAlpha(hex, a) {
-  const r = parseInt(hex.slice(1, 3), 16)
-  const g = parseInt(hex.slice(3, 5), 16)
-  const b = parseInt(hex.slice(5, 7), 16)
-  return `rgba(${r},${g},${b},${a})`
-}
 function segColor(i) { return segPalette[i % segPalette.length] }
 
 function drawingKeysForCount(n) {
@@ -730,6 +714,81 @@ const drawingLengthTotal = computed(() => {
   })
   return sum
 })
+function roundWall2(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.round(n * 100) / 100
+}
+
+function wallThicknessAt(curve, position) {
+  const points = []
+  for (const point of curve || []) {
+    const x = Number(point?.cumulative_length)
+    const y = Number(point?.wall_thickness)
+    if (Number.isFinite(x) && Number.isFinite(y)) points.push({ x, y })
+  }
+  const target = Number(position)
+  if (!points.length || !Number.isFinite(target)) return null
+  if (target <= points[0].x) return points[0].y
+  const last = points[points.length - 1]
+  if (target >= last.x) return last.y
+  for (let index = 1; index < points.length; index += 1) {
+    const right = points[index]
+    const left = points[index - 1]
+    if (target <= right.x) {
+      const span = right.x - left.x
+      const ratio = span > 0 ? (target - left.x) / span : 0
+      return left.y + ratio * (right.y - left.y)
+    }
+  }
+  return last.y
+}
+
+function applyPreparedWallCurve(sections, curve) {
+  const next = (sections || []).map((sec) => {
+    if (!sec || sec.wall_thickness == null) return sec
+    const thickness = roundWall2(wallThicknessAt(curve, sec.cumulative_length))
+    if (thickness == null) return sec
+    return { ...sec, wall_thickness: thickness }
+  })
+  sectionsFull.value = next
+  const values = next.map(sec => sec?.wall_thickness).filter(value => Number.isFinite(value))
+  if (values.length && thicknessStats.value) {
+    const sorted = [...values].sort((a, b) => a - b)
+    const mid = Math.floor(sorted.length / 2)
+    const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    const mean = values.reduce((sum, value) => sum + value, 0) / values.length
+    thicknessStats.value = {
+      ...thicknessStats.value,
+      median_mm: roundWall2(median),
+      mean_mm: roundWall2(mean),
+      min_mm: roundWall2(Math.min(...values)),
+      max_mm: roundWall2(Math.max(...values)),
+    }
+  }
+}
+
+function applyWallRecommendations(values) {
+  const next = {
+    T1: null, T2: null, T3: null, T4: null,
+    TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
+  }
+  if (values && typeof values === 'object') {
+    Object.keys(next).forEach((key) => {
+      const n = Number(values[key])
+      next[key] = Number.isFinite(n) && n > 0 ? n : null
+    })
+  }
+  wallRecommendations.value = next
+}
+
+function recommendationText(key) {
+  const value = wallRecommendations.value?.[key]
+  if (value == null || !Number.isFinite(Number(value)) || Number(value) <= 0) return '—'
+  if (String(key).startsWith('TL')) return String(Math.round(Number(value)))
+  return Number(value).toFixed(1)
+}
+
 function drawingLengthPlaceholder(key) {
   if (manualSegmentCount.value === 1 && key === 'TL1') return '总长度，必填'
   if (key === 'TL1') return '必填'
@@ -817,107 +876,33 @@ function buildWallValues() {
   return values
 }
 
-// Per-segment lengths derived from the absolute boundary positions.
-// Global naming: TL1, TLM1, TL2, TLM2, …, TL_N where:
-//   TL_k  = length of the k-th stable wall-thickness zone
-//   TLM_k = length of the k-th transition zone (between stable k and k+1)
-const segmentLengths = computed(() => {
-  const L = centerlineLength.value || 0
-  const N = manualSegmentCount.value
-  const b = manualBoundaries.value
-  const count = 2 * N - 1
-  const items = []
-  for (let p = 0; p < count; p++) {
-    const start = p > 0 ? (b[p - 1] ?? 0) : 0
-    const end = p < count - 1 ? (b[p] ?? L) : L
-    const isTransition = p % 2 === 1
-    const label = isTransition ? `TLM${(p + 1) / 2}` : `TL${p / 2 + 1}`
-    items.push({ label, isTransition, length: Math.max(0, end - start) })
+function profileSpans() {
+  const spans = []
+  let cursor = 0
+  for (const key of drawingKeysForCount(manualSegmentCount.value)) {
+    const length = Number(drawingLengths.value[key])
+    if (!Number.isFinite(length) || length <= 0) break
+    const transition = key.startsWith('TLM')
+    const index = Number(key.replace(/\D/g, '')) - 1
+    const tStart = Number(manualThicknesses.value[index])
+    const tEnd = transition ? Number(manualThicknesses.value[index + 1]) : tStart
+    if (!Number.isFinite(tStart) || (transition && !Number.isFinite(tEnd))) break
+    spans.push({ start: cursor, end: cursor + length, tStart, tEnd, transition })
+    cursor += length
   }
-  return items
-})
-
-// Edit a single segment length. Changing a length shifts the boundaries that
-// follow it so the entered value is honoured and the remainder is absorbed by
-// the final stable segment (keeping the total equal to the centerline length).
-function updateSegmentLength(p, v) {
-  const newLen = parseFloat(v)
-  if (!Number.isFinite(newLen) || newLen < 0) return
-  const L = centerlineLength.value || 0
-  const N = manualSegmentCount.value
-  const count = 2 * N - 1
-  const b = [...manualBoundaries.value]
-  if (!b.length) return
-  const EPS = 0.1
-  if (p >= count - 1) {
-    // Last stable segment: move the final boundary so the remainder = newLen.
-    const last = b.length - 1
-    const lo = last > 0 ? b[last - 1] + EPS : EPS
-    b[last] = Math.min(L - EPS, Math.max(lo, L - newLen))
-    manualBoundaries.value = b
-    return
-  }
-  const start = p > 0 ? b[p - 1] : 0
-  const oldEnd = b[p]
-  let delta = (start + newLen) - oldEnd
-  const minDelta = (start + EPS) - oldEnd
-  const maxDelta = (L - EPS) - b[b.length - 1]
-  delta = Math.max(minDelta, Math.min(maxDelta, delta))
-  for (let i = p; i < b.length; i++) b[i] += delta
-  manualBoundaries.value = b
+  return spans
 }
 
-const zoneRanges = computed(() => {
-  const L = centerlineLength.value || 0
-  const N = manualSegmentCount.value
-  const b = manualBoundaries.value
-  const zones = []
-  if (N === 1) {
-    zones.push({ start: 0, end: L, isTransition: false, color: hexAlpha(segPalette[0], 0.2) })
-    return zones
-  }
-  for (let k = 0; k < N; k++) {
-    const stableStart = k === 0 ? 0 : (b[2 * k - 1] ?? 0)
-    const stableEnd = k === N - 1 ? L : (b[2 * k] ?? L)
-    zones.push({
-      start: stableStart,
-      end: stableEnd,
-      isTransition: false,
-      color: hexAlpha(segPalette[k], 0.22),
-    })
-    if (k < N - 1) {
-      zones.push({
-        start: b[2 * k] ?? 0,
-        end: b[2 * k + 1] ?? L,
-        isTransition: true,
-        color: '#e4e7ed',
-      })
-    }
-  }
-  return zones
-})
-
 function manualThicknessAt(x) {
-  const L = centerlineLength.value
-  const N = manualSegmentCount.value
-  const b = manualBoundaries.value
-  const T = manualThicknesses.value
-  if (!T.length) return 0
-  if (N === 1) return T[0]
-  for (let k = 0; k < N; k++) {
-    const stableStart = k === 0 ? 0 : b[2 * k - 1]
-    const stableEnd = k === N - 1 ? L : b[2 * k]
-    if (x >= stableStart && x <= stableEnd) return T[k]
-    if (k < N - 1) {
-      const ts = b[2 * k], te = b[2 * k + 1]
-      if (x > ts && x < te) {
-        const w = te - ts
-        const r = w > 0 ? (x - ts) / w : 0
-        return T[k] + (T[k + 1] - T[k]) * r
-      }
-    }
+  const pos = Number(x)
+  if (!Number.isFinite(pos)) return null
+  for (const span of profileSpans()) {
+    if (pos + 1e-9 < span.start || pos - 1e-9 > span.end) continue
+    if (!span.transition || span.end <= span.start) return span.tStart
+    const ratio = (pos - span.start) / (span.end - span.start)
+    return span.tStart + (span.tEnd - span.tStart) * ratio
   }
-  return T[N - 1]
+  return null
 }
 
 function hasManualConfirmedCurve() {
@@ -936,26 +921,12 @@ function hasManualConfirmedCurve() {
 function sectionThicknessForDisplay(sec) {
   if (!sec) return null
   if (!hasManualConfirmedCurve()) return sec.wall_thickness ?? null
-  const L = centerlineLength.value || 0
-  const s = Number(sec.cumulative_length || 0)
-  const x = Math.max(0, Math.min(L, s))
-  const t = manualThicknessAt(x)
+  const t = manualThicknessAt(sec.cumulative_length || 0)
   return Number.isFinite(t) ? t : (sec.wall_thickness ?? null)
 }
 
 function setSegmentCount(n) {
-  const L = centerlineLength.value || 1
   manualSegmentCount.value = n
-  // Evenly distribute boundaries across the centerline. We split the
-  // pipe into 2N-1 equal slots so stable zones and transitions get equal width.
-  const slotCount = 2 * n - 1
-  const slot = L / slotCount
-  const b = []
-  for (let k = 0; k < n - 1; k++) {
-    b.push((2 * k + 1) * slot)
-    b.push((2 * k + 2) * slot)
-  }
-  manualBoundaries.value = b
 
   // Pre-fill thicknesses from analysis median, preserving any
   // user-edited values from a previous segment count.
@@ -979,55 +950,36 @@ function updateThickness(i, v) {
   manualThicknesses.value = arr
 }
 
-function updateBoundary(i, v) {
-  const num = parseFloat(v)
-  if (!Number.isFinite(num)) return
-  const L = centerlineLength.value
-  const b = [...manualBoundaries.value]
-  const lo = i > 0 ? b[i - 1] + 0.1 : 0
-  const hi = i < b.length - 1 ? b[i + 1] - 0.1 : L
-  b[i] = Math.min(hi, Math.max(lo, num))
-  manualBoundaries.value = b
+function thicknessAxisLimits(values) {
+  const nums = values.map(Number).filter(value => Number.isFinite(value))
+  if (!nums.length) return null
+  const low = Math.min(...nums)
+  const high = Math.max(...nums)
+  const span = high - low
+  const pad = span > 1e-9 ? span / 3 : Math.max(Math.abs(low) * 0.2, 0.2)
+  return { min: low - pad, max: high + pad }
 }
 
-function startDrag(i, evt) {
-  draggingIdx.value = i
-  evt.preventDefault()
-  window.addEventListener('mousemove', onDragMove)
-  window.addEventListener('mouseup', endDrag)
-}
-function onDragMove(evt) {
-  if (draggingIdx.value < 0 || !sliderTrackRef.value) return
-  const rect = sliderTrackRef.value.getBoundingClientRect()
-  const t = (evt.clientX - rect.left) / Math.max(1, rect.width)
-  const pos = Math.max(0, Math.min(1, t)) * centerlineLength.value
-  updateBoundary(draggingIdx.value, pos)
-}
-function endDrag() {
-  draggingIdx.value = -1
-  window.removeEventListener('mousemove', onDragMove)
-  window.removeEventListener('mouseup', endDrag)
-}
-function onTrackMouseDown(evt) {
-  if (!sliderTrackRef.value || !manualBoundaries.value.length) return
-  const rect = sliderTrackRef.value.getBoundingClientRect()
-  const t = (evt.clientX - rect.left) / Math.max(1, rect.width)
-  const pos = Math.max(0, Math.min(1, t)) * centerlineLength.value
-  let nearest = 0, dist = Infinity
-  manualBoundaries.value.forEach((b, i) => {
-    const d = Math.abs(b - pos)
-    if (d < dist) { dist = d; nearest = i }
-  })
-  updateBoundary(nearest, pos)
-  // Begin drag from the same handle so user can keep dragging without lifting.
-  startDrag(nearest, evt)
+function applyThicknessAxis(chart) {
+  if (!chart?.options?.scales?.y) return
+  const values = []
+  for (const dataset of chart.data.datasets || []) {
+    for (const value of dataset.data || []) values.push(value)
+  }
+  const limits = thicknessAxisLimits(values)
+  if (!limits) return
+  chart.options.scales.y.min = limits.min
+  chart.options.scales.y.max = limits.max
 }
 
 function updateManualOverlay() {
   if (!thickChart || !sectionsFull.value.length) return
   const valid = sectionsFull.value.filter(s => s.wall_thickness != null)
   if (!valid.length) return
-  const overlay = valid.map(s => manualThicknessAt(s.cumulative_length || 0))
+  const overlay = valid.map((s) => {
+    const thickness = manualThicknessAt(s.cumulative_length || 0)
+    return Number.isFinite(thickness) ? thickness : null
+  })
   const existing = thickChart.data.datasets.findIndex(d => d._role === 'manual')
   const meta = {
     _role: 'manual',
@@ -1040,12 +992,14 @@ function updateManualOverlay() {
     pointRadius: 0,
     fill: false,
     tension: 0,
+    spanGaps: false,
   }
   if (existing >= 0) {
     thickChart.data.datasets[existing] = meta
   } else {
     thickChart.data.datasets.push(meta)
   }
+  applyThicknessAxis(thickChart)
   thickChart.update('none')
 }
 
@@ -1062,7 +1016,7 @@ function buildManualSegmentsPayload() {
   return {
     count: manualSegmentCount.value,
     thicknesses: [...manualThicknesses.value],
-    boundaries: [...manualBoundaries.value],
+    boundaries: profileSpans().slice(0, -1).map(span => span.end),
     drawing_lengths: { ...drawingLengths.value },
     centerline_length_mm: centerlineLength.value,
     final_curve,
@@ -1115,7 +1069,8 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
     try {
       const info = await ppApi.sessionInfo(sessionId.value)
       if (info.data?.success) {
-        if (info.data.sections_full?.length) sectionsFull.value = info.data.sections_full
+        if (info.data.sections_full?.length) applyPreparedWallCurve(info.data.sections_full, info.data.wall_curve)
+        if (info.data.wall_recommendations) applyWallRecommendations(info.data.wall_recommendations)
         if (Number(info.data.centerline_length) > 0) {
           centerlineLength.value = Number(info.data.centerline_length)
         }
@@ -1362,8 +1317,8 @@ function resetWorkspace() {
   sectionTableExpanded.value = false
   manualSegmentCount.value = 2
   manualThicknesses.value = []
-  manualBoundaries.value = []
   drawingLengths.value = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
+  applyWallRecommendations(null)
   lengthHint.value = ''
   needsTrimSide.value = false
   keyLength.value = null
@@ -1373,7 +1328,6 @@ function resetWorkspace() {
   keyCandidates.value = []
   keySearchMessage.value = ''
   selectedKeyCandidate.value = null
-  draggingIdx.value = -1
   csPanelVisible.value = false
   csIdx.value = -1
   csInfoText.value = ''
@@ -1780,17 +1734,17 @@ async function loadSessionInfo() {
     const d = res.data
     fileName.value = d.filename || ''
     centerlineLength.value = d.centerline_length || d.actual_z_length || 0
-    sectionsFull.value = d.sections_full || []
     thicknessStats.value = d.thickness_stats || null
+    applyPreparedWallCurve(d.sections_full || [], d.wall_curve)
+    applyWallRecommendations(d.wall_recommendations)
     analysisQuality.value = d.analysis_quality || null
 
     // Stash any previously-saved manual segmentation so the watcher on
     // ``infoReady`` re-applies it after the chart is built.
     const ms = d.manual_segments
-    if (ms && Array.isArray(ms.thicknesses) && Array.isArray(ms.boundaries)) {
+    if (ms && Array.isArray(ms.thicknesses)) {
       manualSegmentCount.value = Number(ms.count) || ms.thicknesses.length || 2
       manualThicknesses.value = ms.thicknesses.map(Number)
-      manualBoundaries.value = ms.boundaries.map(Number)
     }
     if (ms && ms.drawing_lengths && typeof ms.drawing_lengths === 'object') {
       drawingLengths.value = {
@@ -2141,8 +2095,9 @@ function renderThicknessChart() {
   const labels = valid.map(s => s.cumulative_length?.toFixed(0) || '')
   const dataVals = valid.map(s => s.wall_thickness)
   const medianVal = thicknessStats.value?.median_mm
+  const axis = thicknessAxisLimits(medianVal == null ? dataVals : [...dataVals, medianVal])
 
-  const datasets = [{ data: dataVals, borderColor: '#28b45a', backgroundColor: 'rgba(40,180,90,0.1)', borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: '#ffdd00', fill: true, tension: 0.2 }]
+  const datasets = [{ data: dataVals, borderColor: '#28b45a', backgroundColor: 'rgba(40,180,90,0.1)', borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: '#ffdd00', fill: true, tension: 0 }]
   if (medianVal != null) {
     datasets.push({ data: Array(labels.length).fill(medianVal), borderColor: '#f5be2d', borderWidth: 1.5, borderDash: [6, 3], pointRadius: 0, fill: false })
   }
@@ -2168,8 +2123,17 @@ function renderThicknessChart() {
           if (realIdx >= 0) onSectionClick(realIdx)
         }
       },
-      scales: { ...chartDefaults.scales, x: { ...chartDefaults.scales.x, title: { display: true, text: '累计长度 (mm)', color: '#909399' } }, y: { ...chartDefaults.scales.y, title: { display: true, text: '壁厚 (mm)', color: '#909399' } } },
-      plugins: { ...chartDefaults.plugins, legend: { display: false } },
+      scales: { ...chartDefaults.scales, x: { ...chartDefaults.scales.x, title: { display: true, text: '累计长度 (mm)', color: '#909399' } }, y: { ...chartDefaults.scales.y, min: axis?.min, max: axis?.max, title: { display: true, text: '壁厚 (mm)', color: '#909399' }, ticks: { ...chartDefaults.scales.y.ticks, callback: (value) => Number(value).toFixed(1) } } },
+      plugins: {
+        ...chartDefaults.plugins,
+        legend: { display: false },
+        tooltip: {
+          ...chartDefaults.plugins.tooltip,
+          callbacks: {
+            label: (item) => `${Number(item.parsed.y).toFixed(2)} mm`,
+          },
+        },
+      },
     },
   })
   // Re-paint the user-confirmed overlay on top of the freshly built chart.
@@ -2195,7 +2159,7 @@ function onSectionClick(idx) {
   if (!sec) return
   csIdx.value = idx
   const t = sec.wall_thickness
-  csInfoText.value = `周长: ${sec.perimeter?.toFixed(3) || 0} mm${t != null ? ' | 壁厚: ' + t.toFixed(3) + ' mm' : ''} | D=P/π: ${(sec.perimeter / Math.PI).toFixed(3)} mm | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
+  csInfoText.value = `周长: ${sec.perimeter?.toFixed(3) || 0} mm${t != null ? ' | 壁厚: ' + t.toFixed(2) + ' mm' : ''} | D=P/π: ${(sec.perimeter / Math.PI).toFixed(3)} mm | 累计长度: ${sec.cumulative_length?.toFixed(1) || 0} mm`
   csPanelVisible.value = true
   highlightSection(idx)
   syncChartCursors(idx)
@@ -2502,7 +2466,15 @@ async function handleSaveToDb() {
       ElMessage.warning('请先在形线质量检查中选择采用自动读取形线或人工测量形线')
       return
     }
-    const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload(), choice)
+    let grindAllowance = null
+    if (grindAllowanceOn.value) {
+      grindAllowance = Number(grindAllowanceMm.value)
+      if (!Number.isFinite(grindAllowance) || grindAllowance <= 0) {
+        ElMessage.warning('请填写大于 0 的研磨余量，单位 mm')
+        return
+      }
+    }
+    const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload(), choice, grindAllowance)
     if (res.data && res.data.success) {
       ElMessage.success('保存成功')
       await loadTubes()
@@ -2554,24 +2526,19 @@ watch(loadMode, (mode) => {
 watch(infoReady, (ready) => {
   if (ready) {
     const n = manualSegmentCount.value || 2
-    const expectedBoundaries = Math.max(0, 2 * (n - 1))
-    const sized = manualBoundaries.value.length === expectedBoundaries
-      && manualThicknesses.value.length === n
-    if (!sized) {
+    if (manualThicknesses.value.length !== n) {
       setSegmentCount(n)
     }
     nextTick(() => updateManualOverlay())
   } else {
     manualSegmentCount.value = 2
     manualThicknesses.value = []
-    manualBoundaries.value = []
   }
 })
 
-// Live overlay: refresh the dashed "user-confirmed" line in the thickness
-// chart whenever the segmentation panel changes.
+// Live overlay: refresh the dashed line from the entered thicknesses and lengths.
 watch(
-  [manualSegmentCount, manualThicknesses, manualBoundaries],
+  [manualSegmentCount, manualThicknesses, drawingLengths],
   () => updateManualOverlay(),
   { deep: true }
 )
@@ -2982,6 +2949,9 @@ watch(
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 10px;
 }
+.thk-inputs.with-rec {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
 .thk-input-block {
   display: flex;
   align-items: center;
@@ -3017,48 +2987,13 @@ watch(
   color: #000;
   -webkit-text-fill-color: #000;
 }
-
-.slider-block { display: flex; flex-direction: column; gap: 12px; }
-.slider-track {
-  position: relative;
-  height: 36px;
-  border-radius: 18px;
-  background: #ecedef;
-  overflow: visible;
-  cursor: pointer;
-}
-.slider-zone {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  pointer-events: none;
-}
-.slider-zone:first-child { border-radius: 18px 0 0 18px; }
-.slider-zone:last-child { border-radius: 0 18px 18px 0; }
-.slider-zone.transition {
-  background: repeating-linear-gradient(
-    45deg,
-    #e8e8e8 0 4px,
-    #f4f4f4 4px 8px
-  ) !important;
-}
-.slider-thumb {
-  position: absolute;
-  top: 50%;
-  width: 18px;
-  height: 44px;
-  border-radius: 6px;
-  background: #fff;
-  border: 2px solid #3366ff;
-  transform: translate(-50%, -50%);
-  cursor: ew-resize;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
-  transition: box-shadow 0.15s;
-  z-index: 2;
-}
-.slider-thumb:hover,
-.slider-thumb.dragging {
-  box-shadow: 0 0 0 5px rgba(51, 102, 255, 0.18);
+.thk-rec {
+  flex: none;
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: #909399;
+  white-space: nowrap;
 }
 
 .boundary-inputs {
@@ -3094,16 +3029,6 @@ watch(
   font-size: 13px;
   color: #606266;
 }
-.slider-empty {
-  font-size: 14px;
-  color: #606266;
-  padding: 14px 12px;
-  background: #f8fafc;
-  border: 1px dashed #dcdfe6;
-  border-radius: 8px;
-  text-align: center;
-}
-
 /* ═══════════ MAIN AREA ═══════════ */
 .main-area {
   flex: 1;
@@ -3368,11 +3293,26 @@ watch(
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 16px;
   padding: 10px 16px;
   background: #fff;
   border-top: 1px solid #e4e7ed;
+}
+.grind-allowance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.grind-label,
+.grind-unit {
+  font-size: 13px;
+  color: #303133;
+}
+.grind-allowance :deep(.el-input-number) {
+  width: 110px;
 }
 .save-bar-hint {
   font-size: 13px;

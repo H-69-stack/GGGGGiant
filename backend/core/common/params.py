@@ -20,6 +20,21 @@ def format_length_value(value):
         return str(value)
 
 
+def relief_hole_values(diameters):
+    """减重孔：d1–d4 中大于 0 的最小值大于 50 时，直径 30、深度 400，否则都为 0。"""
+    positive = []
+    for value in diameters:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            positive.append(number)
+    if positive and min(positive) > 50:
+        return '30', '400'
+    return '0', '0'
+
+
 def format_dxf_text(label, value):
     """Format a DXF TEXT fill: length labels become integers, others unchanged."""
     if label in DXF_LENGTH_LABELS:

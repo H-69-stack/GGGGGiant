@@ -349,6 +349,293 @@ def detect_wall_thickness_segments(
     }
 
 
+_RECOMMEND_LENGTH_KEYS = ("TL1", "TLM1", "TL2", "TLM2", "TL3", "TLM3", "TL4")
+_RECOMMEND_THICKNESS_KEYS = {"TL1": "T1", "TL2": "T2", "TL3": "T3", "TL4": "T4"}
+_PLATEAU_TOLERANCE_MM = 0.1
+_MIN_OUTLIER_PLATEAU_MM = 20.0
+
+
+def _empty_wall_fields() -> Dict[str, Optional[float]]:
+    fields: Dict[str, Optional[float]] = {key: None for key in _RECOMMEND_LENGTH_KEYS}
+    for key in _RECOMMEND_THICKNESS_KEYS.values():
+        fields[key] = None
+    return fields
+
+
+def _wall_grid(sections_full: List[Dict[str, Any]]):
+    lengths: List[float] = []
+    thicknesses: List[float] = []
+    for section in sections_full or []:
+        position = section.get("cumulative_length")
+        thickness = section.get("wall_thickness")
+        if position is None or thickness is None:
+            continue
+        try:
+            lengths.append(float(position))
+            thicknesses.append(float(thickness))
+        except (TypeError, ValueError):
+            continue
+    if len(lengths) < 10:
+        return None
+    lengths_arr = np.asarray(lengths, dtype=float)
+    thickness_arr = np.asarray(thicknesses, dtype=float)
+    grid_lengths = np.arange(lengths_arr[0], lengths_arr[-1] + 1e-9, 1.0)
+    grid_thickness = np.interp(grid_lengths, lengths_arr, thickness_arr)
+    return grid_lengths, grid_thickness
+
+
+def _plateau_thickness(grid_thickness: np.ndarray, start: int, end: int) -> float:
+    return round(float(np.median(grid_thickness[start: end + 1])), 1)
+
+
+def _split_plateau_outliers(
+    runs: List[Dict[str, Any]],
+    grid_lengths: np.ndarray,
+    grid_thickness: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Pull 1.46-type ripples back into a 1.4 plateau.
+
+    A sample within 0.1 mm of the plateau's 1-decimal thickness stays on
+    that plateau. A run farther than 0.1 mm becomes its own plateau only
+    when it is at least 20 mm long. Shorter spikes are absorbed.
+    """
+    split_runs: List[Dict[str, Any]] = []
+    for run in runs:
+        if run.get("label") != _FLAT_LABEL or int(run["end"]) <= int(run["start"]):
+            split_runs.append(run)
+            continue
+        start = int(run["start"])
+        end = int(run["end"])
+        plateau = _plateau_thickness(grid_thickness, start, end)
+        deviant = np.abs(grid_thickness[start: end + 1] - plateau) > _PLATEAU_TOLERANCE_MM + 1e-9
+        pieces: List[Dict[str, Any]] = []
+        cursor = 0
+        count = end - start + 1
+        while cursor < count:
+            nxt = cursor
+            while nxt < count and bool(deviant[nxt]) == bool(deviant[cursor]):
+                nxt += 1
+            piece_start = start + cursor
+            piece_end = start + nxt - 1
+            is_deviant = bool(deviant[cursor])
+            if nxt < count:
+                piece_length = float(grid_lengths[start + nxt] - grid_lengths[piece_start])
+            else:
+                piece_length = float(run["length_mm"]) - sum(item["length_mm"] for item in pieces)
+            if is_deviant and piece_length < _MIN_OUTLIER_PLATEAU_MM:
+                is_deviant = False
+            pieces.append({
+                "deviant": is_deviant,
+                "start": piece_start,
+                "end": piece_end,
+                "length_mm": piece_length,
+            })
+            cursor = nxt
+        merged: List[Dict[str, Any]] = []
+        for piece in pieces:
+            if merged and merged[-1]["deviant"] == piece["deviant"]:
+                merged[-1]["end"] = piece["end"]
+                merged[-1]["length_mm"] += piece["length_mm"]
+            else:
+                merged.append(dict(piece))
+        if len(merged) == 1 and not merged[0]["deviant"]:
+            split_runs.append(run)
+            continue
+        for index, piece in enumerate(merged):
+            if index > 0:
+                boundary = int(merged[index - 1]["end"])
+                split_runs.append({
+                    "label": _TRANS_LABEL,
+                    "start": boundary,
+                    "end": boundary,
+                    "length_mm": 0.0,
+                    "mean_thickness": plateau,
+                    "median_thickness": plateau,
+                    "std_thickness": 0.0,
+                    "min_thickness": plateau,
+                    "max_thickness": plateau,
+                })
+            stats = _segment_stats(grid_lengths, grid_thickness, piece["start"], piece["end"])
+            stats["length_mm"] = float(piece["length_mm"])
+            split_runs.append({
+                "label": _FLAT_LABEL,
+                "start": piece["start"],
+                "end": piece["end"],
+                **stats,
+            })
+    return split_runs
+
+
+def _collapse_same_plateau_gaps(
+    runs: List[Dict[str, Any]],
+    grid_thickness: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Join a bump that leaves a plateau and comes back to the same thickness.
+
+    A 1.46 ripple between two 1.4 plateaus is not a new wall. A 1.60 run is
+    separated later, after the surrounding samples are one plateau again.
+    """
+    current = list(runs)
+    changed = True
+    while changed:
+        changed = False
+        merged: List[Dict[str, Any]] = []
+        index = 0
+        while index < len(current):
+            if index + 2 < len(current):
+                left, middle, right = current[index: index + 3]
+                same_labels = (
+                    left.get("label") == _FLAT_LABEL
+                    and middle.get("label") == _TRANS_LABEL
+                    and right.get("label") == _FLAT_LABEL
+                )
+                if same_labels and int(left["end"]) >= int(left["start"]) and int(right["end"]) >= int(right["start"]):
+                    left_t = _plateau_thickness(grid_thickness, int(left["start"]), int(left["end"]))
+                    right_t = _plateau_thickness(grid_thickness, int(right["start"]), int(right["end"]))
+                    if left_t == right_t:
+                        merged.append({
+                            "label": _FLAT_LABEL,
+                            "start": int(left["start"]),
+                            "end": int(right["end"]),
+                            "length_mm": float(left["length_mm"]) + float(middle["length_mm"]) + float(right["length_mm"]),
+                            "mean_thickness": left_t,
+                            "median_thickness": left_t,
+                            "std_thickness": 0.0,
+                            "min_thickness": left_t,
+                            "max_thickness": left_t,
+                        })
+                        index += 3
+                        changed = True
+                        continue
+            merged.append(current[index])
+            index += 1
+        current = merged
+    return current
+
+
+def _segment_uploaded_wall(sections_full: List[Dict[str, Any]]):
+    grid = _wall_grid(sections_full)
+    if grid is None:
+        return None
+    grid_lengths, grid_thickness = grid
+    smoothed = _smooth(grid_thickness, window=11, poly=2)
+    baseline = np.abs(np.gradient(smoothed, grid_lengths))
+    slope_threshold = max(float(np.percentile(baseline, 35)) * 2.5, 0.005)
+    labels = _label_flat_or_transition(grid_lengths, smoothed, slope_threshold, 20.0, 5.0)
+    raw_runs = _runs_from_labels(labels)
+    enriched: List[Dict[str, Any]] = []
+    for index, run in enumerate(raw_runs):
+        start, end = int(run["start"]), int(run["end"])
+        stats = _segment_stats(grid_lengths, grid_thickness, start, end)
+        if index + 1 < len(raw_runs):
+            stats["length_mm"] = float(grid_lengths[raw_runs[index + 1]["start"]] - grid_lengths[start])
+        enriched.append({**run, **stats})
+    collapsed = _collapse_same_plateau_gaps(enriched, grid_thickness)
+    split_runs = _split_plateau_outliers(collapsed, grid_lengths, grid_thickness)
+    return grid_lengths, grid_thickness, _normalise_to_seven(split_runs)
+
+
+def _fields_from_runs(
+    runs: List[Dict[str, Any]],
+    grid_thickness: np.ndarray,
+) -> Dict[str, Optional[float]]:
+    fields = _empty_wall_fields()
+    for index, run in enumerate(runs):
+        if index >= len(_RECOMMEND_LENGTH_KEYS):
+            break
+        length = int(round(float(run["length_mm"])))
+        if length <= 0:
+            continue
+        key = _RECOMMEND_LENGTH_KEYS[index]
+        fields[key] = length
+        thickness_key = _RECOMMEND_THICKNESS_KEYS.get(key)
+        if thickness_key and run.get("label") == _FLAT_LABEL and int(run["end"]) >= int(run["start"]):
+            fields[thickness_key] = _plateau_thickness(grid_thickness, int(run["start"]), int(run["end"]))
+    return fields
+
+
+def _rebuild_wall_curve(
+    grid_lengths: np.ndarray,
+    grid_thickness: np.ndarray,
+    runs: List[Dict[str, Any]],
+) -> List[Dict[str, float]]:
+    """Plateaus become their 1-decimal thickness. Transitions are straight lines."""
+    rebuilt = np.array(grid_thickness, dtype=float, copy=True)
+    plateau_t: Dict[int, float] = {}
+    for index, run in enumerate(runs):
+        if run.get("label") != _FLAT_LABEL or float(run["length_mm"]) <= 0:
+            continue
+        start, end = int(run["start"]), int(run["end"])
+        if end < start:
+            continue
+        plateau_t[index] = _plateau_thickness(grid_thickness, start, end)
+
+    def _neighbor(index: int, step: int) -> Optional[float]:
+        cursor = index + step
+        while 0 <= cursor < len(runs):
+            if cursor in plateau_t:
+                return plateau_t[cursor]
+            cursor += step
+        return None
+
+    for index, run in enumerate(runs):
+        if float(run["length_mm"]) <= 0:
+            continue
+        start, end = int(run["start"]), int(run["end"])
+        if end < start:
+            continue
+        if run.get("label") == _FLAT_LABEL and index in plateau_t:
+            rebuilt[start: end + 1] = plateau_t[index]
+            continue
+        if run.get("label") != _TRANS_LABEL:
+            continue
+        left = _neighbor(index, -1)
+        right = _neighbor(index, 1)
+        if left is None and right is None:
+            continue
+        if left is None:
+            left = right
+        if right is None:
+            right = left
+        span = max(end - start, 1)
+        for offset, point in enumerate(range(start, end + 1)):
+            rebuilt[point] = left + (offset / span) * (right - left)
+    return [
+        {
+            "cumulative_length": round(float(position), 2),
+            "wall_thickness": round(float(thickness), 2),
+        }
+        for position, thickness in zip(grid_lengths, rebuilt)
+    ]
+
+
+def analyze_uploaded_wall(sections_full: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Segment the raw wall curve and rebuild the curve shown after upload.
+
+    Segmentation uses the measured thickness, so a 1.46 ripple is not turned
+    into 1.5 before the plateau is known. Plateau recommendations are the
+    1-decimal median. The rebuilt curve snaps a plateau, including ripples
+    within 0.1 mm, to that value, and draws each transition as a straight
+    line between the neighbouring plateau thicknesses.
+    """
+    empty = {"fields": _empty_wall_fields(), "curve": []}
+    segmented = _segment_uploaded_wall(sections_full)
+    if segmented is None:
+        return empty
+    grid_lengths, grid_thickness, runs = segmented
+    if not runs:
+        return empty
+    return {
+        "fields": _fields_from_runs(runs, grid_thickness),
+        "curve": _rebuild_wall_curve(grid_lengths, grid_thickness, runs),
+    }
+
+
+def recommend_wall_fields(sections_full: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+    """Recommend T1–T4, TL1–TL4 and TLM1–TLM3 from the uploaded wall curve."""
+    return analyze_uploaded_wall(sections_full)["fields"]
+
+
 def thickness_curve_from_tl_t(
     tl_t_values: Dict[str, float],
     step_mm: float = 1.0,

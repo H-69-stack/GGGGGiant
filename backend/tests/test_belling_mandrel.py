@@ -104,10 +104,9 @@ def test_all_belling_outputs_survive_generation_download_save_and_reload(tmp_pat
     assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'belling_length': 20.5}}).status_code == 200
     for route in ('download/', 'download-mandrel/', 'download-cavity/'):
         assert client.get('/api/rfm/'+route+sid).status_code == 400
-    # All independent paths retain the existing measurement quality gate.
     persisted['analysis_quality'] = {'review_station_count': 1}
     api._save_sess(sid, persisted)
-    assert client.post('/api/rfm/generate-mandrel', json={'session_id': sid}).status_code == 400
+    assert client.post('/api/rfm/generate-mandrel', json={'session_id': sid}).status_code == 200
 
 
 def test_design_wall_default_is_authoritative_and_bad_source_rejected(tmp_path, monkeypatch):

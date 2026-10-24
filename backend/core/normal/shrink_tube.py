@@ -16,7 +16,7 @@ from core.common.params import df_to_dict
 from core.normal.tube_model import TubeModelClass
 from core.normal.molds.normal_molds import (
     ADIE, DIEO, ADBT,
-    DC0124_AD03, DC0124_AD03_, DC0124_AD01, DC0124_AD02, DC0124_SS01,
+    DC0124_AD03, DC0124_AD01, DC0124_AD02, DC0124_SS01,
     DC0121_AD03, DC0121_AD04, DC0121_AD01, DC0121_AD02, DC0121_SS01,
     DC0125_AD07, DC0125_AD06_F, DC0125_AD06_S, DC0125_SS01,
 )
@@ -132,19 +132,11 @@ class ShrinkTubeCalculator:
 
         self.mold_objects = {}
 
-        # Parse tube parameters
-        params = df_to_dict(self.tube_df_params)
-        D = float(params.get('D', 0))
-        Tx = {k: float(v) for k, v in params.items() if k.startswith('T') and k != 'T'}
-
-        # Create mold factory based on machine type
         mold_factory = self._get_mold_factory(machine_type)
 
-        # Determine mold counts
         if machine_type == 'DC0124':
-            ccm = 4 if (normal_add or len(Tx) < 3) else 2
             mold_counts = {
-                '裁剪夹模': ccm, '成型芯轴': 1, '成型模': 1,
+                '裁剪夹模': 4, '成型芯轴': 1, '成型模': 1,
                 '成型退料模': 1, '缩管模': 1, '抽管芯轴': 1, '抽管退料模': 1,
             }
         elif machine_type == 'DC0121':
@@ -154,11 +146,9 @@ class ShrinkTubeCalculator:
             }
         else:  # DC0125
             mold_counts = {
-                '裁剪夹模': 2, '成型芯轴': 2, '成型模': 2,
+                '裁剪夹模': 4, '成型芯轴': 2, '成型模': 2,
                 '成型退料模': 2, '缩管模': 2, '抽管芯轴': 2, '抽管退料模': 2,
             }
-
-        temp_number = ''
 
         for mold_name in mold_list:
             if mold_name not in mold_factory:
@@ -166,9 +156,6 @@ class ShrinkTubeCalculator:
 
             mold = mold_factory[mold_name]()
             graph_number = self._get_next_graph_number(mold_name, machine_type)
-            if mold_name == '裁剪夹模':
-                temp_number = graph_number
-
             ext_params = {
                 '图号': graph_number,
                 '件数': mold_counts.get(mold_name, 1),
@@ -177,23 +164,6 @@ class ShrinkTubeCalculator:
             }
             mold.set_params(self.tube_df_params, ext_params, normal_add)
             self.mold_objects[mold_name] = mold
-
-        # Handle extra cutting clip mold for DC0124
-        if (machine_type == 'DC0124' and not normal_add
-                and len(Tx) > 2 and '裁剪夹模' in mold_list):
-            mold = DC0124_AD03_()
-            # Next number after the cutting clip
-            before = temp_number[:-4]
-            after = int(temp_number[-4:]) + 1
-            new_number = f"{before}{str(after).zfill(4)}"
-            ext_params = {
-                '图号': new_number,
-                '件数': 2,
-                '车种规格': self.external_params['车种规格'],
-                '设计者': user_name,
-            }
-            mold.set_params(self.tube_df_params, ext_params, normal_add)
-            self.mold_objects['裁剪夹模_'] = mold
 
         return self.mold_objects
 
@@ -248,7 +218,7 @@ class ShrinkTubeCalculator:
 
         # Table name for each mold: map Chinese name → table suffix
         TABLE_MAP = {
-            '裁剪夹模': 'AD03', '裁剪夹模_': 'AD03',
+            '裁剪夹模': 'AD03',
             '成型模': 'DIEO',
             '缩管模': 'ADIE',
             '抽管芯轴': 'ADBT',

@@ -291,7 +291,8 @@ _TP_CREATE_SQL = {
             L1 TEXT NOT NULL, M1 TEXT NOT NULL, L2 TEXT NOT NULL, M2 TEXT NOT NULL,
             L3 TEXT NOT NULL, IL TEXT NOT NULL, L4 TEXT NOT NULL,
             '%%Cd1' TEXT NOT NULL, '%%Cd2' TEXT NOT NULL, '%%Cd3' TEXT NOT NULL, '%%Cd4' TEXT NOT NULL,
-            M TEXT NOT NULL, LT TEXT NOT NULL, 件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
+            M TEXT NOT NULL, LT TEXT NOT NULL, '%%CA' TEXT NOT NULL, L TEXT NOT NULL,
+            件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
             模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
         'ADBT_': """CREATE TABLE IF NOT EXISTS ADBT_ (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -618,7 +619,7 @@ class MoldDB:
                           '设计者': '设计者', '车种规格': '车种规格'},
                 'ADIE': adie_map,
                 'ADIE_': adie_form_map,
-                'ADBT': adbt_map,
+                'ADBT': {**adbt_map, '%%CA': '%%CA', 'L': 'L'},
                 'ADBT_': adbt_map,
                 'AD04': {'A': 'A', '件数': '件数', '日期': '日期', '模具名称': '模具名称',
                          '设计者': '设计者', '车种规格': '车种规格'},

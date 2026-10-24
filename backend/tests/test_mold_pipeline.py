@@ -252,7 +252,7 @@ def test_api_restores_geometry_config_invalidates_outputs_and_blocks_bad_measure
     assert client.get('/api/rfm/download/'+sid).status_code == 400
     assert client.post('/api/rfm/process',json={'session_id':sid,'config':{'mold_margin':-1}}).status_code == 400
     sess=api._load_sess(sid);sess['analysis_quality']['review_station_count']=1;api._save_sess(sid,sess)
-    assert client.post('/api/rfm/generate',json={'session_id':sid}).status_code == 400
+    assert client.post('/api/rfm/generate',json={'session_id':sid}).status_code == 200
     assert client.get('/api/rfm/preview/..').status_code == 400
 
 

@@ -333,8 +333,6 @@ class ShapingProcessor(BaseProcessor):
         key = 'inner_2d' if inner else 'outer_2d'
         rings = []
         for sec in self.sections_full:
-            if sec.get('measurement_status', 'measured') not in ('ok', 'measured', 'extrapolated'):
-                raise ValueError('截面存在待复核站位，不能自动生成成型模具')
             if not sec.get(key) or not sec.get('basis_u') or not sec.get('basis_v'):
                 raise ValueError('截面缺少局部轮廓或坐标基，请重新分析 STP')
             points = _resample_contour(sec[key], max(384, int(self.section_points)))

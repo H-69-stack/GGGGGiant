@@ -5,6 +5,7 @@ import random
 from typing import Dict, Any, List
 import time
 from core.pp.process_length import require_process_length
+from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -156,22 +157,43 @@ class OPT_Nor_Taper:
         self.T0 = T0
         self.Dn = self.D1
         Dn = self.Dn
-        L1= 0
-        # L4 = self.L4  # 获取直线段长度
-        if D0 >= self.D1 :
-            self.L1 = 0
+
+        def lengths_for_blank(blank_d0):
+            if blank_d0 >= self.D1:
+                self.L1 = 0
+            else:
+                self.L1 = 0
+                for index, length in enumerate(self.df['中心线长度(mm)']):
+                    if index < 5:
+                        continue
+                    if blank_d0 >= self.dD[index]:
+                        self.L1 = length
+                        break
+            self.L3 = max(0, self.L - self.L1)
+            return self.L1, self.L3
+
+        # 方案保存时 D2 记为 D1，壁厚缩放与该直径一致。L3 随 D0 变，迭代到稳定。
+        mandrel_ok = False
+        length_tol = 0.5 * (10 ** (-max(int(self.d_precision), 0)))
+        for _ in range(4):
+            L1, L3 = lengths_for_blank(D0)
+            adjusted_d0 = assign_draw_blank_d0(
+                self, individual, '普通抽+Taper', Dn, T0,
+                d2=self.D1, l1=L1, l3=L3, max_d0=150, provisional_d0=D0,
+            )
+            if adjusted_d0 is None:
+                mandrel_ok = False
+                break
+            mandrel_ok = True
+            if abs(adjusted_d0 - D0) <= length_tol:
+                D0 = adjusted_d0
+                break
+            D0 = adjusted_d0
         else:
-            for index, length in enumerate(self.df['中心线长度(mm)']):
-                if index < 5:
-                    continue
-                if D0 >= self.dD[index]:
-                    self.L1 = length
-                    break
-        L1 = self.L1
-
-        self.L3 = max(0, self.L - L1)
-        L3=self.L3
-
+            L1, L3 = lengths_for_blank(D0)
+        if not mandrel_ok and D0 <= 2 * T0:
+            D0 = round(2 * T0 + 1, self.d_precision)
+            L1, L3 = lengths_for_blank(D0)
 
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
@@ -284,8 +306,8 @@ class OPT_Nor_Taper:
         #Taper长度约束
         if L3 >700:
             fitness -= max_penalty          
-        if self.D1 > D0-1:
-            fitness -= max_penalty
+        if not mandrel_ok:
+            fitness -= MANDREL_INFEASIBLE_PENALTY
 
         return fitness
 
@@ -339,15 +361,12 @@ class OPT_Nor_Taper:
         # 存储所有方案
         all_solutions = []
 
-        # 遍历所有可能的D0值
-        for D0 in range(min_D0, max_D0 + 1):
-            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
-                T0 = round(float(T0), 1)
-                individual = {'D0': D0, 'T0': T0}
-                # 计算适应度
-                fitness = self._calculate_fitness(individual)
-                # 保存当前方案
-                all_solutions.append((D0, T0, fitness))
+        # D0 由芯轴间隙按每个 T0 确定，不再把 D0 当作搜索变量
+        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+            T0 = round(float(T0), 1)
+            individual = {'D0': min_D0, 'T0': T0}
+            fitness = self._calculate_fitness(individual)
+            all_solutions.append((individual['D0'], T0, fitness))
 
         # 按适应度从高到低排序
         all_solutions.sort(key=lambda x: x[2], reverse=True)
@@ -369,7 +388,7 @@ class OPT_Nor_Taper:
                 'description': self._get_solution_description(i + 1, fitness),
 
                 # 素材参数 - 使用传入的精度参数
-                'D0': round(D0, self.d_precision),  # 素材外径
+                'D0': round(individual['D0'], self.d_precision),  # 素材外径
                 'T0': round(T0, self.t_precision),  # 素材壁厚
                 'L0': round(L0, self.l_precision),  # 素材长度
 

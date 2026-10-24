@@ -13,7 +13,7 @@ except ImportError:
     ezdxf = None
 
 from config import STATIC_DIR
-from core.common.params import format_dxf_text, format_length_value
+from core.common.params import format_dxf_text, format_length_value, relief_hole_values
 
 _STANDARD_DXF_ROOT = os.path.join(STATIC_DIR, 'standard_dxf', 'tp', 'DC0128')
 
@@ -277,6 +277,11 @@ class DC0128_ADBT(BaseMoldClass):
         self.parameters['%%Cd2'] = str(round(D - 2 * t2, 2))
         self.parameters['%%Cd3'] = str(round(D - 2 * t3, 2))
         self.parameters['%%Cd4'] = str(round(D - 2 * t3 - 0.5, 2))
+        ca, hole_l = relief_hole_values(
+            self.parameters[f'%%Cd{i}'] for i in range(1, 5)
+        )
+        self.parameters['%%CA'] = ca
+        self.parameters['L'] = hole_l
         d4 = D - 2 * t3 - 0.5
         self.parameters['M'] = '36' if d4 > 36 else '20'
         total_len = (l1 + 5) + l2 + l3 + T_L

@@ -129,13 +129,16 @@ export const ppApi = {
   deleteTubes(ids) {
     return api.post('/api/pp/tubes/delete', { ids })
   },
-  saveTube(id, displayName = '', manualSegments = null, profileChoice = null) {
+  saveTube(id, displayName = '', manualSegments = null, profileChoice = null, grindAllowanceMm = null) {
     const body = {
       session_id: id,
       display_name: displayName,
       manual_segments: manualSegments,
     }
     if (profileChoice) body.profile_choice = profileChoice
+    if (grindAllowanceMm != null && Number(grindAllowanceMm) > 0) {
+      body.grind_allowance_mm = Number(grindAllowanceMm)
+    }
     return api.post('/api/pp/tubes/save', body)
   },
   renameTube(id, name) {

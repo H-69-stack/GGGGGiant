@@ -11,6 +11,11 @@ import time
 # 导入通用遗传算法类
 from .ga_opt import run_multiple_optimizations
 from core.pp.process_length import require_process_length
+from core.pp.mandrel_d0 import (
+    MANDREL_INFEASIBLE_PENALTY,
+    assign_draw_blank_d0,
+    route_max_d0,
+)
 
 #5.10 21:40 修改外径计算直径方式，忽略前5mm
 class OPT_Normal_TP:
@@ -213,6 +218,17 @@ class OPT_Normal_TP:
         else:
             T0 = round(self.T1 * self.D1 / Dn, 1)
             self.T0 = T0
+        adjusted_d0 = assign_draw_blank_d0(
+            self, individual, '普通抽+TP抽+Taper+扩口', Dn, T0,
+            d2=D2, l1=L1, l2=L2, l3=L3,
+            max_d0=route_max_d0('普通抽+TP抽+Taper+扩口', self.D1, self.d_precision),
+            provisional_d0=D0,
+        )
+        mandrel_ok = adjusted_d0 is not None
+        if mandrel_ok:
+            D0 = adjusted_d0
+        elif D0 <= 2 * T0:
+            D0 = round(2 * T0 + 1, self.d_precision)
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0, self.D3, self.T3,self.add1,self.add2), self.l_precision)
         Ln = self._calculate_Ln_length(D0, T0, L0, self.T2, Dn, self.T1, L1)
@@ -398,6 +414,9 @@ class OPT_Normal_TP:
             fitness -= max_penalty
             #print('不满足Taper长度约束')
 
+        if not mandrel_ok:
+            fitness -= MANDREL_INFEASIBLE_PENALTY
+
         return fitness
 
     def _calculate_fitness_change(self, individual: Dict[str, float]) -> float:
@@ -527,7 +546,7 @@ class OPT_Normal_TP:
         # 如果best_solution仍为None，生成一个默认solution
         if best_solution is None:
             best_solution = self._initialize_population(1)[0]
-            best_fitness = self._calculate_fitness(best_solution)
+        best_fitness = self._calculate_fitness(best_solution)
 
         # 记录当前最佳解
         self.best_fitness = best_fitness

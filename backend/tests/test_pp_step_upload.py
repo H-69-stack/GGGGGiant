@@ -64,14 +64,13 @@ class StepUploadTests(unittest.TestCase):
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid, 'profile_choice': 'auto'}).status_code, 200)
                 pp._pp_sessions[sid]['results']['analysis_quality']['review_station_count'] = 1
-                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 400)
-                for endpoint in ('apply-to-tab3', 'optimize', 'optimize-recalc'):
-                    blocked = client.post('/api/pp/' + endpoint, json={'session_id': sid, 'pp_method': 'Taper+TP抽+扩口'})
-                    self.assertEqual(blocked.status_code, 400)
-                    self.assertIn('未通过校核', blocked.json['message'])
+                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
+                for endpoint in ('apply-to-tab3',):
+                    allowed = client.post('/api/pp/' + endpoint, json={'session_id': sid, 'pp_method': 'Taper+TP抽+扩口'})
+                    self.assertEqual(allowed.status_code, 200)
                 pp._pp_sessions[sid]['results']['analysis_quality']['review_station_count'] = 0
                 pp._pp_sessions[sid]['results']['analysis_quality']['rejected_sections'] = [{'reason': 'open_contour'}]
-                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 400)
+                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
                 preview = client.get('/api/pp/stl-file/' + sid)
                 self.assertEqual(preview.status_code, 200)
                 triangles = struct.unpack('<I', preview.data[80:84])[0]

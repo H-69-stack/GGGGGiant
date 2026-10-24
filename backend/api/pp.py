@@ -17,10 +17,12 @@ from core.pp.step_analyzer import OCP_AVAILABLE
 from core.pp.if_bended import is_tube_bended, calculate_bend_angle
 from core.pp.formline_conclude import analyze_formline_from_data
 from core.pp.wall_thickness_segments import (
+    analyze_uploaded_wall,
     detect_wall_thickness_segments,
     thickness_curve_from_tl_t,
 )
 from core.pp.process_length import process_length
+from core.pp.grind_allowance import apply_grind_allowance
 from core.pp.thickness_db import (
     init_database, list_database_tubes, get_tube_by_id,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
@@ -37,6 +39,13 @@ from core.pp.design_db import (
     DESIGN_PARAM_DESC,
 )
 from core.pp.modify_thick import apply_modify_thick
+from core.pp.mandrel_d0 import (
+    DRAW_BLANK_METHODS,
+    decimal_places,
+    route_max_d0,
+    scale_blank_length,
+    solve_mandrel_d0,
+)
 from core.pp.optimization import (
     optimize_process_parameters,
     optimize_process_parameters_by_method,
@@ -522,6 +531,15 @@ def session_info():
     if endpoint_length is None:
         endpoint_length = r.get('actual_z_length', 0)
 
+    try:
+        prepared_wall = analyze_uploaded_wall(r.get('sections_full') or [])
+        wall_recommendations = prepared_wall.get('fields')
+        wall_curve = prepared_wall.get('curve') or []
+    except Exception:
+        logger.exception("session_info wall recommendation failed")
+        wall_recommendations = None
+        wall_curve = []
+
     return jsonify({
         'success': True,
         'session_id': session_id,
@@ -549,6 +567,8 @@ def session_info():
         'manual_segments': r.get('manual_segments'),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
         'qa_summary': _qa_summary_safe(r.get('qa')),
+        'wall_recommendations': wall_recommendations,
+        'wall_curve': wall_curve,
     })
 
 
@@ -823,8 +843,10 @@ def viz_3d():
 # ─────────────────────────── Apply to optimization ───────────────────────────
 
 def _measurement_blocks_optimization(results):
-    quality = results.get('analysis_quality') or {}
-    return bool(quality.get('review_station_count') or quality.get('rejected_sections'))
+    # Process planning now proceeds even if native STP sections are flagged
+    # for review or recorded as missing. Quality warnings remain on the
+    # analysis page; they no longer block load / optimize.
+    return False
 
 
 @pp_bp.route('/apply-to-optimization', methods=['POST'])
@@ -838,9 +860,6 @@ def apply_to_optimization():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
-    quality = sess['results'].get('analysis_quality') or {}
-    if quality.get('review_station_count') or quality.get('rejected_sections'):
-        return jsonify({'success': False, 'message': '存在缺测或法向未通过校核的截面，请复核模型及截面数据后再用于工艺优化。'}), 400
     qa = sess['results'].get('qa')
     if not qa:
         try:
@@ -991,8 +1010,7 @@ def tubes_load():
             except Exception as _mig_err:
                 logger.warning("tubes_load: 旧记录端到端长度迁移失败，沿用原 actual_z_length (err=%s)", _mig_err)
 
-        quality = results.get('analysis_quality') or {}
-        ready_for_tab2 = not (quality.get('review_station_count') or quality.get('rejected_sections'))
+        ready_for_tab2 = True
         session_id = f"db_{tube_id}"
         with _session_lock:
             _pp_sessions[session_id] = {
@@ -1213,6 +1231,8 @@ def tubes_save():
                 "tubes_save: manual_segments 富化失败，将回退到原始 results 保存 (err=%s)",
                 _enrich_err,
             )
+    apply_grind_allowance(results, data.get('grind_allowance_mm'))
+    sess['results'] = results
     original_name = sess.get('original_filename') or 'unknown'
     src_path = sess.get('file_path') or ''
     src_type = (sess.get('file_type') or os.path.splitext(original_name)[1].lstrip('.') or '').lower()
@@ -2501,6 +2521,11 @@ def design_preview():
     # 回写，避免后续仍读到缺 TLM 的旧 segments
     results['segments'] = seg_in
     total_length = float(process_length(results) or 0)
+    seg_for_thick = seg_in
+    if pp_method in DRAW_BLANK_METHODS:
+        seg_for_thick = dict(seg_in)
+        for key in ('T1', 'T2', 'T3', 'T4'):
+            seg_for_thick.pop(key, None)
 
     try:
         modified_df, segments2 = apply_modify_thick(
@@ -2508,16 +2533,76 @@ def design_preview():
             solution=solution,
             pp_method=pp_method,
             Taper_thick=taper_thick,
-            segments=seg_in,
+            segments=seg_for_thick,
         )
     except Exception as exc:
         logger.error("design_preview 计算修改后壁厚失败: %s", exc, exc_info=True)
-        modified_df, segments2 = None, dict(seg_in)
+        modified_df, segments2 = None, dict(seg_for_thick)
 
+    solution_updates = {}
+    if pp_method in DRAW_BLANK_METHODS:
+        precision = decimal_places(solution.get('D0'), 1)
+        try:
+            new_d0 = solve_mandrel_d0(
+                original_wt,
+                pp_method=pp_method,
+                dn=solution.get('Dn'),
+                t0=solution.get('T0'),
+                d1=solution.get('D1'),
+                d3=solution.get('D3'),
+                d2=solution.get('D2') or 0,
+                l1=solution.get('L1') or 0,
+                l2=solution.get('L2') or 0,
+                l3=solution.get('L3') or 0,
+                segments=seg_for_thick,
+                taper_thick=taper_thick,
+                precision=precision,
+                max_d0=route_max_d0(pp_method, solution.get('D1') or 0, precision),
+                provisional_d0=solution.get('D0'),
+            )
+        except Exception as exc:
+            logger.error("design_preview 反推素材外径失败: %s", exc, exc_info=True)
+            new_d0 = None
+        try:
+            old_d0 = float(solution.get('D0') or 0)
+        except (TypeError, ValueError):
+            old_d0 = 0.0
+        if new_d0 is not None and abs(new_d0 - old_d0) > 10 ** (-(precision + 1)):
+            solution = dict(solution)
+            solution['D0'] = new_d0
+            scaled_l0 = scale_blank_length(solution.get('L0'), old_d0, new_d0, solution.get('T0'))
+            try:
+                if float(scaled_l0 or 0) > 0:
+                    solution['L0'] = round(float(scaled_l0), decimal_places(solution.get('L0'), 0))
+                    solution_updates['L0'] = solution['L0']
+            except (TypeError, ValueError):
+                pass
+            solution_updates['D0'] = new_d0
+            try:
+                modified_df, segments2 = apply_modify_thick(
+                    wall_thickness_data=original_wt,
+                    solution=solution,
+                    pp_method=pp_method,
+                    Taper_thick=taper_thick,
+                    segments=seg_for_thick,
+                )
+            except Exception as exc:
+                logger.error("design_preview 按新素材外径重算壁厚失败: %s", exc, exc_info=True)
+
+    # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值
     segments2 = segments2 or {}
-    for key in ('TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4', 'T1', 'T2', 'T3', 'T4'):
-        if float(seg_in.get(key) or 0) > 0:
-            segments2[key] = seg_in[key]
+    for key in ('T1', 'T2', 'T3', 'T4', 'TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4'):
+        try:
+            modified = float(segments2.get(key) or 0)
+        except (TypeError, ValueError):
+            modified = 0.0
+        if modified > 0:
+            continue
+        try:
+            if float(seg_in.get(key) or 0) > 0:
+                segments2[key] = seg_in[key]
+        except (TypeError, ValueError):
+            continue
 
     # 仅TP抽 / 普通抽+TP抽：工艺不改壁厚，表格两列必须一致
     no_thick_change = pp_method in ('仅TP抽', '普通抽+TP抽')
@@ -2542,6 +2627,7 @@ def design_preview():
         'total_length': total_length,
         'modified_wt_area_checks': modified_wt_area_checks,
         'modified_wt_area_check_enabled': area_check_enabled,
+        'solution_updates': solution_updates,
     })
 
 

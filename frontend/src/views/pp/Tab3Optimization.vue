@@ -468,6 +468,14 @@
           </el-table-column>
         </el-table>
 
+        <div v-if="modifiedWtCurvePoints.length" class="modified-wt-chart-wrap">
+          <h3 class="block-title" style="margin-top: 16px">修改后壁厚曲线</h3>
+          <div class="wt-hint">平稳段标注壁厚和长度，过渡段标注长度。数值与总参数表一致。</div>
+          <div class="modified-wt-chart">
+            <canvas ref="modifiedWtChartRef"></canvas>
+          </div>
+        </div>
+
         <!-- 保存设计：车种号 / 管件号 / 设计名称 / Taper 壁厚 toggle -->
         <h3 class="block-title" style="margin-top: 24px">保存设计</h3>
         <div class="save-meta">
@@ -504,10 +512,13 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Chart, registerables } from 'chart.js'
 import { ppApi } from '@/api/pp'
 import PlotlyChart from '@/components/PlotlyChart.vue'
+
+Chart.register(...registerables)
 import { InfoFilled, Lock, Unlock } from '@element-plus/icons-vue'
 
 const props = defineProps({
@@ -892,6 +903,171 @@ function allDataNum(key, fallback = 0) {
   if (v === '' || v == null) return fallback
   const n = Number(v)
   return Number.isFinite(n) ? n : fallback
+}
+
+const modifiedWtChartRef = ref(null)
+let modifiedWtChart = null
+
+const modifiedWtCurvePoints = computed(() => {
+  return (modifiedWtData.value || [])
+    .map(row => ({
+      x: Number(row['中心线长度(mm)']),
+      y: Number(row['修改后壁厚(mm)']),
+    }))
+    .filter(point => Number.isFinite(point.x) && Number.isFinite(point.y))
+})
+
+const modifiedWtSegments = computed(() => {
+  const order = [
+    { lengthKey: 'TL1', thicknessKey: 'T1', transition: false },
+    { lengthKey: 'TLM1', thicknessKey: '', transition: true },
+    { lengthKey: 'TL2', thicknessKey: 'T2', transition: false },
+    { lengthKey: 'TLM2', thicknessKey: '', transition: true },
+    { lengthKey: 'TL3', thicknessKey: 'T3', transition: false },
+    { lengthKey: 'TLM3', thicknessKey: '', transition: true },
+    { lengthKey: 'TL4', thicknessKey: 'T4', transition: false },
+  ]
+  const spans = []
+  let cursor = modifiedWtCurvePoints.value[0]?.x || 0
+  for (const item of order) {
+    const length = allDataNum(item.lengthKey, NaN)
+    if (!Number.isFinite(length) || length <= 0) continue
+    const thickness = item.thicknessKey ? allDataNum(item.thicknessKey, NaN) : NaN
+    spans.push({
+      ...item,
+      start: cursor,
+      end: cursor + length,
+      length,
+      thickness: Number.isFinite(thickness) ? thickness : null,
+    })
+    cursor += length
+  }
+  return spans
+})
+
+function formatChartValue(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '—'
+  return String(Math.round(number * 100) / 100)
+}
+
+function modifiedWtAxisLimits(values) {
+  const nums = values.filter(value => Number.isFinite(value))
+  if (!nums.length) return null
+  const low = Math.min(...nums)
+  const high = Math.max(...nums)
+  const span = high - low
+  const pad = span > 1e-9 ? span / 3 : Math.max(Math.abs(low) * 0.2, 0.2)
+  return { min: low - pad, max: high + pad }
+}
+
+function renderModifiedWtChart() {
+  if (modifiedWtChart) {
+    modifiedWtChart.destroy()
+    modifiedWtChart = null
+  }
+  const points = modifiedWtCurvePoints.value
+  const canvas = modifiedWtChartRef.value
+  if (!canvas || !points.length) return
+  const segments = modifiedWtSegments.value
+  const yValues = points.map(point => point.y)
+  segments.forEach(span => {
+    if (span.thickness != null) yValues.push(span.thickness)
+  })
+  const yAxis = modifiedWtAxisLimits(yValues)
+  const xStart = Math.min(points[0].x, ...segments.map(span => span.start))
+  const xEnd = Math.max(points[points.length - 1].x, ...segments.map(span => span.end), xStart)
+  const labelPlugin = {
+    id: 'modifiedWtSegmentLabels',
+    afterDatasetsDraw(chart) {
+      const { ctx, chartArea, scales } = chart
+      const xScale = scales.x
+      const yScale = scales.y
+      if (!xScale || !yScale) return
+      ctx.save()
+      ctx.textAlign = 'center'
+      ctx.font = 'bold 14px sans-serif'
+      segments.forEach(span => {
+        const midX = xScale.getPixelForValue((span.start + span.end) / 2)
+        if (midX < chartArea.left + 8 || midX > chartArea.right - 8) return
+        const boundary = xScale.getPixelForValue(span.end)
+        if (boundary >= chartArea.left && boundary <= chartArea.right) {
+          ctx.strokeStyle = '#dcdfe6'
+          ctx.beginPath()
+          ctx.moveTo(boundary, chartArea.top)
+          ctx.lineTo(boundary, chartArea.bottom)
+          ctx.stroke()
+        }
+        const yValue = span.transition
+          ? curveThicknessAt(points, (span.start + span.end) / 2)
+          : (span.thickness ?? curveThicknessAt(points, (span.start + span.end) / 2))
+        const y = Math.max(chartArea.top + 36, yScale.getPixelForValue(yValue) - 8)
+        ctx.fillStyle = span.transition ? '#606266' : '#303133'
+        if (span.transition) {
+          ctx.fillText(`${span.lengthKey}=${formatChartValue(span.length)}`, midX, y)
+          return
+        }
+        ctx.fillText(`${span.thicknessKey}=${formatChartValue(span.thickness)}`, midX, y - 18)
+        ctx.fillText(`${span.lengthKey}=${formatChartValue(span.length)}`, midX, y)
+      })
+      ctx.restore()
+    },
+  }
+  modifiedWtChart = new Chart(canvas, {
+    type: 'line',
+    data: {
+      datasets: [{
+        data: points,
+        borderColor: '#28b45a',
+        backgroundColor: 'rgba(40,180,90,0.1)',
+        borderWidth: 2,
+        pointRadius: 0,
+        tension: 0,
+        fill: true,
+      }],
+    },
+    plugins: [labelPlugin],
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: {
+          type: 'linear',
+          min: xStart,
+          max: xEnd,
+          title: { display: true, text: '中心线长度 (mm)', color: '#909399' },
+          ticks: { color: '#909399' },
+          grid: { color: '#e4e7ed' },
+        },
+        y: {
+          min: yAxis?.min,
+          max: yAxis?.max,
+          title: { display: true, text: '修改后壁厚 (mm)', color: '#909399' },
+          ticks: { color: '#909399', callback: value => Number(value).toFixed(1) },
+          grid: { color: '#e4e7ed' },
+        },
+      },
+    },
+  })
+}
+
+function curveThicknessAt(points, x) {
+  if (!points.length) return 0
+  if (x <= points[0].x) return points[0].y
+  const last = points[points.length - 1]
+  if (x >= last.x) return last.y
+  for (let index = 1; index < points.length; index += 1) {
+    const right = points[index]
+    const left = points[index - 1]
+    if (x <= right.x) {
+      const span = right.x - left.x
+      const ratio = span > 0 ? (x - left.x) / span : 0
+      return left.y + ratio * (right.y - left.y)
+    }
+  }
+  return last.y
 }
 
 function ringCrossSectionArea(d, t) {
@@ -1400,6 +1576,11 @@ async function refreshPreview() {
       solution: merged,
     })
     if (res.data.success) {
+      const updates = res.data.solution_updates
+      if (updates && selectedSolution.value) {
+        Object.assign(selectedSolution.value, updates)
+        if (editing.value) Object.assign(editModel, updates)
+      }
       previewSections.value = res.data.sections || []
       modifiedWtData.value = res.data.modified_wt_data || []
       previewSegments2.value = res.data.segments2 || {}
@@ -1484,9 +1665,17 @@ watch(() => solutions.value.length, (n) => {
   if (n > 0) refreshPreview()
 })
 
+watch([modifiedWtCurvePoints, modifiedWtSegments], () => {
+  nextTick(() => renderModifiedWtChart())
+})
+
 onMounted(() => {
   loadDesignFeatureFlags()
   if (props.sessionId) loadRecommend()
+})
+
+onBeforeUnmount(() => {
+  if (modifiedWtChart) modifiedWtChart.destroy()
 })
 
 watch(() => props.sessionId, (sid) => {
@@ -1908,6 +2097,16 @@ watch(() => props.sessionId, (sid) => {
   background: #fafafa;
   border-radius: 4px;
   padding: 12px;
+}
+.modified-wt-chart-wrap {
+  margin-top: 4px;
+}
+.modified-wt-chart {
+  height: 360px;
+  background: #fff;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  padding: 8px 8px 4px;
 }
 
 /* 分段工艺参数详情 */

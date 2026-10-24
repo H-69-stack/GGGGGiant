@@ -5,6 +5,7 @@ import random
 from typing import Dict, Any, List
 import time
 from core.pp.process_length import require_process_length
+from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -176,20 +177,29 @@ class OPT_Nor_Taper_Kuo:
                     self.L1 = length
                     break
         L1 = self.L1
+        self.L3 = max(0, self.L - L1)
+        L3 = self.L3
         if 'T0' in individual and individual['T0'] is not None:
             T0 = round(float(individual['T0']), self.t_precision)
             self.T0 = T0
         else:
             T0 = round(self.T1 * self.D1 / D0, 1)
             self.T0 = T0
+        adjusted_d0 = assign_draw_blank_d0(
+            self, individual, '普通抽+Taper+扩口', Dn, T0,
+            d2=self.D2, l1=L1, l3=L3, max_d0=150, provisional_d0=D0,
+        )
+        mandrel_ok = adjusted_d0 is not None
+        if mandrel_ok:
+            D0 = adjusted_d0
+        elif D0 <= 2 * T0:
+            D0 = round(2 * T0 + 1, self.d_precision)
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
 
         Ln = self._calculate_Ln_length(D0, T0, L0, self.T2, Dn,self.T1,L1)
         self.Ln = Ln
-        self.L3 = max(0, self.L - L1)
-        L3=self.L3
 
 
         # 适应度分数初始化为0
@@ -337,9 +347,8 @@ class OPT_Nor_Taper_Kuo:
         if L3 >700:
             fitness -= max_penalty
             # print('不满足Taper长度约束')
-        if self.D3 > D0-1:
-            fitness -= max_penalty
-            # print('不满足抽管芯轴直径约束')
+        if not mandrel_ok:
+            fitness -= MANDREL_INFEASIBLE_PENALTY
 
         return fitness
 
@@ -385,7 +394,6 @@ class OPT_Nor_Taper_Kuo:
 
         min_Dn = int(self.D3) + 1
         max_Dn = int(self.D1) - 1
-        max_D0 = 150
         max_T0 = 5.0
         if min_Dn >= max_Dn:
             raise ValueError("搜索范围太小：无法找到合适的D2值")
@@ -396,12 +404,11 @@ class OPT_Nor_Taper_Kuo:
             min_T0 = round(self.T1 * self.D1 / Dn, 1) + 0.1
             if min_T0 > max_T0:
                 continue
-            for D0 in range(Dn + 1, max_D0 + 1):
-                for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
-                    T0 = round(float(T0), 1)
-                    individual = {'Dn': Dn, 'D0': D0, 'T0': T0}
-                    fitness = self._calculate_fitness(individual)
-                    all_solutions.append((Dn, D0, T0, fitness))
+            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+                T0 = round(float(T0), 1)
+                individual = {'Dn': Dn, 'D0': Dn + 1, 'T0': T0}
+                fitness = self._calculate_fitness(individual)
+                all_solutions.append((Dn, individual['D0'], T0, fitness))
 
         all_solutions.sort(key=lambda x: x[3], reverse=True)
         top_solutions = all_solutions[:3]
@@ -418,7 +425,7 @@ class OPT_Nor_Taper_Kuo:
                 'description': self._get_solution_description(i + 1, fitness),
 
                 # 素材参数 - 使用传入的精度参数
-                'D0': round(D0, self.d_precision),  # 素材外径
+                'D0': round(individual['D0'], self.d_precision),  # 素材外径
                 'T0': round(T0, self.t_precision),  # 素材壁厚
                 'L0': round(L0, self.l_precision),  # 素材长度
 

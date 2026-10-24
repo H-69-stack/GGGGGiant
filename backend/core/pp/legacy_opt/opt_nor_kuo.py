@@ -5,6 +5,7 @@ import random
 from typing import Dict, Any, List
 import time
 from core.pp.process_length import require_process_length
+from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -167,6 +168,16 @@ class OPT_Nor_Kuo:
         self.L3 = 0
         L3 = self.L3
 
+        adjusted_d0 = assign_draw_blank_d0(
+            self, individual, '普通抽+扩口', Dn, T0,
+            d2=0, l1=L1, l3=L3, max_d0=150, provisional_d0=D0,
+        )
+        mandrel_ok = adjusted_d0 is not None
+        if mandrel_ok:
+            D0 = adjusted_d0
+        elif D0 <= 2 * T0:
+            D0 = round(2 * T0 + 1, self.d_precision)
+
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
         self.L0 = L0
@@ -296,11 +307,8 @@ class OPT_Nor_Kuo:
             fitness -= max_penalty
             #print('不满足扩口段壁厚要求')
         
-        if self.D3 > D0-1:
-            fitness -= max_penalty
-            #print('不满足抽管芯轴直径约束')
-
-
+        if not mandrel_ok:
+            fitness -= MANDREL_INFEASIBLE_PENALTY
 
         return fitness
 
@@ -355,16 +363,12 @@ class OPT_Nor_Kuo:
         # 存储所有方案
         all_solutions = []
 
-        # 遍历所有可能的D0值
-        for D0 in range(min_D0, max_D0 + 1):
-            for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
-                T0 = round(float(T0), 1)
-                individual = {'D0': D0, 'T0': T0}
-
-                # 计算适应度
-                fitness = self._calculate_fitness(individual)
-                # 保存当前方案
-                all_solutions.append((D0, T0, fitness))
+        # D0 由芯轴间隙按每个 T0 确定，不再把 D0 当作搜索变量
+        for T0 in np.arange(min_T0, max_T0 + 0.05, 0.1):
+            T0 = round(float(T0), 1)
+            individual = {'D0': min_D0, 'T0': T0}
+            fitness = self._calculate_fitness(individual)
+            all_solutions.append((individual['D0'], T0, fitness))
 
         # 按适应度从高到低排序
         all_solutions.sort(key=lambda x: x[2], reverse=True)
@@ -385,7 +389,7 @@ class OPT_Nor_Kuo:
                 'description': self._get_solution_description(i + 1, fitness),
 
                 # 素材参数 - 使用传入的精度参数
-                'D0': round(D0, self.d_precision),  # 素材外径
+                'D0': round(individual['D0'], self.d_precision),  # 素材外径
                 'T0': round(T0, self.t_precision),  # 素材壁厚
                 'L0': round(L0, self.l_precision),  # 素材长度
 
