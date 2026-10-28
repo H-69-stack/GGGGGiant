@@ -10,6 +10,7 @@ from typing import Dict, Any, List, Callable, Tuple
 
 from .process_length import require_process_length
 from .legacy_opt import (
+    opt_kuo,
     opt_nor_kuo,
     opt_nor_taper,
     opt_nor_taper_kuo,
@@ -745,6 +746,7 @@ _PP_METHODS = [
     "加长Taper+TP抽+扩口",
     "仅TP抽",
     "普通抽+TP抽",
+    "仅扩口",
     "普通抽+扩口",
     "TP抽+扩口",
     "普通抽+Taper+扩口",
@@ -789,6 +791,12 @@ def _run_bruteforce_method(
             l_precision=l_precision, L4=L4, weights=weights
         )
         sols = optimizer.brute_force_optimize2()
+    elif pp_method == "仅扩口":
+        optimizer = opt_kuo.OPT_Kuo(
+            analysis_results, d_precision=d_precision, t_precision=t_precision,
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+        )
+        sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+扩口":
         optimizer = opt_nor_kuo.OPT_Nor_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
@@ -917,7 +925,7 @@ def optimize_process_parameters_by_method(
 
     legacy_input = _prepare_analysis_results_for_legacy(analysis_results)
     try:
-        if pp_method in ("仅TP抽", "普通抽+TP抽", "普通抽+扩口", "TP抽+扩口", "普通抽+Taper+扩口", "普通抽+Taper"):
+        if pp_method in ("仅TP抽", "普通抽+TP抽", "仅扩口", "普通抽+扩口", "TP抽+扩口", "普通抽+Taper+扩口", "普通抽+Taper"):
             return _run_bruteforce_method(
                 pp_method, legacy_input,
                 d_precision=d_precision, t_precision=t_precision,
@@ -1055,6 +1063,17 @@ def recalc_solution_by_method(
                     },
                 }, params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
+        if pp_method == "仅扩口":
+            optimizer = opt_kuo.OPT_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            fit, D0, T0, L1, L0 = optimizer._calculate_fitness_change(params)
+            return {
+                "success": True,
+                "fitness": round(float(fit), 4),
+                "updates": {
+                    "D0": D0, "T0": T0, "L1": L1, "Ln": 0, "L0": L0,
+                    "D1": optimizer.D1, "D3": optimizer.D3, "Dn": optimizer.D3,
+                },
+            }
         if pp_method == "普通抽+扩口":
             optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
             fit, T0, L1, Ln, L0, area1, area2, area3 = optimizer._calculate_fitness_change(params)
@@ -1173,6 +1192,11 @@ def recommend_pp_method(
     options.append({
         'method': 'normal+tp',
         'label': '普通抽+TP抽',
+        'feasible': feasible_by_length(line_length, D_change),
+    })
+    options.append({
+        'method': 'only-flaring',
+        'label': '仅扩口',
         'feasible': feasible_by_length(line_length, D_change),
     })
     options.append({

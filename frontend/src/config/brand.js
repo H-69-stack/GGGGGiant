@@ -1,3 +1,3 @@
 /** 客户侧界面显示名称与版本（勿含特定客户品牌） */
 export const APP_NAME = '自行车抽管软件'
-export const APP_VERSION = '2.0.1.5.1024'
+export const APP_VERSION = '2.0.1.5.1028'

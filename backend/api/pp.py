@@ -2173,6 +2173,22 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             ) + length_warn('L2', L2),
         })
 
+    elif method == '仅扩口':
+        D1 = get('D1')
+        D3 = get('D3') or get('D0')
+        flaring = ((D1 - D3) / D3 * 100) if D3 > 0 else 0
+        sections.append({
+            'key': 'kuokou', 'title': '2. 扩口段',
+            'items': [
+                {'label': '大径 D1 (mm)', 'value': round2(D1), 'key': 'D1', 'editable': False},
+                {'label': '小径 D3 (mm)', 'value': round2(D3), 'key': 'D3', 'editable': False},
+                {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
+            ],
+            'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
+                        'text': f'扩口率 {flaring:.2f}%'}] +
+                      length_warn('L1', L1)),
+        })
+
     elif method == '普通抽+扩口':
         D1 = get('D1')
         Dn = get('Dn')

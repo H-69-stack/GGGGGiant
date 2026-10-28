@@ -565,6 +565,13 @@ const ALL_METHODS = [
     condition: '形线 < 150mm，变化率 < 30%',
   },
   {
+    key: 'only-flaring',
+    label: '仅扩口',
+    algo: 'brute',
+    steps: ['扩口'],
+    condition: '形线 < 150mm，变化率 < 30%',
+  },
+  {
     key: 'normal+flaring',
     label: '普通抽+扩口',
     algo: 'brute',
@@ -600,6 +607,7 @@ const METHOD_META = {
   'normal+tp+taper+flaring': { ga: true, useAdd1Add2: true, useAdd3: false, threshold: 0.74, editable: ['D0', 'T0', 'D2'] },
   'tp': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
   'normal+tp': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
+  'only-flaring': { ga: false, useAdd1Add2: false, useAdd3: false, threshold: 1.0, editable: ['D0', 'T0'] },
   'normal+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
   'tp+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
   'normal+taper+flaring': { ga: false, useAdd1Add2: false, useAdd3: true, threshold: 1.0, editable: ['D0', 'T0'] },
@@ -609,6 +617,7 @@ const METHOD_META = {
 const PROCESS_KEY_TO_METHOD = {
   'tp': '仅TP抽',
   'normal+tp': '普通抽+TP抽',
+  'only-flaring': '仅扩口',
   'normal+flaring': '普通抽+扩口',
   'tp+flaring': 'TP抽+扩口',
   'normal+taper': '普通抽+Taper',
@@ -620,6 +629,7 @@ const PROCESS_KEY_TO_METHOD = {
 const METHOD_TO_PROCESS = {
   'tp': ['tp'],
   'normal+tp': ['normal', 'tp'],
+  'only-flaring': ['flaring'],
   'normal+flaring': ['normal', 'flaring'],
   'tp+flaring': ['tp', 'flaring'],
   'normal+taper': ['normal', 'taper'],
@@ -632,6 +642,7 @@ const METHOD_TO_PROCESS = {
 const ENGLISH_TO_CHINESE = {
   'tp': '仅TP抽',
   'normal+tp': '普通抽+TP抽',
+  'only-flaring': '仅扩口',
   'normal+flaring': '普通抽+扩口',
   'tp+flaring': 'TP抽+扩口',
   'normal+taper': '普通抽+Taper',
