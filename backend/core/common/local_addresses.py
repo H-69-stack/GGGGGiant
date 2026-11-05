@@ -88,10 +88,11 @@ def get_lan_ipv4_addresses() -> List[str]:
 
 
 def get_app_port() -> int:
+    # Giant-Unified 默认 5890（原程序 5880 保留给它自己，两者可同时运行）。
     try:
-        return int(os.environ.get('APP_PORT', '5880'))
+        return int(os.environ.get('APP_PORT', '5890'))
     except (TypeError, ValueError):
-        return 5880
+        return 5890
 
 
 def build_access_urls(port: int | None = None) -> dict:

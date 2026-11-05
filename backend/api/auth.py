@@ -6,7 +6,7 @@ import secrets
 from functools import wraps
 from flask import Blueprint, request, jsonify, make_response
 from core.common.db import UserDB
-from core.common.license import license_check, get_license_manager
+from core.common.license import license_check, get_license_manager, dev_mode, dev_status
 from core.common.licensing.fingerprint import get_machine_fingerprint, format_machine_code
 from core.common.licensing.install import install_license_content
 from core.common.licensing.activation_code import ActivationCodeError
@@ -25,8 +25,13 @@ VALID_WORKROLES = {'ALL', '工艺规划', '模具设计', '硬模成型'}
 VALID_APPROVAL_STATUSES = {'pending', 'approved', 'rejected'}
 
 
+def _license_status():
+    """开发态（门禁关闭）返回合成"有效"状态；正式态返回 license.dat 真实状态。"""
+    return dev_status() if dev_mode() else get_license_manager().get_status()
+
+
 def _server_license_expires_at():
-    status = get_license_manager().get_status()
+    status = _license_status()
     return status.expires_at if status.valid else None
 
 
@@ -208,9 +213,11 @@ def _resolve_expires_at_for_update(update_data: dict, target_user: dict) -> tupl
 
 def _check_workrole_licensed(workrole):
     manager = get_license_manager()
-    status = manager.get_status()
+    status = _license_status()
     if not status.valid:
         return False, status.reason or '许可证无效，无法注册账户'
+    if dev_mode():
+        return True, '验证通过（开发态：允许全部账户类型）'
     if not manager.is_workrole_allowed(workrole):
         allowed = '、'.join(status.allowed_workroles) or '（无）'
         return False, f'许可证未授权该账户类型，本许可证仅允许：{allowed}'
@@ -218,7 +225,7 @@ def _check_workrole_licensed(workrole):
 
 
 def _check_max_users():
-    status = get_license_manager().get_status()
+    status = _license_status()
     if not status.valid:
         return False, status.reason or '许可证无效，无法注册账户'
     if status.max_users <= 0:
@@ -238,7 +245,7 @@ def _check_max_users():
 
 
 def _server_license_marker():
-    status = get_license_manager().get_status()
+    status = _license_status()
     return status.license_id or 'SERVER_LICENSE'
 
 
@@ -677,13 +684,13 @@ def public_signup():
 
 @auth_bp.route('/license-status', methods=['GET'])
 def license_status():
-    status = get_license_manager().get_status()
+    status = _license_status()
     return jsonify({'success': True, 'license': status.to_public_dict()})
 
 
 @auth_bp.route('/allowed-roles', methods=['GET'])
 def allowed_roles():
-    status = get_license_manager().get_status()
+    status = _license_status()
     return jsonify({
         'success': True,
         'valid': status.valid,

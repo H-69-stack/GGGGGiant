@@ -27,6 +27,9 @@ def end_options(value=None):
     result['fit_window_mm'] = float(value.get('fit_window_mm', 10))
     if not np.isfinite(result['fit_window_mm']) or not 2 <= result['fit_window_mm'] <= 100:
         raise ValueError('端部拟合窗口必须在 2～100 mm 之间')
+    result['shape_extrapolation'] = str(value.get('shape_extrapolation', 'c1')).lower()
+    if result['shape_extrapolation'] not in ('c1', 'v1'):
+        raise ValueError('端部外推形状策略必须为 c1 或 v1')
     return result
 
 
@@ -169,13 +172,132 @@ def _scaled_contours(anchor, perimeter, thickness):
     return outer, inner, contour_thickness(outer, inner)
 
 
-def _extrapolated(anchor, station, fit, normal, u, v, side):
+def _resample_closed(points, count=256):
+    """Uniform arc-length resampling of one closed contour."""
+    q = np.asarray(points, float)
+    if q.ndim != 2 or q.shape[1] != 2 or len(q) < 8 or not np.isfinite(q).all():
+        raise ValueError('端部轮廓点数不足或包含非法坐标')
+    keep = np.r_[True, np.linalg.norm(np.diff(q, axis=0), axis=1) > 1e-10]
+    q = q[keep]
+    if np.linalg.norm(q[0]-q[-1]) < 1e-10:
+        q = q[:-1]
+    if len(q) < 8:
+        raise ValueError('端部轮廓有效点不足')
+    closed = np.vstack([q, q[:1]])
+    seg = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    s = np.r_[0., np.cumsum(seg)]
+    if s[-1] < 1e-8:
+        raise ValueError('端部轮廓长度为 0')
+    target = np.linspace(0., s[-1], count, endpoint=False)
+    return np.column_stack([np.interp(target, s, closed[:, 0]),
+                            np.interp(target, s, closed[:, 1])])
+
+
+def _align_cyclic(contour, reference):
+    """Align a resampled loop to the anchor start point, preserving direction."""
+    best = None
+    best_score = float('inf')
+    for shift in range(len(contour)):
+        shifted = np.roll(contour, -shift, axis=0)
+        score = float(np.mean(np.sum((shifted-reference)**2, axis=1)))
+        if score < best_score:
+            best, best_score = shifted, score
+    return best
+
+
+def _local_contour(row, frame):
+    """Outer contour in the local (side, up) frame of ``frame``."""
+    points = np.asarray(row['outer_2d'], float)
+    p3 = (np.asarray(row['position'], float)
+          + points[:, :1]*np.asarray(row['basis_u'], float)
+          + points[:, 1:]*np.asarray(row['basis_v'], float))
+    d = p3-np.asarray(frame['position'], float)
+    return np.column_stack([d@np.asarray(frame['basis_u'], float),
+                            d@np.asarray(frame['basis_v'], float)])
+
+
+def _shape_fit(rows, anchor_idx, side, window):
+    """Fit outer-shape modes with a C1 (through-origin) slope at the anchor.
+
+    The anchor contour is the constant term; each shape mode is multiplied by
+    its measured axial slope, so the predicted loop has both the anchor outline
+    and the anchor shape derivative at ``delta=0``.
+    """
+    anchor = rows[anchor_idx]
+    s0 = float(anchor['cumulative_length'])
+    available = [i for i in range(len(rows))
+                 if (i-anchor_idx)*side >= 0 and abs(rows[i]['cumulative_length']-s0) <= window+1e-6
+                 and rows[i].get('measurement_status') == 'measured']
+    if anchor_idx not in available:
+        available.append(anchor_idx)
+    if len(available) < 4:
+        raise ValueError('端部形状拟合数据不足')
+    # Nearest stations first; distant stations are useful for slope, not noise.
+    available = sorted(set(available), key=lambda i: abs(rows[i]['cumulative_length']-s0))[:8]
+    q0 = _resample_closed(anchor['outer_2d'])
+    t, displacements = [], []
+    for i in available:
+        dt = float(rows[i]['cumulative_length'])-s0
+        if abs(dt) < 1e-9:
+            continue
+        q = _align_cyclic(_resample_closed(_local_contour(rows[i], anchor)), q0)
+        t.append(dt)
+        displacements.append((q-q0).ravel())
+    if len(displacements) < 3:
+        raise ValueError('端部形状拟合有效站不足')
+    t = np.asarray(t, float)
+    d = np.asarray(displacements, float)
+    _, singular, vt = np.linalg.svd(d, full_matrices=False)
+    if singular.size == 0 or singular[0] < 1e-9:
+        raise ValueError('端部形状没有可外推的变化')
+    energy = singular**2
+    keep = min(6, int(np.searchsorted(np.cumsum(energy)/energy.sum(), 0.995))+1, len(singular))
+    modes = vt[:keep]
+    scores = d@modes.T
+    slopes = (t@scores)/float(t@t)
+    return {'anchor_index': int(anchor_idx), 'q0': q0, 'modes': modes,
+            'slopes': slopes, 'window': float(window), 'station_count': len(t)+1}
+
+
+def _predict_shape(shape, delta):
+    flat = shape['q0'].ravel() + float(delta)*(shape['slopes']@shape['modes'])
+    outer = flat.reshape(-1, 2)
+    if not np.isfinite(outer).all() or not Polygon(outer).is_valid:
+        raise ValueError('端部 C1 形状外推产生自交轮廓')
+    return outer
+
+
+def _inner_from_outer(outer, wall, anchor):
+    """Nest an inner loop at the target wall; fall back to the old offsetter."""
+    boundary = Polygon(outer)
+    candidate = boundary.buffer(-float(wall), join_style=2)
+    if (candidate.geom_type == 'Polygon' and not candidate.is_empty
+            and candidate.is_valid and boundary.contains(candidate)):
+        inner = np.asarray(candidate.exterior.coords)[:-1]
+        return outer, inner, contour_thickness(outer, inner)
+    # Concave/offset failure: reuse the proven wall-offset path with the
+    # already-C1 outer loop as the shape template. This only affects the inner
+    # wall; the outer loop and its C1 derivative are unchanged.
+    temp = {'outer_2d': outer.tolist(), 'inner_2d': anchor['inner_2d']}
+    return _scaled_contours(temp, float(boundary.length), float(wall))
+
+
+def _extrapolated(anchor, station, fit, normal, u, v, side, shape=None):
     delta = station-anchor['cumulative_length']
-    perimeter = anchor['perimeter'] + delta*fit['perimeter']
     wall = anchor['wall_thickness'] + delta*fit['wall_thickness']
-    if not np.isfinite(perimeter+wall) or min(perimeter, wall) <= 0:
-        raise ValueError('端部线性外推产生非正周长或壁厚，请调整舍弃范围')
-    outer, inner, stats = _scaled_contours(anchor, perimeter, wall)
+    if not np.isfinite(wall) or wall <= 0:
+        raise ValueError('端部外推产生非正壁厚，请调整舍弃范围')
+    if shape is not None:
+        outer = _predict_shape(shape, delta)
+        perimeter = float(Polygon(outer).length)
+        outer, inner, stats = _inner_from_outer(outer, wall, anchor)
+        source = 'c1_shape_extrapolation'
+    else:
+        perimeter = anchor['perimeter'] + delta*fit['perimeter']
+        if not np.isfinite(perimeter) or perimeter <= 0:
+            raise ValueError('端部线性外推产生非正周长，请调整舍弃范围')
+        outer, inner, stats = _scaled_contours(anchor, perimeter, wall)
+        source = 'linear_end_extrapolation'
     position = np.array(anchor['position']) + delta*fit['position']
     row = copy.deepcopy(anchor)
     row.update(position=position.tolist(), normal=normal.tolist(), basis_u=u.tolist(), basis_v=v.tolist(),
@@ -186,7 +308,7 @@ def _extrapolated(anchor, station, fit, normal, u, v, side):
                outer_2d=outer.tolist(), inner_2d=inner.tolist(),
                outline_3d=(position+outer@np.array([u,v])).tolist(),
                inner_outline_3d=(position+inner@np.array([u,v])).tolist(),
-               measurement_status='extrapolated', measurement_source='linear_end_extrapolation',
+               measurement_status='extrapolated', measurement_source=source,
                extrapolation_side=side, extrapolation_anchor_mm=anchor['cumulative_length'],
                centroid_residual_mm=None, normal_deviation_deg=None,
                thickness_sample_count=0, plane_offset_mm=0., intersection_fuzzy_mm=0.)
@@ -234,6 +356,18 @@ def complete_ends(sections, planes, options=None):
         raise ValueError('两端舍弃后可靠区间不足两个拟合窗口')
     start_fit = _fit(rows[first:last+1], 0, 1, options['fit_window_mm'])
     end_fit = _fit(rows[first:last+1], last-first, -1, options['fit_window_mm'])
+    shape_fits, shape_fallbacks = [], []
+    for anchor_local, side in ((0, 1), (last-first, -1)):
+        shape = None
+        reason = None
+        if options['shape_extrapolation'] == 'c1':
+            try:
+                shape = _shape_fit(rows[first:last+1], anchor_local, side,
+                                   options['fit_window_mm'])
+            except ValueError as exc:
+                reason = str(exc)
+        shape_fits.append(shape)
+        shape_fallbacks.append(reason)
     # Add missing end stations. Keep every existing interior station unchanged.
     head = np.r_[0., np.arange(1., max(0.,positions[0]), 1.)]
     head = head[head < positions[0]-1e-7]
@@ -243,8 +377,11 @@ def complete_ends(sections, planes, options=None):
     grid = grid[(grid >= -1e-7)&(grid <= total+1e-7)]
     result = []
     details = []
-    for anchor_idx, fit, plane, endpoint, name in ((first,start_fit,planes[0],0.,'start'),(last,end_fit,planes[1],total,'end')):
+    for end_idx, (anchor_idx, fit, plane, endpoint, name) in enumerate(
+            ((first,start_fit,planes[0],0.,'start'),(last,end_fit,planes[1],total,'end'))):
         anchor = rows[anchor_idx]
+        shape = shape_fits[end_idx]
+        shape_fallback = shape_fallbacks[end_idx]
         slope = fit['position']
         # Preserve the local fitted direction and meet the CAD end plane at the
         # existing endpoint station; never recompute length from adjusted XYZ.
@@ -260,20 +397,29 @@ def complete_ends(sections, planes, options=None):
         details.append({'side':name,'trim_length_mm':float(anchor['cumulative_length'] if name=='start' else total-anchor['cumulative_length']),
                         'anchor_station_mm':float(anchor['cumulative_length']), 'boundary':plane,
                         'perimeter_slope':fit['perimeter'],'wall_slope':fit['wall_thickness'],
-                        'position_slope':fit['position'].tolist()})
+                        'position_slope':fit['position'].tolist(),
+                        'shape_extrapolation':'c1' if shape is not None else 'v1',
+                        'shape_mode_count':0 if shape is None else int(len(shape['slopes'])),
+                        'shape_fallback':shape_fallback})
     source_by_s={r['cumulative_length']:r for r in rows}
     for station in grid:
         if station < positions[first]-1e-7:
-            f=start_fit; row=_extrapolated(rows[first],station,f,f['normal'],f['u'],f['v'],'start')
+            f=start_fit; row=_extrapolated(rows[first],station,f,f['normal'],f['u'],f['v'],'start',shape_fits[0])
         elif station > positions[last]+1e-7:
-            f=end_fit; row=_extrapolated(rows[last],station,f,f['normal'],f['u'],f['v'],'end')
+            f=end_fit; row=_extrapolated(rows[last],station,f,f['normal'],f['u'],f['v'],'end',shape_fits[1])
         else:
             row=source_by_s[float(station)]
         row['index']=len(result)
         result.append(row)
-    metadata={'method':'linear_end_extrapolation_v1','options':options,'reference_length_mm':float(total),
+    use_c1 = any(shape is not None for shape in shape_fits)
+    metadata={'method':'c1_shape_extrapolation_v1' if use_c1 else 'linear_end_extrapolation_v1',
+              'options':options,'reference_length_mm':float(total),
               'length_policy':'station_axis_frozen_before_end_value_replacement','ends':details,
               'extrapolated_station_count':sum(r['measurement_status']=='extrapolated' for r in result),
+              'shape_mode_count':[0 if s is None else int(len(s['slopes'])) for s in shape_fits],
+              'shape_fallback_count':sum(s is None for s in shape_fits),
               'measured_interval_mm':[float(positions[first]),float(positions[last])],
-              'reference_offset_mm':float(-bounds[0]),'contour_policy':'nearest_reliable_shape_scaled_to_linear_perimeter_and_wall'}
+              'reference_offset_mm':float(-bounds[0]),
+              'contour_policy':'anchor_shape_plus_measured_shape_gradient_c1' if use_c1
+                              else 'nearest_reliable_shape_scaled_to_linear_perimeter_and_wall'}
     return result,metadata

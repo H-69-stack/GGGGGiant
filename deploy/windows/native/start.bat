@@ -9,7 +9,7 @@ if exist ".env" (
   )
 )
 
-if not defined APP_PORT set APP_PORT=5880
+if not defined APP_PORT set APP_PORT=5890
 if not defined GTAPP_LICENSE_PATH set GTAPP_LICENSE_PATH=%~dp0license\license.dat
 if not defined GTAPP_FRONTEND_DIST set GTAPP_FRONTEND_DIST=%~dp0frontend\dist
 if not defined GTAPP_BIND_SERVER_MACHINE set GTAPP_BIND_SERVER_MACHINE=1

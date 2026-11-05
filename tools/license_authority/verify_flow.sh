@@ -66,7 +66,7 @@ fi
 
 echo "==> [5/5] Docker release 通道校验..."
 cat > "$ROOT_DIR/.env" <<EOF
-APP_PORT=5880
+APP_PORT=5890
 SECRET_KEY=license-flow-verify
 GTAPP_BIND_SERVER_MACHINE=0
 GTAPP_IP_ALLOWLIST=1
@@ -74,10 +74,10 @@ EOF
 docker compose up -d
 sleep 6
 
-STATUS="$(curl -sf http://127.0.0.1:5880/api/auth/license-status)"
+STATUS="$(curl -sf http://127.0.0.1:5890/api/auth/license-status)"
 echo "$STATUS" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['license']['valid'], d; print('    API license-status: valid=True')"
 
-HTTP_CODE="$(curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:5880/api/normal/mold-options)"
+HTTP_CODE="$(curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:5890/api/normal/mold-options)"
 [[ "$HTTP_CODE" == "200" ]] || { echo "❌ mold-options 期望 200，实际 $HTTP_CODE"; exit 1; }
 echo "    API mold-options: HTTP 200"
 

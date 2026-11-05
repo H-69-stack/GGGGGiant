@@ -1,4 +1,4 @@
-<#
+﻿<#
   巨管软件 - 停止容器（离线包 / Inno 安装目录根目录）
 
   用法：powershell -ExecutionPolicy Bypass -File uninstall.ps1

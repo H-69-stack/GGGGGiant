@@ -14,7 +14,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if "%APP_PORT%"=="" set APP_PORT=5880
+if "%APP_PORT%"=="" set APP_PORT=5890
 
 set CMD=%1
 if "%CMD%"=="" set CMD=start

@@ -110,3 +110,16 @@ giant_tube.pid
 /reports/belling_validation_20260923/runtime/
 /reports/belling_validation_20260923/models/
 /frontend/.belling-validation/
+
+# ─── 一体化流水线：产物（可重建，单体 800 MB+，严禁入库）────────
+entity_out/
+**/entity_out/
+_scratch/
+**/_scratch/
+
+# ─── 临时目录 / 运行日志 ─────────────────────────────────
+.tmp/
+logs/
+*.log
+backend/data/rfm_*/
+backend/data/rfm_sessions/

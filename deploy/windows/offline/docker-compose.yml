@@ -21,7 +21,7 @@ services:
       # 许可证目录：把 license.dat 放到宿主机 ./license/ 下
       - ./license:/app/license
     expose:
-      - "5050"
+      - "5060"
 
   frontend:
     image: giant-tube-app-frontend:latest
@@ -29,4 +29,4 @@ services:
     depends_on:
       - backend
     ports:
-      - "${APP_PORT:-5880}:80"
+      - "${APP_PORT:-5890}:80"

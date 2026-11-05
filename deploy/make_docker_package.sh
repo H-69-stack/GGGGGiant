@@ -68,7 +68,7 @@ cp deploy/windows/offline/docker-compose.yml "$STAGE/docker-compose.yml"
 cp deploy/docker/load_images.sh "$STAGE/load_images.sh"
 chmod +x "$STAGE/load_images.sh"
 cat > "$STAGE/.env.example" <<'ENVEOF'
-APP_PORT=5880
+APP_PORT=5890
 SECRET_KEY=change-this-secret-key-before-deploy
 DOCKER_PLATFORM=linux/amd64
 
@@ -112,7 +112,7 @@ cat > "$STAGE/启动.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-export APP_PORT="${APP_PORT:-5880}"
+export APP_PORT="${APP_PORT:-5890}"
 if [[ ! -f .env ]]; then
   cp .env.example .env
   echo "已根据 .env.example 生成 .env，可按需修改后重新运行。"
@@ -147,7 +147,7 @@ cat > "$STAGE/使用说明.txt" <<TXT
   1) 解压本包到任意目录。
   2) 将签发的 license.dat 放入 license/ 目录（若包内未附带）。
   3) 执行: bash 启动.sh
-  4) 浏览器打开 http://127.0.0.1:5880
+  4) 浏览器打开 http://127.0.0.1:5890
 
 功能说明：
   - 用户公开注册（/signup）后需管理员审批。

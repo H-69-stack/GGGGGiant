@@ -1,4 +1,4 @@
-<#
+﻿<#
   在 Windows 上加载随安装包附带的离线镜像（由 deploy/export_images.sh 导出）。
 
   若 deploy\images\backend.tar.gz 与 frontend.tar.gz 存在，则 docker load 之。

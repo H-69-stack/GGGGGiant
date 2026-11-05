@@ -1,6 +1,6 @@
 """原生 Windows 发布入口（客户安装包，无需 Docker）。
 
-单进程 Flask 同时提供 API 与前端静态页，默认监听 0.0.0.0:5880，
+单进程 Flask 同时提供 API 与前端静态页，默认监听 0.0.0.0:5890，
 局域网内其他电脑可通过浏览器访问。
 
 用法（安装目录）：
@@ -129,7 +129,7 @@ os.chdir(BACKEND_DIR)
 
 from app import create_app, socketio  # noqa: E402
 
-DEFAULT_PORT = 5880
+DEFAULT_PORT = 5890
 
 
 def _open_browser_once(port: int) -> None:

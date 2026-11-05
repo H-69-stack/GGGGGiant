@@ -113,7 +113,7 @@ else {
     Write-Host "  [SKIP] Docker not running" -ForegroundColor Yellow
   }
   else {
-    $port = 5880
+    $port = 5890
     try {
       $mc = Invoke-RestMethod "http://127.0.0.1:$port/api/auth/machine-code" -TimeoutSec 5
       Assert-Ok ($mc.success -and $mc.machine_code) "GET /api/auth/machine-code"

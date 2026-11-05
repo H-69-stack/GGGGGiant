@@ -1,7 +1,7 @@
 """本机调试入口（仅开发态使用）。
 
 特点：
-  - 端口固定 5050，对齐前端 Vite 代理（frontend/vite.config.js 代理到 5050）。
+  - 端口固定 5060，对齐前端 Vite 代理（frontend/vite.config.js 代理到 5060）。
   - 默认关闭许可证门禁（GTAPP_LICENSE_GATE=0），调试时不被许可证拦。
   - 开启 Werkzeug 热重载（debug=True, use_reloader=True）。
   - 开启 DEV QA 面板 API（GTAPP_DEV_TOOLS=1）。release 通道下该开关无效。
@@ -9,7 +9,7 @@
 用法：
     仓库根目录 .\\dev.ps1
     或：cd backend && python run_dev.py
-然后前端： cd frontend && npm run dev  （打开 http://localhost:3000 ，不要打开 5050）
+然后前端： cd frontend && npm run dev  （打开 http://localhost:3001 ，不要打开 5060）
 """
 import os
 
@@ -52,7 +52,7 @@ if __name__ == "__main__":
     socketio.run(
         app,
         host="127.0.0.1",
-        port=5050,
+        port=5060,
         debug=True,
         use_reloader=True,
         exclude_patterns=_RELOADER_EXCLUDE,

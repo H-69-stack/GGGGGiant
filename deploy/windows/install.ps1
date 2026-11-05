@@ -1,4 +1,4 @@
-<#
+﻿<#
   巨管软件 - Windows 一键部署脚本（中心服务器模式）
 
   作用：
@@ -11,12 +11,12 @@
     powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1
 
   可选参数：
-    -Port 5880               对外访问端口
+    -Port 5890               对外访问端口
     -AllowedCidrs "192.168.10.0/24"   收紧到客户子网（默认放行整个局域网）
     -Hardened                使用加固镜像（Nuitka 编译 core）
 #>
 param(
-  [int]$Port = 5880,
+  [int]$Port = 5890,
   [string]$AllowedCidrs = "",
   [switch]$Hardened
 )
@@ -47,7 +47,7 @@ function Set-EnvLine([string[]]$arr, [string]$key, [string]$val) {
   }
   if (-not $found) { $res += "$key=$val" }
   # 必须用 @() 包裹：只有一行配置时 $res 会变成标量字符串，导致后续按字符
-  # 拼接、.env 被写成一整行（APP_PORT=5880SECRET_KEY=... → compose 解析失败）。
+  # 拼接、.env 被写成一整行（APP_PORT=5890SECRET_KEY=... → compose 解析失败）。
   return @($res)
 }
 

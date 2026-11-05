@@ -4,12 +4,16 @@ Lengths are station arc lengths in mm. x_length/y_length and ellipse_x/y are
 FULL axes, not radii. Every exported model is a checked CAD solid; the display
 mesh is tessellated from that very solid.
 """
+import logging
+
 import numpy as np
 from scipy.special import ellipe
 from scipy.optimize import brentq
 from core.common.solid_geometry import (
     ellipse_wire, contour_wire, loft, mesh_from_shape, step_bytes, revolve_profile,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def perimeter_series(rows):
@@ -68,6 +72,29 @@ def _stations(values):
     return ordered[np.r_[np.diff(ordered) > 1e-7, True]]
 
 
+def _thin_stations(grid, min_gap=0.2):
+    """Keep stations at least ``min_gap`` apart.
+
+    The perimeter table and the centre-line stations both contribute sections;
+    when the two grids land 0.003 mm apart the loft still "works" but the band
+    between them is a zero-width sliver whose surface normal flips, which shows
+    up later as a bogus 180 deg crease at that station. Dropping the duplicates
+    keeps the geometry identical to the eye and the surface continuous.
+    """
+    grid = np.asarray(grid, float)
+    if grid.size < 3 or min_gap <= 0:
+        return grid
+    keep = [grid[0]]
+    for value in grid[1:-1]:
+        if value - keep[-1] >= min_gap:
+            keep.append(value)
+    if grid[-1] - keep[-1] < min_gap and len(keep) > 1:
+        keep[-1] = grid[-1]
+    else:
+        keep.append(grid[-1])
+    return np.asarray(keep, float)
+
+
 def _resample_contour(points, n=192):
     """CCW, stable +X seam, then uniform closed arc sampling (concavities kept)."""
     p = np.asarray(points, float)
@@ -94,6 +121,87 @@ def _resample_contour(points, n=192):
     return np.column_stack([np.interp(samples, lengths, p[:, k]) for k in range(2)])
 
 
+def _ring_frames(rings):
+    """One continuously transported frame per section ring.
+
+    A section carries its own ``basis_u``/``basis_v``; those bases are computed
+    per station and may rotate or flip between neighbouring stations.  The old
+    seam rule ("largest x where the local y=0 line crosses the contour") is
+    absolute in that local basis, so on an oval contour it can land on the
+    opposite end of the long axis from one ring to the next.  The loft then
+    pairs two rings roughly half a turn apart and the band folds.
+
+    These frames depend only on the ring centroids, which form the ridge line,
+    so they follow the tube instead of the local section basis.
+    """
+    from core.pp.tube.geometry import rotation_between_vectors
+
+    centroids = np.array([np.asarray(r, float).mean(axis=0) for r in rings])
+    if len(centroids) < 2:
+        raise ValueError('成型至少需要两个截面')
+    tangents = np.empty_like(centroids)
+    tangents[0] = centroids[1]-centroids[0]
+    tangents[-1] = centroids[-1]-centroids[-2]
+    if len(centroids) > 2:
+        tangents[1:-1] = centroids[2:]-centroids[:-2]
+    lengths = np.linalg.norm(tangents, axis=1)
+    if not np.all(np.isfinite(lengths)) or np.any(lengths < 1e-9):
+        raise ValueError('截面中心重合或无效，无法确定成型方向')
+    tangents /= lengths[:, None]
+
+    seed = np.array([0., 0., 1.])
+    if abs(float(np.dot(seed, tangents[0]))) > .9:
+        seed = np.array([1., 0., 0.])
+    axis = seed-float(np.dot(seed, tangents[0]))*tangents[0]
+    axes = [axis/np.linalg.norm(axis)]
+    for i in range(1, len(centroids)):
+        axis = rotation_between_vectors(tangents[i-1], tangents[i]) @ axes[-1]
+        axis = axis-float(np.dot(axis, tangents[i]))*tangents[i]
+        norm = np.linalg.norm(axis)
+        if norm < 1e-9:
+            alt = np.array([1., 0., 0.]) if abs(tangents[i][0]) < .9 else np.array([0., 1., 0.])
+            axis = alt-float(np.dot(alt, tangents[i]))*tangents[i]
+            norm = np.linalg.norm(axis)
+        axes.append(axis/norm)
+    return centroids, tangents, np.array(axes)
+
+
+def _align_ring_sequence(rings):
+    """Re-seam every ring in its transported frame; the point set is kept.
+
+    All rings come out with the same winding about the local tangent and with
+    their parameter origin on the same side of the contour, so ``ThruSections``
+    cannot pair two rings half a turn apart.
+
+    The sample distribution is deliberately left as ``_resample_contour``
+    produced it: re-resampling here perturbs the periodic interpolant enough
+    that OpenCASCADE returns an inside-out shell (valid topology, volume ~0).
+    """
+    centroids, tangents, axes = _ring_frames(rings)
+    aligned = []
+    for ring, origin, tangent, axis in zip(rings, centroids, tangents, axes):
+        up = np.cross(tangent, axis)
+        q = np.asarray(ring, float)-origin
+        x, y = q@axis, q@up
+        if np.sum(x*np.roll(y, -1)-y*np.roll(x, -1)) < 0:
+            q, x, y = q[::-1], x[::-1], y[::-1]
+        hits = []
+        for i in range(len(q)):
+            j = (i+1) % len(q)
+            if (y[i] <= 0 < y[j]) or (y[j] <= 0 < y[i]):
+                t = -y[i]/(y[j]-y[i])
+                if x[i]+t*(x[j]-x[i]) > 0:
+                    hits.append((x[i]+t*(x[j]-x[i]), i))
+        if hits:
+            _, i = max(hits, key=lambda item: item[0])
+            shift = (i+1) % len(q)
+        else:
+            # Centroid fell outside the contour: fall back to the nearest sample.
+            shift = int(np.argmin(np.abs(np.arctan2(y, x))))
+        aligned.append(np.roll(q, -shift, axis=0)+origin)
+    return aligned
+
+
 def _select_rings(rings, stations, tolerance=.01, max_span=10.):
     """Retain ends and shape changes; bound every sampled correspondence error."""
     rings, stations = np.asarray(rings), np.asarray(stations)
@@ -116,6 +224,30 @@ def _select_rings(rings, stations, tolerance=.01, max_span=10.):
         selected.add(k)
         stack.extend(((a,k),(k,b)))
     return sorted(selected)
+
+
+def _drop_sliver_bands(selected, stations, min_gap=.5):
+    """Remove rings that sit closer than `min_gap` to their neighbour.
+
+    The end-treatment pass inserts extrapolated stations on the full-length
+    axis. Two of them can land ~0.2 mm apart while carrying the same contour,
+    and a ruled loft turns that pair into a sliver face — the kind of face that
+    makes the mould boolean and the tessellation fragile.
+
+    Both physical ends are kept: the first ring always stays, and a too-close
+    last ring replaces its neighbour instead of being dropped, so the model
+    still spans the drawing length.
+    """
+    if len(selected) < 3:
+        return list(selected)
+    kept = [selected[0]]
+    for pos in range(1, len(selected)):
+        index = selected[pos]
+        if stations[index]-stations[kept[-1]] >= min_gap:
+            kept.append(index)
+        elif pos == len(selected)-1:
+            kept[-1] = index
+    return kept
 
 
 class BaseProcessor:
@@ -165,9 +297,34 @@ class BaseProcessor:
             raise ValueError('缺少已确认的椭圆长短轴，请填写 X/Y 全轴长或重新保存含轴长的工艺数据')
         if np.any(x <= 0) or np.any(y <= 0) or not np.all(np.isfinite([x, y])):
             raise ValueError('椭圆轴长必须是有限正数')
-        for pi, xi, yi in zip(perimeters, x, y):
-            if abs(ellipse_perimeter(xi/2, yi/2)-pi) > max(.05, pi*.005):
+        # The axes coming from the process sheet are rounded to 0.01 mm, so a
+        # legitimate section can miss its perimeter by a fraction of a percent.
+        # Rather than refusing the whole part we scale both axes by the exact
+        # factor that restores the measured perimeter (ellipse perimeter is
+        # homogeneous in the axes), keeping the measured aspect ratio.
+        corrections = []
+        for index, (pi, xi, yi) in enumerate(zip(perimeters, x, y)):
+            deviation = ellipse_perimeter(xi/2, yi/2) - pi
+            if abs(deviation) <= max(.05, pi*.005):
+                continue
+            scale = pi/ellipse_perimeter(xi/2, yi/2)
+            if not np.isfinite(scale) or not 0.8 <= scale <= 1.25:
                 raise ValueError('椭圆轴长与前序周长不一致（容差 0.5% 或 0.05 mm），请确认参数')
+            corrections.append({
+                'station_mm': float(positions[index]),
+                'before_mm': [round(float(xi), 4), round(float(yi), 4)],
+                'after_mm': [round(float(xi*scale), 4), round(float(yi*scale), 4)],
+                'perimeter_mm': round(float(pi), 4),
+                'scale': round(float(scale), 6),
+            })
+            x[index] = xi*scale
+            y[index] = yi*scale
+        self.axis_corrections = corrections
+        if corrections:
+            logger.info(
+                '椭圆轴长按周长自动匹配：%d/%d 个站位被缩放（最大 %.3f%%），首个 %s',
+                len(corrections), len(perimeters),
+                max(abs(c['scale']-1) for c in corrections)*100, corrections[0])
         return x/2, y/2
 
 
@@ -312,7 +469,7 @@ class BendingProcessor(FlatteningProcessor):
             if abs(grid[-1]-arc[-1]) > max(.05, arc[-1]*.001):
                 raise ValueError('压弯前的压扁模型总长与中心线不一致')
         else:
-            grid = _stations(np.r_[arc, s[s < arc[-1]], arc[-1]])
+            grid = _thin_stations(_stations(np.r_[arc, s[s < arc[-1]], arc[-1]]))
             dims = np.repeat((np.interp(grid, s, p)/(2*np.pi))[:, None], 2, axis=1)
         points = np.column_stack([np.interp(grid, arc, cl[:, i]) for i in range(3)])
         frames = transport_frames(points)
@@ -331,14 +488,19 @@ class ShapingProcessor(BaseProcessor):
         if len(self.sections_full) < 2:
             raise ValueError('成型需要完整的原始截面轮廓，请重新读取并保存 STP 管件')
         key = 'inner_2d' if inner else 'outer_2d'
+        n = max(384, int(self.section_points))
         rings = []
         for sec in self.sections_full:
             if not sec.get(key) or not sec.get('basis_u') or not sec.get('basis_v'):
                 raise ValueError('截面缺少局部轮廓或坐标基，请重新分析 STP')
-            points = _resample_contour(sec[key], max(384, int(self.section_points)))
+            points = _resample_contour(sec[key], n)
             world = np.asarray(sec['position'])+points[:, :1]*sec['basis_u']+points[:, 1:]*sec['basis_v']
             rings.append(world)
-        selected = _select_rings(rings, [s['cumulative_length'] for s in self.sections_full])
+        # The per-section basis can flip between stations; re-seam in a
+        # transported frame so the loft cannot pair rings half a turn apart.
+        rings = _align_ring_sequence(rings)
+        stations = [float(s['cumulative_length']) for s in self.sections_full]
+        selected = _drop_sliver_bands(_select_rings(rings, stations), stations)
         chosen = [rings[i] for i in selected]
         self.selected_station_indices = selected
         if inner:

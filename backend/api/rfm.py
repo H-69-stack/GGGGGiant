@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import logging
 import os
 import re
 import tempfile
@@ -18,9 +19,11 @@ from core.pp.profile_qa.length_correction import (
     correction_args_from_validation,
 )
 from core.rfm.processors import get_processor, PROCESSOR_MAP
+from core.rfm.quality import inspect_solid
 from core.common.solid_geometry import cut_mold, mesh_from_shape, step_bytes
 
 rfm_bp = Blueprint('rfm', __name__, url_prefix='/api/rfm')
+logger = logging.getLogger(__name__)
 _SESS_DIR = os.path.join(DATA_DIR, 'rfm_sessions')
 os.makedirs(_SESS_DIR, exist_ok=True)
 _processor_cache = {}
@@ -43,6 +46,45 @@ def _load_sess(sid):
 def _save_sess(sid, data):
     _write_json(_sess_file(sid), data)
 
+_RFM_OP_LABELS = {'shaping': '成型', 'belling': '扩口', 'flattening': '压扁', 'bending': '压弯'}
+_RFM_MODEL_NAMES = {
+    'shaping': '外径形腔',
+    'belling': '扩口腔体',
+    'flattening': '压扁模型',
+    'bending': '压弯模型',
+}
+
+
+def _part_label(sess):
+    """件号：优先会话里记录的 part_label，其次设计来源文件名。"""
+    label = str(sess.get('part_label') or '').strip()
+    if label:
+        return label
+    name = str(sess.get('source_file_name') or '').strip()
+    if name:
+        stem = os.path.splitext(os.path.basename(name))[0].strip()
+        if stem:
+            return stem
+    design_id = sess.get('design_id')
+    return f'design{design_id}' if design_id else '管件'
+
+
+def _download_name(sess, kind='', preview=False):
+    """`件号_工序_模型__路线.step`；反切模具为 `件号_工序_反切模具.step`。"""
+    part = _part_label(sess)
+    op = sess.get('operation') or ''
+    label = _RFM_OP_LABELS.get(op, op or '模型')
+    ext = '.stl' if preview else '.step'
+    if sess.get('mold_info'):
+        return f'{part}_{label}_反切模具{ext}'
+    if kind == 'mandrel' or (not kind and op == 'belling'):
+        model = '扩口芯轴'
+    else:
+        model = _RFM_MODEL_NAMES.get(op, '模型')
+    entity = sess.get((kind + '_' if kind else '') + 'entity') or {}
+    route = entity.get('route') if isinstance(entity, dict) else None
+    suffix = f'__{route}' if entity.get('applied') and route in ('c1', 'pipe') else ''
+    return f'{part}_{label}_{model}{suffix}{ext}'
 
 def _write_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
@@ -191,11 +233,15 @@ def _init(results, operation, design=None, source=None):
             'design_id': design.get('id'), 'design_params': params,
             'pp_method': design.get('pp_method', ''), 'vehicle_spec': design.get('vehicle_spec', ''),
             'tube_number': design.get('tube_number', ''), 'centerline': centerline,
+            'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
             'sections_full': sections, 'perimeter_data': rows,
             'analysis_quality': results.get('analysis_quality', {}),
-            'generated': False, 'inner_generated': False, 'cavity_generated': False, 'mandrel_generated': False}
+            'generated': False, 'cavity_generated': False, 'mandrel_generated': False,
+            'part_label': _part_label({'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
+                                        'design_id': design.get('id')})}
     _save_sess(sid, sess)
     return jsonify(success=True, session_id=sid, operation=operation, design_params=params,
+                   part_label=sess['part_label'],
                    pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
                    centerline_length=length, num_sections=len(sections), wall_thickness_data_rows=len(rows),
                    config=config, analysis_quality=sess['analysis_quality'])
@@ -249,7 +295,7 @@ def _clear_outputs(sess):
     for key in list(sess):
         if key.endswith('_b64') or key == 'mold_info':
             sess.pop(key)
-    for key in ('generated', 'inner_generated', 'cavity_generated', 'mandrel_generated'):
+    for key in ('generated', 'cavity_generated', 'mandrel_generated'):
         sess[key] = False
 
 
@@ -271,17 +317,14 @@ def _generate(kind):
     sess = _require(sid)
     op = sess['operation']
     proc = _build_processor_from_sess(sess)
-    if kind == 'inner' and op != 'shaping' or kind in ('cavity', 'mandrel') and op != 'belling':
+    if kind in ('cavity', 'mandrel') and op != 'belling':
         raise ValueError('此工序不支持所选模型')
     prefix = kind+'_' if kind else ''
     sess[prefix+'generated'] = False
     for key in (prefix+'mesh_bytes_b64', prefix+'step_bytes_b64'):
         sess.pop(key, None)
     _save_sess(sid, sess)
-    if kind == 'inner':
-        mesh = proc.generate_inner_mold()
-        shape = proc.inner_shape
-    elif kind == 'mandrel':
+    if kind == 'mandrel':
         mesh = proc.generate_mandrel()
         shape = proc.shape
     elif kind == 'cavity' or (not kind and op == 'belling' and sess['config'].get('mold_enabled')):
@@ -290,14 +333,44 @@ def _generate(kind):
     else:
         mesh = proc.generate_model()
         shape = proc.shape
+    # Judge the surface before the mould cut: a boolean would bury a folded
+    # band under box faces and the seam sweep could no longer see it.
+    quality = inspect_solid(shape)
+    if quality['status'] == 'reject':
+        raise ValueError(quality['warnings'][0] if quality['warnings'] else '生成曲面未通过几何自检')
     mold_info = None
     if not kind and sess['config'].get('mold_enabled'):
         shape, mold_info = cut_mold(shape, sess['config'])
         mesh = mesh_from_shape(shape)
+
+    # 实体化：把刚生成的 shape 直接送进流水线，用 4 面实体替换预览/体积/下载。
+    # 反切模具是整块切出来的，不做 4 面化。
+    entity_info = None
+    if mold_info is None:
+        try:
+            from core.entity import rfm_bridge
+            conversion = rfm_bridge.convert_shape(
+                shape, op,
+                sections=sess.get('sections_full'),
+                kind=kind,
+                log=lambda msg: logger.info('[entity] %s', msg),
+            )
+            shape = conversion['shape']
+            mesh = mesh_from_shape(shape)
+            entity_info = conversion['info']
+            quality = inspect_solid(shape)
+            logger.info('实体化完成：%s', rfm_bridge.describe(entity_info))
+        except Exception as exc:  # noqa: BLE001 - 实体化失败不拖垮原流程
+            entity_info = {'applied': False, 'error': str(exc)}
+            logger.warning('实体化失败，保留原模型：%s', exc)
+    else:
+        entity_info = {'applied': False, 'reason': '反切模具不转 4 面实体'}
+
     step = step_bytes(shape)
     stl = mesh.export(file_type='stl')
     sess[prefix+'mesh_bytes_b64'] = base64.b64encode(stl).decode()
     sess[prefix+'step_bytes_b64'] = base64.b64encode(step).decode()
+    sess[prefix+'entity'] = entity_info
     sess[prefix+'generated'] = True
     if not kind and op == 'belling' and not mold_info:
         # Keep the legacy primary output, but always expose the mandrel through
@@ -315,11 +388,17 @@ def _generate(kind):
         with open(path, 'wb') as stream:
             stream.write(content)
         paths[fmt+'_path'] = path
+    if isinstance(entity_info, dict):
+        entity_info = dict(entity_info, download_name=_download_name(sess, kind))
     return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),
-                   mold_info=mold_info, model_kind='mold' if mold_info else ('mandrel' if op == 'belling' and not kind else (kind or op)),
+                   mold_info=mold_info, entity=entity_info,
+                   download_name=_download_name(sess, kind),
+                   part_label=_part_label(sess),
+                   model_kind='mold' if mold_info else ('mandrel' if op == 'belling' and not kind else (kind or op)),
+                   quality=quality,
                    belling_profile=(getattr(proc, 'mandrel_profile', None) or getattr(proc, 'cavity_profile', None)) if op == 'belling' else None,
                    section_summary={
-                       'source': '原始内轮廓' if kind == 'inner' else '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
+                       'source': '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
                        'stations': len(sess.get('sections_full') or sess['perimeter_data']),
                        'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
                        'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
@@ -329,11 +408,6 @@ def _generate(kind):
 @rfm_bp.route('/generate', methods=['POST'])
 def generate():
     return _generate('')
-
-
-@rfm_bp.route('/generate-inner', methods=['POST'])
-def generate_inner():
-    return _generate('inner')
 
 
 @rfm_bp.route('/generate-cavity', methods=['POST'])
@@ -356,7 +430,7 @@ def _download(sid, kind='', preview=False):
         raise ValueError('旧会话缺少 CAD 实体，请重新生成')
     content = base64.b64decode(sess[key])
     response = send_file(io.BytesIO(content), as_attachment=True,
-                         download_name=sid+('_'+kind if kind else '')+('.stl' if preview else '.step'),
+                         download_name=_download_name(sess, kind, preview),
                          mimetype='application/octet-stream' if preview else 'application/step')
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -370,16 +444,6 @@ def preview_stl(session_id):
 @rfm_bp.route('/download/<session_id>')
 def download_step(session_id):
     return _download(session_id)
-
-
-@rfm_bp.route('/preview-inner/<session_id>')
-def preview_inner_stl(session_id):
-    return _download(session_id, 'inner', True)
-
-
-@rfm_bp.route('/download-inner/<session_id>')
-def download_inner_step(session_id):
-    return _download(session_id, 'inner')
 
 
 @rfm_bp.route('/preview-cavity/<session_id>')

@@ -82,6 +82,12 @@
         <el-menu-item index="/rfm/shaping" :disabled="!rfmStore.hasSession">成型</el-menu-item>
       </el-sub-menu>
 
+      <!-- Entity pipeline / 一体化流水线 -->
+      <el-menu-item index="/entity">
+        <el-icon><Cpu /></el-icon>
+        <span>一体化流水线</span>
+      </el-menu-item>
+
       <!-- Admin -->
       <el-sub-menu index="admin" v-if="authStore.isAdmin">
         <template #title>

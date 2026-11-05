@@ -1,4 +1,4 @@
-<#
+﻿<#
   巨管软件 - Windows 交付包一键构建
 
   产物：
@@ -193,7 +193,7 @@ foreach ($rel in $dataDirs) {
   1) 确认 Docker Desktop 已启动。
   2) 运行部署脚本，记录显示的机器码。
   3) 把机器码发送给软件供应商，获取 license.dat。
-  4) 浏览器打开 http://127.0.0.1:5880 ，用 admin / Admin@2027 登录。
+  4) 浏览器打开 http://127.0.0.1:5890 ，用 admin / Admin@2027 登录。
   5) 管理 → 部署设置 → 上传 license.dat。
 
 常用操作：

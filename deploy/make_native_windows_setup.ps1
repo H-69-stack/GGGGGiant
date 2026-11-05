@@ -1,4 +1,4 @@
-<#
+﻿<#
   Native Windows installer build (no Docker).
   Usage: powershell -ExecutionPolicy Bypass -File deploy\make_native_windows_setup.ps1
 #>
@@ -330,11 +330,11 @@ $readmeLines = @(
   "",
   "After install:",
   "  1) Start from Start Menu",
-  "  2) Browser opens http://127.0.0.1:5880",
+  "  2) Browser opens http://127.0.0.1:5890",
   "  3) Send machine code to vendor for license.dat",
   "  4) Admin login admin / Admin@2027 -> Deployment settings -> upload license",
   "",
-  "LAN: http://<server-ip>:5880"
+  "LAN: http://<server-ip>:5890"
 )
 $readmeLines | Set-Content "$Stage\README.txt" -Encoding UTF8
 

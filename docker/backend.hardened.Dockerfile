@@ -21,6 +21,6 @@ RUN apt-get update \
 COPY docker/harden_compile.sh /tmp/harden_compile.sh
 RUN bash /tmp/harden_compile.sh /app/backend
 
-EXPOSE 5050
+EXPOSE 5060
 
-CMD ["python", "-c", "from app import create_app, socketio; app = create_app(); socketio.run(app, host='0.0.0.0', port=5050, debug=False, allow_unsafe_werkzeug=True)"]
+CMD ["python", "-c", "from app import create_app, socketio; app = create_app(); socketio.run(app, host='0.0.0.0', port=5060, debug=False, allow_unsafe_werkzeug=True)"]

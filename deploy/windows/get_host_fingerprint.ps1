@@ -1,4 +1,4 @@
-<#
+﻿<#
   采集 Windows 宿主机硬件指纹（与 backend/core/common/licensing/fingerprint.py 算法一致）。
   使用 wmic + uuid.getnode 等价 MAC + 计算机名，与 gt-machine-code.exe / 容器内逻辑对齐。
 

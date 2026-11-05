@@ -1,12 +1,12 @@
-# Giant Tube local development launcher (Flask 5050 + Vite 3000).
+﻿# Giant Tube local development launcher (Flask 5060 + Vite 3001，与旧程序 5050/3000 错开).
 # Usage from repo root:  .\dev.ps1
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackendDir = Join-Path $Root "backend"
 $FrontendDir = Join-Path $Root "frontend"
-$BackendPort = 5050
-$FrontendPort = 3000
+$BackendPort = 5060
+$FrontendPort = 3001
 
 function Write-Err($msg) { Write-Host "[ERROR] $msg" -ForegroundColor Red }
 function Write-Info($msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }

@@ -1,4 +1,4 @@
-<#
+﻿<#
   停止并移除巨管软件容器（不会删除数据卷与许可证）。
   用法：powershell -ExecutionPolicy Bypass -File deploy\windows\uninstall.ps1
 #>

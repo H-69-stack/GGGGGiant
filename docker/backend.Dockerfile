@@ -52,6 +52,6 @@ RUN printf 'BUILD_CHANNEL = "%s"\nVERSION = "%s"\nGIT_COMMIT = "%s"\n\n\ndef is_
         > /app/backend/core/common/build_info.py \
     && python -c "from core.common.build_info import is_release, summary; assert is_release(); print('build:', summary())"
 
-EXPOSE 5050
+EXPOSE 5060
 
-CMD ["python", "-c", "from app import create_app, socketio; app = create_app(); socketio.run(app, host='0.0.0.0', port=5050, debug=False, allow_unsafe_werkzeug=True)"]
+CMD ["python", "-c", "from app import create_app, socketio; app = create_app(); socketio.run(app, host='0.0.0.0', port=5060, debug=False, allow_unsafe_werkzeug=True)"]

@@ -45,7 +45,7 @@ PLANES=[dict(point=[0,0,0],normal=[0,0,1],source='test_plane'),
 
 def test_linear_end_values_keep_all_stations_and_do_not_anchor_bad_end_centers():
     raw=measured_rows();original=copy.deepcopy(raw)
-    out,meta=complete_ends(raw,PLANES)
+    out,meta=complete_ends(raw,PLANES,dict(shape_extrapolation='v1'))
     assert raw==original
     assert meta['reference_length_mm']==pytest.approx(100.65,abs=1e-9)
     assert out[0]['cumulative_length']==0
@@ -64,6 +64,46 @@ def test_linear_end_values_keep_all_stations_and_do_not_anchor_bad_end_centers()
         assert stats['median_mm']==pytest.approx(row['wall_thickness'],abs=1e-6)
         rebuilt=np.array(row['position'])+np.array(row['outer_2d'])@np.array([row['basis_u'],row['basis_v']])
         np.testing.assert_allclose(rebuilt,row['outline_3d'],atol=1e-8)
+
+
+def test_c1_shape_extrapolation_is_default_and_keeps_measured_shape_gradient():
+    raw=measured_rows()
+    out,meta=complete_ends(raw,PLANES)
+    assert meta['method']=='c1_shape_extrapolation_v1'
+    assert meta['shape_fallback_count']==0
+    for end in meta['ends']:
+        assert end['shape_extrapolation']=='c1'
+        assert end['shape_mode_count']>0
+        assert end['shape_fallback'] is None
+    by_s={round(r['cumulative_length'],6):r for r in out}
+    for s in (0.0,100.65):
+        row=by_s[round(s,6)]
+        assert row['measurement_source']=='c1_shape_extrapolation'
+        assert Polygon(row['outer_2d']).length==pytest.approx(row['perimeter'],abs=1e-9)
+        stats=contour_thickness(np.array(row['outer_2d']),np.array(row['inner_2d']))
+        assert stats['median_mm']==pytest.approx(row['wall_thickness'],abs=1e-4)
+
+    # At an ideal circular tube, the C1 extrapolated side and the measured side
+    # must have the same radial tangent at the anchor station.
+    from core.pp.tube.end_treatment import _align_cyclic, _resample_closed
+    ext,anchor,nxt=by_s[5.2],by_s[6.2],by_s[7.2]
+    frame=anchor
+    def local(row):
+        p=np.asarray(row['outer_2d'],float)
+        p3=(np.asarray(row['position'],float)+p[:,:1]*np.asarray(row['basis_u'],float)
+            +p[:,1:]*np.asarray(row['basis_v'],float))
+        d=p3-np.asarray(frame['position'],float)
+        return np.column_stack([d@np.asarray(frame['basis_u'],float),
+                                d@np.asarray(frame['basis_v'],float)])
+    qa=_resample_closed(local(anchor))
+    qe=_align_cyclic(_resample_closed(local(ext)),qa)
+    qn=_align_cyclic(_resample_closed(local(nxt)),qa)
+    a=(qa-qe)/1.0
+    b=(qn-qa)/1.0
+    cosine=np.einsum('ij,ij->i',a,b)/np.maximum(
+        np.linalg.norm(a,axis=1)*np.linalg.norm(b,axis=1),1e-12)
+    angle=np.degrees(np.arccos(np.clip(cosine,-1.,1.)))
+    assert angle.max()<1.0
 
 
 def test_changing_trim_range_or_fit_window_never_changes_reference_station_axis():

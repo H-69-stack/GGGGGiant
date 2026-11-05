@@ -1,10 +1,10 @@
-<#
+﻿<#
   巨管软件 - 原生安装后初始化（写 .env、创建目录）
 
   由 Inno Setup 安装完成后调用，也可手动运行。
 #>
 param(
-  [int]$Port = 5880
+  [int]$Port = 5890
 )
 
 $ErrorActionPreference = "Stop"

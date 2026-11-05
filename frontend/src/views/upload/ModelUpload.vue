@@ -54,7 +54,7 @@
             <label class="label-group">起点舍弃(mm)<input type="number" v-model.number="endTrimStart" min="0" step="1" placeholder="自动识别"></label>
             <label class="label-group">终点舍弃(mm)<input type="number" v-model.number="endTrimEnd" min="0" step="1" placeholder="自动识别"></label>
           </div>
-          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">STP 端部舍弃后线性外推中心点、周长和壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</div>
+          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">STP 端部舍弃后按实测形状梯度 C1 外推轮廓，同时线性延拓中心点、壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</div>
 
           <button class="analyze-btn" :disabled="!selectedFile || analyzing" @click="handleAnalyze">
             {{ analyzing ? '分析中...' : '开始分析' }}
@@ -118,7 +118,7 @@
       </div>
 
       <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" style="flex-shrink: 0">
-        可靠区间采用法向截面外轮廓面积质心与截面内壁厚中位数；端部标记为线性外推值。
+        可靠区间采用法向截面外轮廓面积质心与截面内壁厚中位数；端部按实测形状梯度 C1 外推，并标记为外推值。
         <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
       </el-alert>
       <!-- Metrics -->
@@ -197,7 +197,7 @@
           </label>
           <span class="legend">
             <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
-            <span v-if="analysisQuality?.end_treatment"><i class="swatch" style="background:#ed901a"></i>端部线性外推</span>
+            <span v-if="analysisQuality?.end_treatment"><i class="swatch" style="background:#ed901a"></i>{{ analysisQuality.end_treatment.method === 'c1_shape_extrapolation_v1' ? '端部 C1 形状外推' : '端部线性外推' }}</span>
             <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
           </span>
           <span class="viewport-scroll-hint">滚轮上滑页面，Ctrl+滚轮缩放模型</span>

@@ -1,10 +1,10 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ProjectDir
 
 Write-Host "========================================"
-Write-Host " Giant Tube App Docker deploy - port 5880"
+Write-Host " Giant Tube App Docker deploy - port 5890"
 Write-Host "========================================"
 Write-Host ""
 
@@ -21,7 +21,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-if (-not $env:APP_PORT) { $env:APP_PORT = "5880" }
+if (-not $env:APP_PORT) { $env:APP_PORT = "5890" }
 
 Write-Host "[1/1] Building and starting Docker containers..."
 docker compose up -d --build

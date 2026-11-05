@@ -21,11 +21,6 @@ export const rfmApi = {
     return api.post('/api/rfm/generate', { session_id: sessionId }, { timeout: 300000 })
   },
 
-  /** Build measured inner contours as a CAD solid and persist both STEP and preview. */
-  generateInner(sessionId) {
-    return api.post('/api/rfm/generate-inner', { session_id: sessionId }, { timeout: 300000 })
-  },
-
   /** Generate belling cavity model (belling only) */
   generateCavity(sessionId) {
     return api.post('/api/rfm/generate-cavity', { session_id: sessionId }, { timeout: 300000 })
@@ -53,11 +48,6 @@ export const rfmApi = {
     return api.get(`/api/rfm/download/${sessionId}`, { responseType: 'blob' })
   },
 
-  /** Download inner mold as STEP (shaping only) */
-  downloadInner(sessionId) {
-    return api.get(`/api/rfm/download-inner/${sessionId}`, { responseType: 'blob' })
-  },
-
   /** Download belling cavity as STEP */
   downloadCavity(sessionId) {
     return api.get(`/api/rfm/download-cavity/${sessionId}`, { responseType: 'blob' })
@@ -66,11 +56,6 @@ export const rfmApi = {
   /** @deprecated use download() — kept for any legacy callers */
   downloadUrl(sessionId) {
     return `/api/rfm/download/${sessionId}`
-  },
-
-  /** Download inner mold as STEP (shaping only) */
-  downloadInnerUrl(sessionId) {
-    return `/api/rfm/download-inner/${sessionId}`
   },
 
   /** Download belling cavity as STEP */
@@ -82,12 +67,6 @@ export const rfmApi = {
   previewUrl(sessionId, cacheKey = '') {
     const suffix = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''
     return `/api/rfm/preview/${sessionId}${suffix}`
-  },
-
-  /** Preview inner mold STL (shaping) */
-  previewInnerUrl(sessionId, cacheKey = '') {
-    const suffix = cacheKey ? `?v=${encodeURIComponent(cacheKey)}` : ''
-    return `/api/rfm/preview-inner/${sessionId}${suffix}`
   },
 
   /** Preview belling cavity STL */

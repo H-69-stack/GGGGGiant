@@ -1,4 +1,4 @@
-<#
+﻿<#
   巨管软件 - Windows 离线一键部署（完整包内置镜像，无需联网、无需构建）
 
   适用：本脚本位于"完整离线包"根目录，同级应有：
@@ -17,10 +17,10 @@
   或直接双击「部署.bat」。
 
   可选参数：
-    -Port 5880     对外访问端口（默认 5880）
+    -Port 5890     对外访问端口（默认 5890）
 #>
 param(
-  [int]$Port = 5880
+  [int]$Port = 5890
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,7 +70,7 @@ function Set-EnvLine([string[]]$arr, [string]$key, [string]$val) {
   }
   if (-not $found) { $res += "$key=$val" }
   # 必须用 @() 包裹：只有一行配置时 $res 会变成标量字符串，导致后续按字符
-  # 拼接、.env 被写成一整行（APP_PORT=5880SECRET_KEY=... → compose 解析失败）。
+  # 拼接、.env 被写成一整行（APP_PORT=5890SECRET_KEY=... → compose 解析失败）。
   return @($res)
 }
 

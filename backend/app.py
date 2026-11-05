@@ -17,6 +17,7 @@ _LICENSE_PROTECTED_PREFIXES = (
     '/api/pp/',
     '/api/rfm/',
     '/api/rotation/',
+    '/api/entity/',
 )
 
 # 无需登录的 auth 接口（其余 /api/auth/ 默认需登录）
@@ -147,6 +148,7 @@ def create_app():
     from api.pp_qa import pp_qa_bp
     from api.rfm import rfm_bp
     from api.rotation import rotation_bp
+    from api.entity import entity_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(normal_bp, url_prefix='/api/normal')
@@ -161,6 +163,7 @@ def create_app():
         hydrate_dev_session()
     app.register_blueprint(rfm_bp, url_prefix='/api/rfm')
     app.register_blueprint(rotation_bp, url_prefix='/api/rotation')
+    app.register_blueprint(entity_bp, url_prefix='/api/entity')
 
     @app.route('/api/version')
     def _api_version():
@@ -184,7 +187,7 @@ def _register_frontend_routes(app: Flask) -> None:
     """原生安装包：Flask 托管 frontend/dist（等同 nginx 的 SPA + /api 分流）。
 
     开发态（GTAPP_DEV_TOOLS=1）不要托管仓库里过期的 dist，否则用浏览器打开
-    5050 会看到 8 月打包的旧界面，而真正带 HMR 的前端在 Vite :3000。
+    5060 会看到 8 月打包的旧界面，而真正带 HMR 的前端在 Vite :3001。
     """
     from core.pp.dev_cache import is_dev_tools_enabled
     if is_dev_tools_enabled():
@@ -194,12 +197,12 @@ def _register_frontend_routes(app: Flask) -> None:
                 '<!DOCTYPE html><html lang="zh-CN"><head>'
                 '<meta charset="utf-8"><title>Giant Tube DEV</title></head>'
                 '<body style="font-family:sans-serif;padding:48px;line-height:1.6">'
-                '<h1>这是后端 API 端口 5050</h1>'
+                '<h1>这是后端 API 端口 5060</h1>'
                 '<p>开发界面请打开 '
-                '<a href="http://localhost:3000">http://localhost:3000</a>'
+                '<a href="http://localhost:3001">http://localhost:3001</a>'
                 '（上传分析 → 模型文件上传）。</p>'
-                '<p>本机没有 3030 端口。不要用浏览器打开 5050 来测试前端。'
-                '5050 只提供 <code>/api</code>。</p>'
+                '<p>不要用浏览器打开 5060 来测试前端。'
+                '5060 只提供 <code>/api</code>。</p>'
                 '</body></html>'
             ), 200, {'Content-Type': 'text/html; charset=utf-8'}
         return
@@ -249,6 +252,8 @@ def _print_startup_banner():
             print(f'  许可证状态 : 有效（客户：{status.customer}）')
             print(f'  到期日期   : {status.expires_at}（剩余 {status.days_left} 天）')
             print(f'  授权账户类型: {"、".join(status.allowed_workroles)}')
+        elif not LICENSE_GATE_ENABLED:
+            print('  许可证状态 : 开发态（门禁已关闭，无需激活；注册不限制账户类型）')
         else:
             print(f'  许可证状态 : 无效 —— {status.reason}')
         print('=' * 56)

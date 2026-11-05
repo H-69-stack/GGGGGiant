@@ -75,7 +75,7 @@ Type: files; Name: "{app}\license\license.dat"
 [Icons]
 Name: "{group}\启动软件"; Filename: "{app}\GiantTubeApp.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIcon}"
 Name: "{group}\停止软件"; Filename: "{app}\stop.bat"; WorkingDir: "{app}"
-Name: "{group}\打开浏览器"; Filename: "http://127.0.0.1:5880"; IconFilename: "{app}\{#AppIcon}"
+Name: "{group}\打开浏览器"; Filename: "http://127.0.0.1:5890"; IconFilename: "{app}\{#AppIcon}"
 Name: "{group}\查看本机机器码"; Filename: "{app}\tools\gt-machine-code.exe"; Check: FileExists(ExpandConstant('{app}\tools\gt-machine-code.exe'))
 Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\GiantTubeApp.exe"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIcon}"; Tasks: desktopicon

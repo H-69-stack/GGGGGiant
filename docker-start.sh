@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${ROOT_DIR}"
-export APP_PORT="${APP_PORT:-5880}"
+export APP_PORT="${APP_PORT:-5890}"
 
 if docker compose version >/dev/null 2>&1; then
   COMPOSE=(docker compose)
@@ -17,7 +17,7 @@ fi
 case "${1:-start}" in
   start)
     "${COMPOSE[@]}" up -d --build
-    echo "已启动：http://127.0.0.1:${APP_PORT:-5880}"
+    echo "已启动：http://127.0.0.1:${APP_PORT:-5890}"
     ;;
   stop)
     "${COMPOSE[@]}" down

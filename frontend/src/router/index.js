@@ -157,6 +157,12 @@ const routes = [
         component: () => import('../views/admin/Deployment.vue'),
         meta: { requiresAdmin: true }
       },
+      // Entity pipeline / 一体化流水线
+      {
+        path: 'entity',
+        name: 'EntityPipeline',
+        component: () => import('../views/EntityPipeline.vue')
+      },
       // Tools
       {
         path: 'tools/rotation',
