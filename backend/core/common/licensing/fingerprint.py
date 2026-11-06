@@ -43,6 +43,46 @@ def _mac_address() -> str:
     return ':'.join(f'{(node >> ele) & 0xff:02x}' for ele in range(40, -1, -8))
 
 
+def _windows_machine_guid() -> str:
+    """读取注册表 MachineGuid（系统安装时生成，重装系统前不变，最稳定）。"""
+    try:
+        import winreg
+    except ImportError:
+        return ''
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r'SOFTWARE\Microsoft\Cryptography',
+            0,
+            winreg.KEY_READ | getattr(winreg, 'KEY_WOW64_64KEY', 0),
+        )
+        with key:
+            value, _ = winreg.QueryValueEx(key, 'MachineGuid')
+        return str(value).strip()
+    except OSError:
+        return ''
+
+
+def _windows_cim_ids() -> list[str]:
+    """用 PowerShell CIM 取硬件标识（新系统已弃用 wmic，需这条兜底）。"""
+    script = (
+        '$ErrorActionPreference="SilentlyContinue";'
+        '(Get-CimInstance Win32_ComputerSystemProduct).UUID;'
+        '(Get-CimInstance Win32_BaseBoard).SerialNumber;'
+        '(Get-CimInstance Win32_Processor).ProcessorId'
+    )
+    out = _run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script], timeout=15)
+    ids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.lower() in ('uuid', 'serialnumber', 'processorid', 'none', 'to be filled by o.e.m.'):
+            continue
+        ids.append(line)
+    return ids
+
+
 def _windows_ids() -> list[str]:
     ids = []
     uuid_out = _run(['wmic', 'csproduct', 'get', 'uuid'])
@@ -108,7 +148,19 @@ def _collect_raw_ids() -> list[str]:
     system = platform.system()
     ids: list[str] = []
     if system == 'Windows':
-        ids.extend(_windows_ids())
+        # 优先用系统级稳定标识：MachineGuid（重装系统前不变）+ 主板/整机 UUID。
+        stable: list[str] = []
+        guid = _windows_machine_guid()
+        if guid:
+            stable.append('machine-guid:' + guid)
+        hw_ids = _windows_ids() or _windows_cim_ids()
+        stable.extend('hw:' + value for value in hw_ids)
+        if stable:
+            # 注意：有稳定标识时**不掺网卡 MAC 与主机名**。
+            # 无线/有线/VPN/Tailscale/Hyper-V 虚拟网卡会随网络状态增减，
+            # uuid.getnode() 取到的哪块网卡不确定，机器码会因此漂移。
+            return stable
+        ids.extend(hw_ids)
     elif system == 'Linux':
         ids.extend(_linux_ids())
     elif system == 'Darwin':
@@ -125,16 +177,25 @@ def _collect_raw_ids() -> list[str]:
     return cleaned
 
 
+_CACHED_FINGERPRINT: str = ''
+
+
 def get_machine_fingerprint() -> str:
     """返回该机器的稳定指纹（64 位十六进制 SHA-256）。"""
+    global _CACHED_FINGERPRINT
     injected = _from_env()
     if injected:
         return injected
+
+    # 采集过程（PowerShell CIM）约 3 秒，进程内缓存，避免每次请求重算。
+    if _CACHED_FINGERPRINT:
+        return _CACHED_FINGERPRINT
 
     raw_ids = _collect_raw_ids()
     unique_sorted = sorted(set(raw_ids))
     joined = '|'.join(unique_sorted)
     digest = hashlib.sha256(joined.encode('utf-8')).hexdigest()
+    _CACHED_FINGERPRINT = digest
     return digest
 
 

@@ -9,7 +9,7 @@
 
 # 由 generate_keys.py 写入
 PUBLIC_KEY_PEM = b"""-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAxTB8V35xYeO1ar6PNLzm+0uoKXLaca+giP/q/zbAA9I=
+MCowBQYDK2VwAyEAlUUFFe+v+MRoI1c0SVWU2lXjYsvQhxu9Uh+U+tXCHzc=
 -----END PUBLIC KEY-----
 """
 
