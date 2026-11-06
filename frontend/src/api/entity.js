@@ -14,8 +14,68 @@ export function getPartProfile(part) {
   return api.get(`/api/entity/parts/${encodeURIComponent(part)}/profile`).then((res) => res.data)
 }
 
-export function getPartFlow(part) {
-  return api.get('/api/entity/parts/' + encodeURIComponent(part)).then((res) => res.data)
+/**
+ * 单件全流程。优先走 /flow（含 process_summary / route_pref / c1_impl）；
+ * 旧后端没有该别名时回落到 /parts/<part>，页面仍然可用。
+ */
+export async function getPartFlow(part) {
+  const encoded = encodeURIComponent(part)
+  try {
+    const res = await api.get(`/api/entity/parts/${encoded}/flow`)
+    return res.data
+  } catch (err) {
+    if (err?.response?.status !== 404) throw err
+    const res = await api.get(`/api/entity/parts/${encoded}`)
+    return res.data
+  }
+}
+
+/** 外径形腔路线偏好（c1 / 121 + 分型方向 auto/X/Y/Z）。 */
+export function getRoutePref(part) {
+  return api
+    .get(`/api/entity/parts/${encodeURIComponent(part)}/route-pref`)
+    .then((res) => res.data)
+}
+
+export function setRoutePref(part, payload = {}) {
+  return api
+    .post(`/api/entity/parts/${encodeURIComponent(part)}/route-pref`, payload)
+    .then((res) => res.data)
+}
+
+/** 上传新管件（multipart，字段 file）：后台测量并入库。 */
+export function uploadPart(file, onProgress) {
+  const formData = new FormData()
+  formData.append('file', file)
+  const config = { headers: { 'Content-Type': 'multipart/form-data' } }
+  if (typeof onProgress === 'function') {
+    config.onUploadProgress = (event) => {
+      if (event?.total) onProgress(Math.round((event.loaded / event.total) * 100))
+    }
+  }
+  return api.post('/api/entity/upload', formData, config).then((res) => res.data)
+}
+
+/** 批量上传新管件（multipart，字段 files）：一次提交多个，后台并行测量入库。 */
+export function uploadParts(files, onProgress) {
+  const formData = new FormData()
+  Array.from(files || []).forEach((file) => formData.append('files', file))
+  const config = { headers: { 'Content-Type': 'multipart/form-data' } }
+  if (typeof onProgress === 'function') {
+    config.onUploadProgress = (event) => {
+      if (event?.total) onProgress(Math.round((event.loaded / event.total) * 100))
+    }
+  }
+  return api.post('/api/entity/upload', formData, config).then((res) => res.data)
+}
+
+/** 上传任务列表（测量中/排队/完成/失败）。 */
+export function getUploads() {
+  return api.get('/api/entity/uploads').then((res) => res.data)
+}
+
+export function getUpload(taskId) {
+  return api.get(`/api/entity/uploads/${encodeURIComponent(taskId)}`).then((res) => res.data)
 }
 
 /** 补算该件的上游工艺设计（幂等：已登记直接返回；不可行时返回 infeasible + 原因）。 */
@@ -33,8 +93,9 @@ export function runPipeline(payload) {
   return api.post('/api/entity/run', payload).then((res) => res.data)
 }
 
-export function stopPipeline() {
-  return api.post('/api/entity/stop').then((res) => res.data)
+/** 停止流水线：mode = graceful（置 stop_event）| force（杀子进程）。 */
+export function stopPipeline(mode = 'graceful') {
+  return api.post('/api/entity/stop', { mode }).then((res) => res.data)
 }
 
 export function getJobs(limit = 20) {
@@ -93,6 +154,14 @@ export default {
   getStatus,
   getParts,
   getPartFlow,
+  getPartProfile,
+  createDesign,
+  getRoutePref,
+  setRoutePref,
+  uploadPart,
+  uploadParts,
+  getUploads,
+  getUpload,
   getPlan,
   runPipeline,
   stopPipeline,

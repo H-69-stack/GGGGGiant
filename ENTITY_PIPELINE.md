@@ -427,3 +427,183 @@ convert_shape(shape, operation, *, sections=None, kind='', keep_dir=None, log=No
    中文注释会吃掉字符串终止符，报「字符串缺少终止符」并连带「缺少右 }」。批量改脚本时
    一律用 `utf-8-sig` 读写；改完用 `[System.Management.Automation.Language.Parser]::ParseFile()`
    复核。`.bat` 里的中文同理（cmd 走 ANSI），要么保持 GBK，要么只写 ASCII。
+
+## 13. HTTP 接口（2026-11-06）
+
+全部挂在 `/api/entity` 前缀下；除上传是 `multipart/form-data` 外均为 JSON。写操作要登录
+（`POST /api/auth/login`，body 用 `id` 不是 `username`），后续请求头带 `X-Auth-Token`。
+错误一律 `{"success": false, "message": "..."}`，机器可读的状态码优先于文案。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/entity/parts` | 件列表；本轮新增 `source` / `builtin` / `uploaded` |
+| GET | `/api/entity/parts/<件>` | 单件详情（含 design / route_steps / profile） |
+| GET | `/api/entity/parts/<件>/flow` | 单件流程页数据；本轮新增 `route_pref*` / `c1_impl` / `process_summary` |
+| GET/POST | `/api/entity/parts/<件>/route-pref` | 读 / 写「c1 vs 121 + 分型方向」偏好 |
+| POST | `/api/entity/run` | 起流水线；上传测量未完成时 409（见 §13.2） |
+| POST | `/api/entity/stop` | 两档停止：`graceful` / `force` |
+| POST | `/api/entity/upload` | 上传 `.stp/.step`，后台串行测量入库 |
+| GET | `/api/entity/uploads` | 上传任务列表 |
+| GET | `/api/entity/uploads/<task_id>` | 单条上传任务（含末尾 50 行日志、缓存路径） |
+| GET | `/api/entity/jobs`、`/api/entity/jobs/<id>`、`/api/entity/jobs/<id>/files` | 流水线任务（原有） |
+
+### 13.1 停止：graceful / force
+
+```
+POST /api/entity/stop
+{"mode": "graceful"}          # 省略 mode 也按 graceful
+```
+
+两档语义完全不同：
+
+- **graceful（默认）**：只置 `stop_event`，**不调** `terminate_all()`；当前任务 `pending/running` →
+  `stopping`，**保留坑位**（`_job_running` 把 `pending/running/stopping` 都算占用，此时再 `/run`
+  是 409）。测量/导出子进程每 0.2 s 轮询 `stop_event`，置位后自己 `terminate_tree` 并抛
+  `PrepareCancelled`；已进入的路线单元在主进程里跑到单元结束，之后在编排器安全点（§4）收尾，
+  未跑的单元记 `stopped`，产物尽力保留。
+- **force**：先把任务置 `stopped` 并**立即释放坑位**，再调
+  `core.entity.proc_control.terminate_all()` 终止 OCP / FreeCAD 子进程。为了补上「第一次扫描后
+  仍有子进程刚注册」的窗口，`_terminate_all_procs()` 会**扫两次**（中间 `sleep 0.3`）并合并
+  `killed` 列表；`proc_control` 不可用或调用异常时给 `note`，不因此报 500。
+
+返回 `{success, ok, mode, job_id, status, killed?, note?, message}`。没有活动任务 → 409
+`当前没有运行中的流水线任务`；`mode` 不在 `graceful/force` → 400
+`未知停止模式：X（可选：graceful / force）`。
+
+### 13.2 上传：只收 STEP，后台串行测量
+
+```
+POST /api/entity/upload        # multipart 字段名固定为 file
+```
+
+- 只收 `.stp` / `.step`，**后缀大小写不敏感**（`.STP` 可以，落盘时后缀统一成小写 `.stp`）；
+  其余后缀 400 `只支持 .stp / .step 文件（收到：...）`；缺字段 / 空文件名 400
+  `缺少上传文件（multipart 字段名 file）`；空文件也会拒绝。
+- 落到 `gnt管件/uploads/`（`settings.SRC_PARTS_DIR/uploads`），件名 = 文件名 stem 经
+  `_safe_name` 清洗；同名不覆盖，依次加 `_2` … `_999`。列表里顶层文件优先于 `uploads/` 同名件。
+- 响应 `{success, ok, task_id, part, status, file, size, end_treatment, task, message}`，
+  此时后台线程已启动，`status` 是 `queued` 或 `measuring`。端部口径按该件的路线偏好解析
+  （显式 121 → `v1`，否则默认 `c1`），与 §13.3 同源。
+- **串行**：`_upload_worker` 先等当前流水线任务结束，再抢 `_UPLOAD_MEASURE_LOCK` 调
+  `giant_adapter.measure(...)` 写 `<out>/_cache/<件>_measured[_v1].json`，随后入库管件分析；
+  入库失败记 `warning`，测量异常记 `error`，成功则 `status=done, progress=100`。OCP 不是线程安全的，
+  所以测量同一时刻只允许一个。反向也拦：只要有任务处于 `queued/measuring/saving`，
+  `POST /run` 直接 409 `...请等上传测量完成后再启动流水线（避免 OCP 并发）`。
+- `GET /uploads` 返回 `{success, tasks[], count, uploads_dir}`，每条摘要字段：
+  `task_id / part / file / status / phase / progress / message / created_at / updated_at /
+  error / warning / tube_id / end_treatment / seconds`。`GET /uploads/<task_id>` 额外带
+  `logs`（末尾 50 行）与 `cache_path`；不存在 → 404 `上传任务不存在：...`。
+
+### 13.3 路线偏好：c1 / 121 与分型方向
+
+```
+GET  /api/entity/parts/<件>/route-pref?model=成型_外径形腔
+POST /api/entity/parts/<件>/route-pref
+{"model": "成型_外径形腔", "impl": "121", "direction": "Y"}
+```
+
+- `impl ∈ {c1, 121}`：`c1` = C1 外推（无参考件），`121` = 参考保形（参考件 = 本件刚导出的
+  形腔 STEP）。`direction ∈ {auto, X, Y, Z}`，大小写不敏感（`x` 归一成 `X`）。
+- 校验：未知 `model` → 400 `未知模型：...`；非法 `impl` → 400 `非法实现：...（可选：c1 / 121）`；
+  非法方向 → 400 `非法方向：...（可选：auto / X / Y / Z）`；`impl` 与 `direction` 都不给 → 400
+  `至少需要 impl 或 direction 之一`。`model` 省略时按 `成型_外径形腔`。
+- **持久化**在 `entity_out/_config/route_prefs.json`（原子写；测试/换 `OUT_ROOT` 时跟着走）。
+  结构示例如下，`parts` 下按件存，`models` 才是逐模型的 `impl/direction`：
+
+```json
+{"version": 1,
+ "parts": {"H0A3Z2-DT": {"direction": "auto",
+                          "models": {"成型_外径形腔": {"impl": "121", "direction": "Y"}}}}}
+```
+
+- 优先级：`POST /run` 请求体里的 `route_prefs` > 磁盘 `route_prefs.json` > `contracts` 默认
+  （参考件 `24TK_2052-2` 的 `成型_外径形腔` 默认就是 121 → `v1`，其余默认 c1）。件级
+  `end_treatment` 由同件**任一**模型解析结果决定：任一 121 → 整件 `v1`；任一显式 c1 → `c1`；
+  否则回落到 `end_treatment_for`。返回体里 `effective` 给最终 `impl` 与 `end_treatment`，
+  `models` 给 5 类的全量视图，POST 还附带重算的 `route_plan`（失败给 `plan_error`，不 500）。
+
+### 13.4 单件流程页新增字段
+
+`GET /parts/<件>/flow` 在原有 `route_plan` / `profile` 之外新增：
+
+- `route_pref`：磁盘里该件的原始偏好；`route_pref_effective`：
+  `{model, impl, direction, end_treatment, impls, directions}`，即**实际生效**的一套。
+- `c1_impl`：`121保形` / `自参考保形` / `C1外推`（见 §15）。
+- `process_summary`：工艺摘要 dict；失败或缓存缺失时为 `null` 或带 `error` 的 dict，另给
+  `process_summary_error`（摘要模块自身抛错的兜底文案）。**无缓存时 `route_plan` 不再造假推荐**：
+  `recommended_label == ""`，`reason` = `该件尚未测量（或测量缓存缺失），暂不推荐工艺路线`。
+- `/parts` 每项新增 `source`（`builtin` / `upload`）、`builtin`、`uploaded`；扫描顺序是
+  `gnt管件/` 顶层（内置）→ `uploads/` 递归（上传），同名 stem 顶层优先。
+
+## 14. 工艺摘要（2026-11-06）
+
+`core/entity/process_summary.py` 把「实测 + 设计 + 路线」压成一份可读摘要，供单件流程页、
+`report.json` 与 `report.md` 共用：
+
+```python
+build_process_summary(*, part, measured_path, design=None, route_plan=None,
+                      out_root=None, max_points=80) -> dict
+```
+
+它**绝不抛异常**：任何一步失败都写进 `summary["error"]`，其余字段给保守空值，调用方不用 try。
+实测缓存按 `<out>/_cache/<件>_measured.json` → `_measured_v1.json`（端部口径非 c1 时）取；
+都读不到时 `error` 形如 `测量缓存不存在或不可读：<候选1>、<候选2>、<候选3>`。
+
+输出字段：
+
+| 字段 | 内容 |
+| --- | --- |
+| `centerline` | `length_mm / points[] / point_count / method`；method 固定为「中心线 = 各截面外轮廓面积形心」 |
+| `wall` | `min_mm / max_mm / mean_mm / median_mm / count / method / segments[]`；每段 `{start_mm, end_mm, thickness_mm}`，相邻壁厚相对变化 >5% 切段，最多 40 段 |
+| `diameter` | `max_mm / min_mm / equivalent_max_mm`；等效直径优先用 `equivalent_diameter`，否则周长/π |
+| `sections` | `count / step_mm` |
+| `design` | `id / display_name / pp_method / fitness / updated_at / params / steps` |
+| `drawing` | `normal / tp / taper` 三段，各 `{label, passes[]}`；`passes` 项 `{no, d_in, d_out, t_in, t_out, length}` |
+| `route` | `recommended / reason / fitness / options[]`；由 `recommend_pp_method(长度, 最大径, 最小径, L4)` 给出 |
+| `sources` | `measured_path / design_id` |
+| `part` / `generated_at` | 件号与生成时间 |
+
+- **不造数**：抽管道次只从设计参数读（`params` / `params_json` / `scalars` 三种都认），缺哪个
+  字段留 `None`；三类抽管都没推导出道次时 `drawing.note` 写明「设计记录中没有对应参数…」。
+- 缺长度/直径时 `route.reason` = `缺少实测数据（中心线长度 / 外径），未做路线推荐`，不硬凑标签。
+- 报告集成：`report.py` 把整份 dict 写进 `report.json` 的 `process_summary` 字段，并在
+  `report.md` 末尾追加 `## 工艺摘要`（`process_summary_markdown`）；编排器生成摘要失败只
+  `log` warn，**不让整条流水线失败**。
+
+## 15. c1 分型：对称轴极点、121 与手动方向（2026-11-06）
+
+c1 路的分型缝必须落在**对称轴**上。实现上不靠「猜一条线」，而是把分型方向投影进每个截面平面
+当 a 轴，缝落在该方向的 **±a 极点**（`prepare_sections(half_samples=...)` 先按 ±side 取极点、
+再按弧长重采）。产物里的 `seam_anchor` 标出这次到底落哪了：
+
+- `symmetry_poles`：缝已对齐到对称轴极点（日志文案「对称轴极点」）；
+- `raw`：仍用实测点序（「实测点序，未落在对称轴极点」），几何不掰。
+
+`direction` 产物字段带 `label / pair / rule / vector / source / conflict / notes / seam_anchor /
+prepared`，报告与流程页直接引用。三种来源：
+
+1. **auto（默认）**：先判断「平面弯」——对截面质心做 PCA，`s1/s0 > 1e-4` 且 `s2/s0 ≤ 5e-3`
+   时取**弯曲平面法向 n**（`directions.planar_bend_normal`），`rule="bend_plane"`，跳过量纲硬约束；
+   直管（`s1/s0 ≤ 1e-4`）或空间弯（`s2/s0 > 5e-3`）回退 §7 的规则方向（成型类三向镜像评分取最小、
+   并列 Z > Y > X；扩口取最小、并列 Y；压扁取截面长轴；压弯取弯曲平面法向 `n`）。成型类三向评分
+   都超过容差会报错；规则方向与实测帧冲突时**回落实测帧**（几何不掰），冲突写进 `notes`。
+2. **手动 X / Y / Z 或角度**：优先于 auto，直接重排每个截面的 a 轴，把缝挪到该方向的 ±极点
+   （与 selfref 同一套 `_apply_direction`）。手动方向是人工判断，`rule='fixed'`（`angle:` 记
+   `selfref/manual`），note 会写「人工指定方向，未做对称自检」；覆盖动作记在
+   `artifacts.direction_override`。也接受 `-Y`、`[x,y,z]` 这类写法；**`angle:<deg>` 表示绕 +Z、
+   从 +X 逆时针的角度**（−27 约等于本案弯平面法向），流程页「方向 → 手动角度（绕 Z）」+ 角度
+   输入框即是这条路径，持久化时规范为 `angle:%g`。判据不是「缝到弯曲平面距离≈0」（缝在 ±n 极点，
+   距平面约等于半径），而是**缝点是否为截面沿 ±n 的支撑点**（`seam_u / ring_umax ≈ 1`）。
+3. **121 = 参考保形**：不再做 C1 外推，改走 `routes/selfref.py` 的保形重建，参考件就是**本件刚
+   导出的形腔 STEP**（`spec.reference_step or spec.step`）。因为 121 要 v1 口径的测量缓存，
+   解析成 121 会把整件的 `end_treatment` 抬成 `v1`；这是 §13.3 里 `impl=121` 会连带
+   `effective.end_treatment == "v1"` 的原因。参考件 `24TK_2052-2` 的 `成型_外径形腔` 默认走 121。
+
+`/flow` 的 `c1_impl` 直接由 `orchestrator.c1_impl()` 给出：参考路线（含显式 121）→ `121保形`，
+模型定义 `c1_kind == "selfref"` → `自参考保形`，否则 `C1外推`。偏好里写 `c1` 会显式压掉
+参考路线（该件改走 C1 外推、端部口径回 `c1`），写 `121` 则强制保形——两者都以
+`_config/route_prefs.json` 为准，命令行/接口不需要另传参数。
+
+## 16. 2026-11-06 追加：只输出推荐路线 + 多文件并行上传
+
+本轮改造后，流水线默认**不再自动补算工艺设计/道次**（/run 的 ensure_design 默认 false），只输出推荐工艺路线；人工判断参数后再导入数据库即可生成正式路线。上传接口支持一次多文件（iles 字段）并默认 2 路并行测量（GTAPP_UPLOAD_PARALLEL，1..8），单文件失败不拖累其它。接口字段、状态机与 measure_only 细节见 docs/ENTITY_PIPELINE_补充_2026-11-06.md。

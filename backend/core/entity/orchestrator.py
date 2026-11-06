@@ -18,7 +18,8 @@
 编排器内部与 ``run_entity.py`` 用的更细的入口::
 
     scan_step_files(src_dir=None) -> dict[str, str]       # {件号: STEP 绝对路径}
-    build_specs(parts, models=None, routes=None, *, out_root=None) -> list[ModelSpec]
+    build_specs(parts, models=None, routes=None, *, out_root=None,
+                prefs=None) -> list[ModelSpec]
     build_plan(...)                                        # 见 docstring
     run_part(spec, ctx) -> PartReport                      # 单件单类
     run(ctx, on_progress=None) -> dict                     # 全量
@@ -40,7 +41,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
-from . import contracts, settings
+from . import contracts, route_prefs, settings
 from .contracts import (
     MODEL_KEYS,
     ROUTES,
@@ -158,13 +159,38 @@ def scan_parts(src_dir: Optional[str] = None) -> list[str]:
 
 # ---------------------------------------------------------------- 计划
 
-def c1_impl(part: str, key: str) -> str:
+def c1_impl(part: str, key: str, prefs=None) -> str:
     """该「件 + 模型」在 c1 侧跑哪个实现（决策在编排器，不在 routes）。"""
-    if uses_reference_route(part, key):
+    if uses_reference_route(part, key, prefs):
         return "121保形"
     if model_def(key).c1_kind == "selfref":
         return "自参考保形"
     return "C1外推"
+
+
+def _ctx_prefs(ctx: PipelineContext) -> dict:
+    """``ctx.options["route_prefs"]``（还没装载 / 不合规时给空偏好 = 全部走默认）。"""
+    options = getattr(ctx, "options", None)
+    if not isinstance(options, dict):
+        return {}
+    prefs = options.get("route_prefs")
+    return prefs if isinstance(prefs, dict) else {}
+
+
+def _part_end_treatment(part: str, keys=None, prefs=None) -> str:
+    """件级端部口径：同件 5 类共用一份 measured.json，不能按模型各说各话。
+
+    * 任一待跑模型解析成 ``121`` → ``v1``（121 要 v1 口径的测量缓存）；
+    * 任一待跑模型被**显式**设成 ``c1`` → ``c1``（用户明确要求 c1，即使该件是 2052）；
+    * 否则保持旧判据（:data:`contracts.REFERENCE_PARTS` → ``v1``）。
+    """
+    key_list = list(keys or MODEL_KEYS)
+    explicit = {key: route_prefs.get_model_pref(prefs or {}, part, key)["impl"] for key in key_list}
+    if any(route_prefs.resolve_impl(prefs or {}, part, key) == "121" for key in key_list):
+        return "v1"
+    if any(value == "c1" for value in explicit.values()):
+        return "c1"
+    return end_treatment_for(part, prefs=prefs)
 
 
 def _normalize_names(values, allowed: tuple[str, ...], what: str) -> list[str]:
@@ -192,12 +218,14 @@ def build_specs(
     routes=None,
     *,
     out_root: Optional[str] = None,
+    prefs=None,
 ) -> list[ModelSpec]:
     """每件每类一条 :class:`ModelSpec`（**不建盘、不读几何**）。
 
     ``routes`` 只用于校验与 c1 侧实现判定；真正的路线执行在 :func:`run_part`。
-    ``end_treatment`` 按件走（2052-2 = ``v1``，其余 ``c1``），同一件的 5 类模型
-    共用同一份 measured.json —— 所以不能按模型细分。
+    ``prefs``（:mod:`route_prefs` 结构）为每个「件 + 模型」解析 ``c1`` / ``121``
+    与分型方向：``121`` → 参考件 = 本件导出的形腔 STEP；``c1`` → 无参考件。
+    ``end_treatment`` 仍按**件级**取（同件 5 类共用一份 measured.json）。
     """
     if isinstance(parts, str):
         parts = [parts]
@@ -216,12 +244,13 @@ def build_specs(
     out = Path(out_root or settings.OUT_ROOT).expanduser()
     specs: list[ModelSpec] = []
     for part in part_list:
-        end_treatment = end_treatment_for(part)
+        end_treatment = _part_end_treatment(part, keys, prefs)
         part_dir = str(out / part)
         models_dir = os.path.join(part_dir, MODELS_SUBDIR)
         measured = str(settings.measured_path(part, end_treatment, out))
         for key in keys:
             step = os.path.join(models_dir, f"{key}.stp")
+            impl = route_prefs.resolve_impl(prefs, part, key)
             specs.append(
                 ModelSpec(
                     part=part,
@@ -231,13 +260,14 @@ def build_specs(
                     out_dir=part_dir,
                     measured_path=measured,
                     # 121 保形 / 自参考保形的参考件 = 本件刚导出的形腔 STEP（由 run_part 落地）
-                    reference_step=step if uses_reference_route(part, key) else None,
+                    reference_step=step if impl == "121" else None,
+                    direction=route_prefs.resolve_direction(prefs, part, key),
                 )
             )
     return specs
 
 
-def _spec_dict(spec: ModelSpec, route: Optional[str] = None) -> dict:
+def _spec_dict(spec: ModelSpec, route: Optional[str] = None, prefs=None) -> dict:
     defn = spec.defn
     data = {
         "part": spec.part,
@@ -250,10 +280,11 @@ def _spec_dict(spec: ModelSpec, route: Optional[str] = None) -> dict:
         "c1_kind": defn.c1_kind,
         "step": spec.step,
         "end_treatment": spec.end_treatment,
+        "direction": getattr(spec, "direction", "auto"),
         "out_dir": spec.out_dir,
         "measured_path": str(spec.measured_path) if spec.measured_path else None,
         "reference_step": spec.reference_step,
-        "c1_impl": c1_impl(spec.part, spec.key),
+        "c1_impl": c1_impl(spec.part, spec.key, prefs),
     }
     if route is not None:
         data["route"] = route
@@ -279,11 +310,12 @@ def build_plan(parts, models=None, routes=None, *, out_root: Optional[str] = Non
     """
     if isinstance(parts, PipelineContext):
         ctx = parts
-        specs = build_specs(ctx.parts, ctx.models, ctx.routes, out_root=ctx.out_root)
+        prefs = _ctx_prefs(ctx)
+        specs = build_specs(ctx.parts, ctx.models, ctx.routes, out_root=ctx.out_root, prefs=prefs)
         route_list = normalize_routes(ctx.routes)
         if route_list is None:  # 按模型默认：外径形腔走 c1，其余走 pipe
-            return [_spec_dict(spec, default_route(spec.key)) for spec in specs]
-        return [_spec_dict(spec, route) for spec in specs for route in route_list]
+            return [_spec_dict(spec, default_route(spec.key), prefs) for spec in specs]
+        return [_spec_dict(spec, route, prefs) for spec in specs for route in route_list]
     return build_specs(parts, models, routes, out_root=out_root)
 
 
@@ -329,7 +361,9 @@ def _make_logger(ctx: PipelineContext, on_progress=None):
 
 
 def _new_report(part: str, ctx: PipelineContext) -> PartReport:
-    end_treatment = end_treatment_for(part)
+    end_treatment = _part_end_treatment(
+        part, tuple(ctx.models or ()) or MODEL_KEYS, _ctx_prefs(ctx)
+    )
     try:
         source = _source_step(part, ctx)
     except FileNotFoundError:
@@ -419,16 +453,80 @@ def _model_path(part_dir: str, key: str, exported: dict) -> str:
     return os.path.abspath(fallback)
 
 
-def _part_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
-    """S1：测量 + 导出 5 类模型 STEP（同件只跑一次，缓存在 ctx 上）。"""
-    store = getattr(ctx, "_entity_models", None)
-    if not isinstance(store, dict):
-        store = {}
-        ctx._entity_models = store
-    part = spec.part
-    if part in store and not ctx.force:
-        return store[part]
+def _prepare_cancelled(exc: BaseException) -> bool:
+    """是否是 ``prepare_proc.PrepareCancelled``（按类名认，模块缺席也不会炸）。"""
+    return any(cls.__name__ == "PrepareCancelled" for cls in type(exc).__mro__)
 
+
+def _prepare_models(spec: ModelSpec, ctx: PipelineContext, log, wanted) -> Optional[dict]:
+    """优先用 ``prepare_proc.run_prepare`` 子进程（测量 + 导出一步到位）。
+
+    返回 ``{key: STEP}``；模块缺席 / ``PrepareFailed`` / 返回不合格 → ``None``，
+    由调用方回落到进程内的 ``measure + export_models``。
+    ``PrepareCancelled``（用户停止）直接上抛给上层，不当失败回落。
+    """
+    options = getattr(ctx, "options", None) or {}
+    if isinstance(options, dict) and options.get("no_subprocess"):
+        log(f"  [{spec.part}] --no-subprocess：跳 prepare 子进程，改用进程内测量/导出")
+        return None
+    try:
+        from . import prepare_proc  # A1 并行开发中：可能还没落地
+    except Exception as exc:  # noqa: BLE001 - 缺模块必须回落，不能拖垮整条流水线
+        log(f"  [{spec.part}] prepare_proc 不可用（{type(exc).__name__}: {exc}），回落进程内测量/导出")
+        return None
+    runner = getattr(prepare_proc, "run_prepare", None)
+    if not callable(runner):
+        log(f"  [{spec.part}] prepare_proc 没有 run_prepare，回落进程内测量/导出")
+        return None
+
+    source = _source_step(spec.part, ctx)
+    log(f"  [{spec.part}] prepare 子进程：测量（口径 {spec.end_treatment}）+ 导出 {len(wanted)} 类模型")
+    try:
+        result = runner(
+            part=spec.part,
+            step=source,
+            end_treatment=spec.end_treatment,
+            out_root=ctx.out_root,
+            models=wanted,
+            force=ctx.force,
+            log=log,
+            stop_event=_stop_event(ctx),
+        )
+    except Exception as exc:  # noqa: BLE001 - PrepareFailed 等一律回落
+        if _prepare_cancelled(exc):
+            raise
+        log(f"  [{spec.part}] prepare 失败（{type(exc).__name__}: {exc}），回落进程内测量/导出")
+        return None
+
+    raw = result.get("models") if isinstance(result, dict) else None
+    if not isinstance(raw, dict) or not raw:
+        log(f"  [{spec.part}] prepare 返回没有 models，回落进程内测量/导出")
+        return None
+    models: dict[str, str] = {}
+    for key, value in raw.items():
+        path = _exported_step(value)
+        if path:
+            models[str(key)] = os.path.abspath(path)
+    if not models:
+        log(f"  [{spec.part}] prepare 返回的模型路径都解析不了，回落进程内测量/导出")
+        return None
+    for key in wanted:  # prepare 只给了一部分时补上契约路径
+        models.setdefault(key, _model_path(spec.out_dir, key, {}))
+
+    measured_path = result.get("measured_path") if isinstance(result, dict) else None
+    if isinstance(measured_path, str) and measured_path:
+        paths = getattr(ctx, "_entity_measured_paths", None)
+        if not isinstance(paths, dict):
+            paths = {}
+            ctx._entity_measured_paths = paths
+        paths[spec.part] = os.path.abspath(measured_path)
+    log(f"  [{spec.part}] prepare 完成：{len(models)} 类模型")
+    return models
+
+
+def _measure_export_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
+    """进程内回落：S1 测量 + 导出 5 类模型 STEP。"""
+    part = spec.part
     measured = _measure(spec, ctx, log)
     from . import giant_adapter  # 延迟导入
 
@@ -446,26 +544,47 @@ def _part_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
         extra = _exported_step(value)
         if extra:
             models.setdefault(str(key), os.path.abspath(extra))
+    return models
+
+
+def _part_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
+    """S1：测量 + 导出 5 类模型 STEP（同件只跑一次，缓存在 ctx 上）。
+
+    优先 ``prepare_proc.run_prepare``（子进程里已做 measure + export）；模块缺席 /
+    失败 / ``--no-subprocess`` 时回落到 :func:`_measure_export_models`。
+    """
+    store = getattr(ctx, "_entity_models", None)
+    if not isinstance(store, dict):
+        store = {}
+        ctx._entity_models = store
+    part = spec.part
+    if part in store and not ctx.force:
+        return store[part]
+
+    wanted = [key for key in (tuple(ctx.models) or contracts.MODEL_KEYS)]
+    models = _prepare_models(spec, ctx, log, wanted)
+    if models is None:
+        models = _measure_export_models(spec, ctx, log)
     store[part] = models
     return models
 
 
 # ---------------------------------------------------------------- 路线调度
 
-def route_module_for(part: str, key: str, route: str):
+def route_module_for(part: str, key: str, route: str, prefs=None):
     """按契约选出该「件 + 模型 + 路线」的实现模块。
 
-    c1 侧由编排器决定（不交给 routes 互相猜）：
+    c1 侧由编排器决定（不交给 routes 互相猜；``prefs`` 显式 121 时也走 selfref）：
 
     * ``c1_kind == "selfref"``（扩口腔体 / 扩口芯轴 / 压扁 / 压弯）→ ``routes.selfref``
-    * ``uses_reference_route``（2052-2 的外径形腔）→ ``routes.selfref``
+    * ``uses_reference_route``（2052-2 的外径形腔，或偏好里显式 121）→ ``routes.selfref``
     * 其余（五件的外径形腔）→ ``routes.c1``（C1 外推）
     """
     if route == "pipe":
         return _import_route("pipe", part, key)
     if route != "c1":
         raise ValueError(f"未知路线：{route}（可选：{', '.join(ROUTES)}）")
-    want_selfref = model_def(key).c1_kind == "selfref" or uses_reference_route(part, key)
+    want_selfref = model_def(key).c1_kind == "selfref" or uses_reference_route(part, key, prefs)
     return _import_route("selfref" if want_selfref else "c1", part, key)
 
 
@@ -575,7 +694,7 @@ def _execute_route(spec: ModelSpec, route: str, ctx: PipelineContext, log) -> Ro
     """跑一条路。任何非 KeyboardInterrupt 的异常都收成 ``status="error"``。"""
     started = time.perf_counter()
     try:
-        module = route_module_for(spec.part, spec.key, route)
+        module = route_module_for(spec.part, spec.key, route, _ctx_prefs(ctx))
         raw = module.run(spec, ctx)
     except KeyboardInterrupt:
         raise
@@ -796,7 +915,9 @@ def run_part(spec, ctx: Optional[PipelineContext] = None) -> PartReport:
         ctx, part = spec, ctx
         if not isinstance(part, str):
             raise TypeError("run_part(ctx, part) 需要件号字符串")
-        specs = build_specs([part], ctx.models, ctx.routes, out_root=ctx.out_root)
+        specs = build_specs(
+            [part], ctx.models, ctx.routes, out_root=ctx.out_root, prefs=_ctx_prefs(ctx)
+        )
         return _run_specs(specs, ctx, part)
     if ctx is None:  # 单测便利：只给 spec 也能跑
         ctx = PipelineContext(
@@ -844,11 +965,20 @@ def _run_specs(specs: list[ModelSpec], ctx: PipelineContext, part: str) -> PartR
         except KeyboardInterrupt:
             raise
         except Exception as exc:
+            if _prepare_cancelled(exc):
+                raise  # 停止请求：上抛给 API/CLI 按 stopped 收尾，不记 error
             prepare_error = f"{type(exc).__name__}: {exc}"
             log(f"[{part}] 测量/导出失败，该件所有路线记为 error：{prepare_error}")
 
+    # prepare 子进程可能把 measured 落在它自己算的路径上（一般是同一份缓存）
+    measured_map = getattr(ctx, "_entity_measured_paths", None)
+    if isinstance(measured_map, dict) and measured_map.get(part):
+        for spec in specs:
+            spec.measured_path = measured_map[part]
+
+    prefs = _ctx_prefs(ctx)
     for spec in specs:
-        if uses_reference_route(spec.part, spec.key):
+        if route_prefs.resolve_impl(prefs, spec.part, spec.key) == "121":
             # 121 保形：参考件 = 本件刚导出的外径形腔 STEP
             spec.reference_step = models.get(spec.key) or spec.step
         elif spec.reference_step:
@@ -921,22 +1051,64 @@ def _first_param_name(fn) -> str:
     return params[0].name if params else ""
 
 
-def _call_writer(fn, payload, target, *, payload_names: tuple[str, ...]):
+def _call_writer(fn, payload, target, *, payload_names: tuple[str, ...], **kwargs):
     """按目标函数首参数名决定 ``(payload, target)`` 还是 ``(target, payload)``。
 
     ``ENTITY_PIPELINE.md`` §9 写的是 ``write_part_report(part_dir, report)``，S9 落地的
     是 ``write_part_report(report, out_dir)``。两种都认：先看首参数名，猜不出来就按
     S9 顺序试一次，``TypeError`` / ``AttributeError`` 再换过来。
+
+    ``kwargs`` 原样透传（例如件级报告的 ``process_summary``）。
     """
     first = _first_param_name(fn)
     if first in payload_names:
-        return fn(payload, target)
+        return fn(payload, target, **kwargs)
     if first in _DIR_PARAM_NAMES:
-        return fn(target, payload)
+        return fn(target, payload, **kwargs)
     try:
-        return fn(payload, target)
+        return fn(payload, target, **kwargs)
     except (TypeError, AttributeError):
-        return fn(target, payload)
+        return fn(target, payload, **kwargs)
+
+
+def _part_process_summary(report: PartReport, ctx: PipelineContext, log):
+    """件级工艺摘要（中心线/壁厚/推荐路线/三类抽管道次）；失败只告警。"""
+    try:
+        from .process_summary import build_process_summary
+    except Exception as exc:  # noqa: BLE001
+        log(f"[warn] process_summary 不可用，报告不含工艺摘要：{exc}")
+        return None
+    measured = (getattr(ctx, "_entity_measured_paths", None) or {}).get(report.part)
+    design = None
+    try:
+        from . import design_gen
+        from ..pp import design_db
+
+        brief = design_gen.existing_design(report.part)
+        if brief and brief.get("id") is not None:
+            design = design_db.get_design(int(brief["id"]), db_path=str(design_gen.design_db_path())) or brief
+    except Exception as exc:  # noqa: BLE001
+        log(f"[warn] 读取设计记录失败（{report.part}）：{type(exc).__name__}: {exc}")
+    route_plan = None
+    try:
+        from . import design_gen
+
+        route_plan = design_gen.recommend_for_part(
+            report.part, getattr(ctx, "out_root", None)
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"[warn] 路线推荐失败（{report.part}）：{type(exc).__name__}: {exc}")
+    try:
+        return build_process_summary(
+            part=report.part,
+            measured_path=measured,
+            design=design,
+            route_plan=route_plan,
+            out_root=getattr(ctx, "out_root", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"[warn] 工艺摘要生成失败（{report.part}）：{type(exc).__name__}: {exc}")
+        return None
 
 
 def _write_part_report(report: PartReport, ctx: PipelineContext, log) -> None:
@@ -951,11 +1123,13 @@ def _write_part_report(report: PartReport, ctx: PipelineContext, log) -> None:
         log("[warn] report.write_part_report 缺失，跳过件级报告")
         return
     try:
+        summary = _part_process_summary(report, ctx, log)
         _call_writer(
             writer,
             _report_payload(report),  # 带上 stopped，report.json 里能看出是停下来的
             ctx.part_dir(report.part),
             payload_names=("report", "part_report", "rep", "part"),
+            process_summary=summary,
         )
     except Exception as exc:
         log(f"[warn] 写件级报告失败（{report.part}）：{type(exc).__name__}: {exc}")
@@ -1070,6 +1244,16 @@ def run(ctx: PipelineContext, on_progress=None) -> dict:
     settings.ensure_out(ctx.out_root)  # 建 _cache/_tmp/_report
     log = _make_logger(ctx, on_progress)
 
+    # 路线偏好：调用方（API / CLI）可先塞 ctx.options["route_prefs"]；否则读磁盘
+    options = getattr(ctx, "options", None)
+    if not isinstance(options, dict):
+        options = {}
+        ctx.options = options
+    prefs = options.get("route_prefs")
+    if not isinstance(prefs, dict):
+        prefs = route_prefs.load_prefs(route_prefs.prefs_path(ctx.out_root))
+    options["route_prefs"] = prefs
+
     parts = [str(p).strip() for p in (ctx.parts or []) if str(p).strip()]
     if not parts:
         parts = scan_parts(ctx.src_dir)
@@ -1098,7 +1282,7 @@ def run(ctx: PipelineContext, on_progress=None) -> dict:
     reports: list[PartReport] = []
     for index, part in enumerate(parts, 1):
         log(f"[{index}/{len(parts)}] {part} 开始")
-        specs = build_specs([part], ctx.models, ctx.routes, out_root=ctx.out_root)
+        specs = build_specs([part], ctx.models, ctx.routes, out_root=ctx.out_root, prefs=prefs)
         merged = _new_report(part, ctx)
         started_part = time.perf_counter()
 
@@ -1113,6 +1297,8 @@ def run(ctx: PipelineContext, on_progress=None) -> dict:
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:  # 单件炸了不影响后面的件
+                    if _prepare_cancelled(exc):
+                        raise  # 停止请求：交给上层按 stopped 收尾
                     message = f"{type(exc).__name__}: {exc}"
                     log(f"  ✗ {part} / {spec.key} 整体失败：{message}")
                     for route in _spec_routes(spec, ctx.routes):

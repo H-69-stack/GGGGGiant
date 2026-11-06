@@ -15,7 +15,7 @@
           filterable
           style="width: 220px"
           :disabled="running"
-          @change="loadFlow"
+          @change="onPartChange"
         >
           <el-option v-for="p in parts" :key="p.name" :label="p.name" :value="p.name" />
         </el-select>
@@ -23,7 +23,19 @@
         <el-button type="primary" :loading="starting" :disabled="!currentPart || running" @click="startRun">
           运行（保留缓存，只补缺）
         </el-button>
-        <el-button v-if="running" type="danger" plain @click="stopRun">停止</el-button>
+        <el-button
+          v-if="running"
+          type="danger"
+          plain
+          :loading="stopping"
+          :disabled="isStopping"
+          @click="stopRun('graceful')"
+        >
+          {{ isStopping ? '正在停止…' : '停止' }}
+        </el-button>
+        <el-button v-if="running" type="danger" :disabled="isStopping" @click="stopRun('force')">
+          强制停止
+        </el-button>
       </div>
     </div>
 
@@ -35,6 +47,95 @@
       show-icon
       class="block-alert"
     />
+
+    <el-card shadow="never" class="page-card upload-card">
+      <template #header>
+        <span class="panel-title">新增管件</span>
+        <span class="hint">（可一次选多个 .stp/.step；后台子进程测量入库，默认最多 {{ uploadParallel }} 路并行）</span>
+      </template>
+      <div class="upload-row">
+        <el-upload
+          ref="uploaderRef"
+          class="upload-picker"
+          multiple
+          :auto-upload="false"
+          :show-file-list="false"
+          accept=".stp,.step"
+          :disabled="uploading"
+          :on-change="onUploadChange"
+        >
+          <el-button :disabled="uploading">选择 STEP 文件</el-button>
+        </el-upload>
+        <span class="upload-name">{{ uploadPickText }}</span>
+        <el-button
+          type="primary"
+          :loading="uploading"
+          :disabled="!pickedFiles.length"
+          @click="doUpload"
+        >
+          上传并测量{{ pickedFiles.length ? `（${pickedFiles.length}）` : '' }}
+        </el-button>
+        <span v-if="uploading" class="hint">上传中 {{ uploadPercent }}%</span>
+      </div>
+      <div class="hint upload-parallel-hint">
+        最多并行 {{ uploadParallel }} 个（可用环境变量 GTAPP_UPLOAD_PARALLEL 配置）
+      </div>
+      <el-table
+        v-if="uploadTasks.length"
+        :data="uploadTasks"
+        :row-class-name="uploadRowClass"
+        size="small"
+        border
+        stripe
+        class="upload-tasks"
+      >
+        <el-table-column label="文件" min-width="160">
+          <template #default="{ row }">
+            <span class="mono">{{ row.file || '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="任务" min-width="140">
+          <template #default="{ row }">
+            <span class="mono">{{ row.task_id || '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="管件" min-width="150">
+          <template #default="{ row }">{{ row.part || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" :type="uploadTagType(row.status)">{{ uploadStatusText(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="进度" width="140">
+          <template #default="{ row }">
+            <el-progress
+              :percentage="uploadProgressOf(row)"
+              :stroke-width="8"
+              :status="isUploadFailed(row.status) ? 'exception' : undefined"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column label="信息" min-width="200">
+          <template #default="{ row }">
+            <span class="upload-task-msg" :class="{ 'is-error': isUploadFailed(row.status) }">
+              {{ row.error || row.message || uploadStatusHint(row.status) || '—' }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="时间" width="150">
+          <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="80" align="center">
+          <template #default="{ row }">
+            <el-button size="small" text type="primary" :disabled="!row.part" @click="selectPart(row.part)">
+              查看
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-else class="hint upload-empty">还没有上传任务；上传后这里会显示测量进度。</div>
+    </el-card>
 
     <el-row :gutter="12" class="top-row">
       <el-col :xs="24" :md="9">
@@ -140,14 +241,7 @@
             {{ designStateText }}
           </el-tag>
           <span class="hint">{{ flow?.design_state?.message }}</span>
-          <el-button
-            v-if="flow && currentPart"
-            size="small"
-            :loading="designing"
-            @click="ensureDesign"
-          >
-            补算上游设计
-          </el-button>
+          <span class="hint">设计由人工判断后导入数据库；流水线只给推荐路线，不再自动补算。</span>
         </div>
         <div v-for="group in routePlan.groups" :key="group.id" class="route-group">
           <div class="route-group-title">
@@ -209,6 +303,243 @@
           {{ step.title }}{{ step.done ? ' ✓' : ' · 待生成' }} · {{ step.detail }}
         </el-tag>
       </div>
+    </el-card>
+
+    <el-card shadow="never" class="page-card">
+      <template #header>
+        <span class="panel-title">工艺摘要</span>
+        <span class="hint">（推荐工艺路线为主 + 实测中心线 / 壁厚 / 外径 + 三类抽管默认结果）</span>
+      </template>
+      <el-empty v-if="!summary" description="该件尚未测量" :image-size="60" />
+      <template v-else>
+        <div class="summary-route-hero">
+          <div class="summary-hero-head">
+            <span class="summary-label">推荐工艺路线（主信息）</span>
+            <el-tag v-if="summary.design_missing" size="small" type="info">未登记设计</el-tag>
+          </div>
+          <div class="summary-route">
+            <b>{{ summary.route?.recommended || routePlan?.recommended_label || '—' }}</b>
+            <el-tag v-if="summary.route?.fitness != null" size="small" type="info">
+              适应度 {{ summary.route.fitness }}
+            </el-tag>
+          </div>
+          <div class="summary-reason">{{ summary.route?.reason || '—' }}</div>
+          <div class="summary-basis">
+            依据：形线长度 {{ routePlan?.line_length_mm ?? '—' }} mm · 外径变化率
+            {{ routePlan?.d_change_pct ?? '—' }}% · L4 {{ routePlan?.l4_mm ?? '—' }} mm
+          </div>
+        </div>
+        <div class="summary-grid">
+          <div class="summary-block">
+            <div class="summary-label">中心线长度</div>
+            <div class="summary-value">{{ mmText(summary.centerline?.length_mm) }}<span class="unit"> mm</span></div>
+            <div class="summary-sub">{{ summary.centerline?.point_count || 0 }} 点</div>
+          </div>
+          <div class="summary-block">
+            <div class="summary-label">壁厚 min / mean / max</div>
+            <div class="summary-value">
+              {{ mmText(summary.wall?.min_mm) }} / {{ mmText(summary.wall?.mean_mm) }} /
+              {{ mmText(summary.wall?.max_mm) }}
+            </div>
+            <div class="summary-sub">mm · 中位 {{ mmText(summary.wall?.median_mm) }}</div>
+          </div>
+          <div class="summary-block">
+            <div class="summary-label">外径 max / min</div>
+            <div class="summary-value">
+              {{ mmText(summary.diameter?.max_mm) }} / {{ mmText(summary.diameter?.min_mm) }}
+            </div>
+            <div class="summary-sub">mm · 等效最大 {{ mmText(summary.diameter?.equivalent_max_mm) }}</div>
+          </div>
+          <div class="summary-block">
+            <div class="summary-label">D0 / T0 / L0</div>
+            <div class="summary-value">
+              {{ summaryParam('D0') }} / {{ summaryParam('T0') }} / {{ summaryParam('L0') }}
+            </div>
+            <div class="summary-sub">
+              mm · 工艺设计 {{ summary.design?.id ? '#' + summary.design.id : '未登记' }}
+            </div>
+          </div>
+          <div class="summary-block">
+            <div class="summary-label">三类抽管（默认参数道次数）</div>
+            <template v-if="summary.design_missing">
+              <div class="summary-missing">
+                未导入工艺设计：请人工判断后导入数据库，流水线只给推荐路线；本区暂无道次。
+              </div>
+              <div v-if="summary.drawing?.note" class="summary-sub">{{ summary.drawing.note }}</div>
+            </template>
+            <template v-else>
+              <div class="summary-draw">
+                <span v-for="row in drawingRows" :key="row.key" class="draw-item">
+                  {{ row.label }} <b>{{ row.count }}</b> 道
+                </span>
+              </div>
+              <div v-if="summary.drawing?.note" class="summary-sub">{{ summary.drawing.note }}</div>
+            </template>
+          </div>
+        </div>
+
+        <div class="summary-charts">
+          <div class="summary-chart">
+            <div class="summary-chart-head">
+              <span>中心线投影 · {{ plane === 'yz' ? 'Y-Z' : 'X-Z' }}（mm）</span>
+              <span class="plane-switch">
+                <el-button size="small" text :type="plane === 'xz' ? 'primary' : ''" @click="plane = 'xz'">
+                  X-Z
+                </el-button>
+                <el-button size="small" text :type="plane === 'yz' ? 'primary' : ''" @click="plane = 'yz'">
+                  Y-Z
+                </el-button>
+              </span>
+            </div>
+            <svg
+              v-if="centerPlot"
+              class="chart-svg"
+              :viewBox="centerPlot.viewBox"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              <line
+                v-for="tick in centerPlot.yTicks"
+                :key="'gy' + tick.pos"
+                :x1="centerPlot.plot.left"
+                :x2="centerPlot.plot.right"
+                :y1="tick.pos"
+                :y2="tick.pos"
+                class="chart-grid-line"
+              />
+              <line
+                v-for="tick in centerPlot.xTicks"
+                :key="'gx' + tick.pos"
+                :y1="centerPlot.plot.top"
+                :y2="centerPlot.plot.bottom"
+                :x1="tick.pos"
+                :x2="tick.pos"
+                class="chart-grid-line"
+              />
+              <polyline :points="centerPlot.points" class="chart-line-main" fill="none" />
+              <circle :cx="centerPlot.start.x" :cy="centerPlot.start.y" r="3" class="chart-dot-start" />
+              <circle :cx="centerPlot.end.x" :cy="centerPlot.end.y" r="3" class="chart-dot-end" />
+              <text
+                v-for="tick in centerPlot.xTicks"
+                :key="'tx' + tick.pos"
+                :x="tick.pos"
+                :y="centerPlot.plot.bottom + 14"
+                class="chart-axis-text"
+                text-anchor="middle"
+              >
+                {{ tick.label }}
+              </text>
+              <text
+                v-for="tick in centerPlot.yTicks"
+                :key="'ty' + tick.pos"
+                :x="centerPlot.plot.left - 6"
+                :y="tick.pos + 4"
+                class="chart-axis-text"
+                text-anchor="end"
+              >
+                {{ tick.label }}
+              </text>
+              <text
+                :x="(centerPlot.plot.left + centerPlot.plot.right) / 2"
+                :y="centerPlot.height - 6"
+                class="chart-axis-name"
+                text-anchor="middle"
+              >
+                {{ centerPlot.xLabel }}
+              </text>
+              <text
+                :x="16"
+                :y="(centerPlot.plot.top + centerPlot.plot.bottom) / 2"
+                class="chart-axis-name"
+                text-anchor="middle"
+                :transform="'rotate(-90 16 ' + ((centerPlot.plot.top + centerPlot.plot.bottom) / 2) + ')'"
+              >
+                {{ centerPlot.yLabel }}
+              </text>
+            </svg>
+            <div v-else class="hint chart-empty">该件没有中心线点。</div>
+            <div v-if="centerPlot" class="chart-legend">
+              <span><i class="dot" /> {{ summary.centerline?.method || '中心线' }}</span>
+              <span><i class="dot dot-start" /> 起点</span>
+              <span><i class="dot dot-end" /> 终点</span>
+              <span>共 {{ summary.centerline?.point_count || centerlinePoints.length }} 点</span>
+            </div>
+          </div>
+
+          <div class="summary-chart">
+            <div class="summary-chart-head">
+              <span>壁厚沿轴线（mm）</span>
+            </div>
+            <svg
+              v-if="wallPlot"
+              class="chart-svg"
+              :viewBox="wallPlot.viewBox"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              <line
+                v-for="tick in wallPlot.yTicks"
+                :key="'gy' + tick.pos"
+                :x1="wallPlot.plot.left"
+                :x2="wallPlot.plot.right"
+                :y1="tick.pos"
+                :y2="tick.pos"
+                class="chart-grid-line"
+              />
+              <line
+                v-for="tick in wallPlot.xTicks"
+                :key="'gx' + tick.pos"
+                :y1="wallPlot.plot.top"
+                :y2="wallPlot.plot.bottom"
+                :x1="tick.pos"
+                :x2="tick.pos"
+                class="chart-grid-line"
+              />
+              <polyline :points="wallPlot.points" class="chart-line-wall" fill="none" />
+              <text
+                v-for="tick in wallPlot.xTicks"
+                :key="'tx' + tick.pos"
+                :x="tick.pos"
+                :y="wallPlot.plot.bottom + 14"
+                class="chart-axis-text"
+                text-anchor="middle"
+              >
+                {{ tick.label }}
+              </text>
+              <text
+                v-for="tick in wallPlot.yTicks"
+                :key="'ty' + tick.pos"
+                :x="wallPlot.plot.left - 6"
+                :y="tick.pos + 4"
+                class="chart-axis-text"
+                text-anchor="end"
+              >
+                {{ tick.label }}
+              </text>
+              <text
+                :x="(wallPlot.plot.left + wallPlot.plot.right) / 2"
+                :y="wallPlot.height - 6"
+                class="chart-axis-name"
+                text-anchor="middle"
+              >
+                {{ wallPlot.xLabel }}
+              </text>
+              <text
+                :x="16"
+                :y="(wallPlot.plot.top + wallPlot.plot.bottom) / 2"
+                class="chart-axis-name"
+                text-anchor="middle"
+                :transform="'rotate(-90 16 ' + ((wallPlot.plot.top + wallPlot.plot.bottom) / 2) + ')'"
+              >
+                {{ wallPlot.yLabel }}
+              </text>
+            </svg>
+            <div v-else class="hint chart-empty">该件没有壁厚分段。</div>
+            <div v-if="wallPlot" class="chart-legend">
+              <span><i class="dot dot-wall" /> 壁厚</span>
+              <span>{{ summary.wall?.segments?.length || 0 }} 段</span>
+            </div>
+          </div>
+        </div>
+      </template>
     </el-card>
 
     <el-card shadow="never" class="page-card">
@@ -327,6 +658,73 @@
 
     <el-card shadow="never" class="page-card">
       <template #header>
+        <span class="panel-title">外径形腔路线</span>
+        <span class="hint">（每件可单独覆盖默认路线；影响下一次「运行」）</span>
+      </template>
+      <div class="route-pref-row">
+        <div class="route-pref-field">
+          <span class="route-pref-label">路线</span>
+          <el-select
+            v-model="routePref.impl"
+            :disabled="!currentPart || routePrefSaving"
+            style="width: 132px"
+            @change="(value) => changeRoutePref('impl', value)"
+          >
+            <el-option v-for="impl in routePref.impls" :key="impl" :label="implLabel(impl)" :value="impl" />
+          </el-select>
+          <span class="hint">121 = v1 口径 + 参考保形，更慢但分型更稳</span>
+        </div>
+        <div class="route-pref-field">
+          <span class="route-pref-label">方向</span>
+          <el-select
+            v-model="directionSelect"
+            :disabled="!currentPart || routePrefSaving"
+            style="width: 132px"
+          >
+            <el-option
+              v-for="dir in routePref.directions"
+              :key="dir"
+              :label="directionLabel(dir)"
+              :value="dir"
+            />
+            <el-option label="手动角度（绕 Z）" value="angle" />
+          </el-select>
+          <span class="hint">auto = 平面弯取弯曲平面法向（直管回退对称轴）</span>
+        </div>
+        <div class="route-pref-field">
+          <span class="route-pref-label">角度</span>
+          <el-input-number
+            v-model="manualAngle"
+            :min="-180"
+            :max="180"
+            :step="1"
+            :precision="2"
+            size="small"
+            :disabled="!currentPart || routePrefSaving"
+            style="width: 120px"
+          />
+          <el-button size="small" :loading="routePrefSaving" :disabled="!currentPart" @click="applyAngle">
+            应用
+          </el-button>
+          <span class="hint">° 绕 Z 轴、从 +X 逆时针为正（−27 ≈ 弯平面法向）</span>
+        </div>
+      </div>
+      <div class="route-pref-meta">
+        <el-tag v-if="routePref.effective" size="small" type="success">
+          生效：{{ routePref.effective.impl || routePref.impl }} · 端部口径
+          {{ routePref.effective.end_treatment || (routePref.impl === '121' ? 'v1' : 'c1') }}
+        </el-tag>
+        <el-tag v-if="routePrefSaving" size="small" type="info">保存中…</el-tag>
+        <span v-if="routePrefLoading" class="hint">读取中…</span>
+      </div>
+      <div class="hint route-pref-note">
+        c1 = 按实测外径（默认）；121 = 与 2052 同路径的参考保形，分型更稳但耗时更长。
+        切换后下次「运行」生效，已存在的产物仍按缓存复用。
+      </div>
+    </el-card>
+
+    <el-card shadow="never" class="page-card">
+      <template #header>
         <span class="panel-title">5 类模型与产物</span>
         <span class="hint">（每类给出原模型 + 默认路线实体化件；缺失可点「运行」补齐）</span>
       </template>
@@ -431,23 +829,26 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  createDesign,
   downloadFile,
   getJob,
   getPartFlow,
   getPartProfile,
   getParts,
+  getRoutePref,
   getStatus,
+  getUploads,
   runPipeline,
+  setRoutePref,
   stopPipeline,
+  uploadParts,
 } from '@/api/entity'
 
 const loading = ref(false)
 const starting = ref(false)
-const designing = ref(false)
+const stopping = ref(false)
 const loadError = ref('')
 const parts = ref([])
 const currentPart = ref('')
@@ -456,9 +857,52 @@ const profile = ref(null)
 const job = ref(null)
 const status = ref({})
 
-let pollTimer = null
+const plane = ref('xz')
+const pickedFiles = ref([])
+const uploaderRef = ref(null)
+const uploading = ref(false)
+const uploadPercent = ref(0)
+const uploadTasks = ref([])
+const uploadParallel = ref(2)
+const routePref = reactive({
+  impl: 'c1',
+  direction: 'auto',
+  effective: null,
+  impls: ['c1', '121'],
+  directions: ['auto', 'X', 'Y', 'Z'],
+})
+const routePrefLoading = ref(false)
+const routePrefSaving = ref(false)
+const manualAngle = ref(-27)
+const directionSelect = computed({
+  get() {
+    const value = String(routePref.direction || 'auto')
+    return value.startsWith('angle:') ? 'angle' : value
+  },
+  set(value) {
+    if (value === 'angle') {
+      applyAngle()
+    } else {
+      changeRoutePref('direction', value)
+    }
+  },
+})
 
-const running = computed(() => Boolean(status.value?.running) || job.value?.status === 'running')
+const RUNNING_STATES = ['running', 'stopping', 'queued', 'pending']
+const uploadHandled = new Set()
+
+let pollTimer = null
+let uploadPollTimer = null
+
+const running = computed(
+  () =>
+    Boolean(status.value?.running) ||
+    Boolean(status.value?.stopping) ||
+    RUNNING_STATES.includes(job.value?.status),
+)
+const isStopping = computed(
+  () => job.value?.status === 'stopping' || Boolean(status.value?.stopping),
+)
 const defaults = computed(() => flow.value?.defaults || {})
 const design = computed(() => flow.value?.design || null)
 const designState = computed(() => flow.value?.design_state || { state: 'missing' })
@@ -481,6 +925,58 @@ const designLengthText = computed(() => {
   const s = design.value?.curves?.s_mm || []
   if (!s.length) return '—'
   return `${s[0]}–${s[s.length - 1]} mm`
+})
+
+const summary = computed(() => flow.value?.process_summary || null)
+const uploadPickText = computed(() => {
+  const files = pickedFiles.value
+  if (!files.length) return '未选择文件（支持多选 .stp / .step）'
+  if (files.length === 1) return files[0].name
+  return `${files.length} 个文件：${files.map((file) => file.name).join('、')}`
+})
+const centerlinePoints = computed(() => {
+  const list = summary.value?.centerline?.points || []
+  return list
+    .filter((point) => Array.isArray(point) && point.length >= 3)
+    .map((point) => [Number(point[0]), Number(point[1]), Number(point[2])])
+    .filter((point) => point.every(Number.isFinite))
+})
+const wallPoints = computed(() => {
+  const segments = summary.value?.wall?.segments || []
+  const out = []
+  segments.forEach((seg) => {
+    const start = Number(seg?.start_mm)
+    const end = Number(seg?.end_mm)
+    const thickness = Number(seg?.thickness_mm)
+    if (![start, end, thickness].every(Number.isFinite)) return
+    out.push([start, thickness])
+    out.push([end, thickness])
+  })
+  return out
+})
+const centerPlot = computed(() => {
+  const useYz = plane.value === 'yz'
+  const raw = centerlinePoints.value.map((point) => (useYz ? [point[1], point[2]] : [point[0], point[2]]))
+  return buildPlot(raw, { xLabel: useYz ? 'Y (mm)' : 'X (mm)', yLabel: 'Z (mm)' })
+})
+const wallPlot = computed(() =>
+  buildPlot(wallPoints.value, { xLabel: '沿轴线 (mm)', yLabel: '壁厚 (mm)' }),
+)
+const drawingRows = computed(() => {
+  const drawing = summary.value?.drawing || {}
+  return [
+    ['normal', '普通抽'],
+    ['tp', 'TP抽'],
+    ['taper', 'Taper'],
+  ].map(([key, fallback]) => {
+    const entry = drawing[key] || {}
+    const count = Array.isArray(entry.passes) ? entry.passes.length : Number(entry.count)
+    return {
+      key,
+      label: entry.label || fallback,
+      count: Number.isFinite(count) ? count : 0,
+    }
+  })
 })
 
 function chartPoints(xs, ys) {
@@ -525,6 +1021,104 @@ function maxOf(list) {
   return values.length ? Math.max(...values).toFixed(2) : '—'
 }
 
+function fmtTick(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '—'
+  if (Math.abs(n) < 1e-9) return '0'
+  if (Math.abs(n) >= 100) return n.toFixed(0)
+  if (Math.abs(n) >= 10) return n.toFixed(1)
+  return n.toFixed(2)
+}
+
+function niceRange(min, max) {
+  let lo = Number(min)
+  let hi = Number(max)
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null
+  if (lo === hi) {
+    lo -= 0.5
+    hi += 0.5
+  }
+  const raw = (hi - lo) / 4
+  const power = 10 ** Math.floor(Math.log10(raw))
+  const base = raw / power
+  let step = power
+  if (base > 5) step = 10 * power
+  else if (base > 2) step = 5 * power
+  else if (base > 1) step = 2 * power
+  return { lo, hi, step }
+}
+
+function buildPlot(rawPoints, labels = {}) {
+  const points = (rawPoints || [])
+    .filter(
+      (point) => Array.isArray(point) && Number.isFinite(Number(point[0])) && Number.isFinite(Number(point[1])),
+    )
+    .map((point) => [Number(point[0]), Number(point[1])])
+  if (points.length < 2) return null
+  const plot = { left: 64, right: 536, top: 30, bottom: 188 }
+  const width = plot.right - plot.left
+  const height = plot.bottom - plot.top
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  points.forEach(([x, y]) => {
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  })
+  const yRange = niceRange(minY, maxY) || { lo: minY, hi: maxY, step: 1 }
+  const spanX = maxX - minX || 1
+  const spanY = yRange.hi - yRange.lo || 1
+  const px = (x) => plot.left + ((x - minX) / spanX) * width
+  const py = (y) => plot.bottom - ((y - yRange.lo) / spanY) * height
+  const pointText = points
+    .map(([x, y]) => `${px(x).toFixed(1)},${py(y).toFixed(1)}`)
+    .join(' ')
+  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
+    pos: plot.left + ratio * width,
+    label: fmtTick(minX + ratio * spanX),
+  }))
+  const yTicks = []
+  const count = Math.round((yRange.hi - yRange.lo) / yRange.step) || 1
+  for (let i = 0; i <= count; i += 1) {
+    const value = yRange.lo + i * yRange.step
+    yTicks.push({ pos: py(value), label: fmtTick(value) })
+  }
+  return {
+    viewBox: '0 0 560 232',
+    points: pointText,
+    start: { x: px(points[0][0]), y: py(points[0][1]) },
+    end: { x: px(points[points.length - 1][0]), y: py(points[points.length - 1][1]) },
+    xTicks,
+    yTicks,
+    plot,
+    height: 232,
+    xLabel: labels.xLabel || 'X (mm)',
+    yLabel: labels.yLabel || 'Y (mm)',
+  }
+}
+
+function mmText(value) {
+  if (value === null || value === undefined || value === '') return '—'
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '—'
+  return n.toFixed(2)
+}
+
+function summaryParam(key) {
+  const params = summary.value?.design?.params
+  if (!params) return '—'
+  if (Array.isArray(params)) {
+    const hit = params.find((item) => item?.name === key || item?.key === key)
+    const value = hit?.value ?? hit?.v
+    return value === null || value === undefined || value === '' ? '—' : value
+  }
+  const value = params[key]
+  return value === null || value === undefined || value === '' ? '—' : value
+}
+
 async function loadProfile() {
   if (!currentPart.value) return
   try {
@@ -564,9 +1158,13 @@ const jobDesigns = computed(() => {
 const jobStatusText = computed(() => {
   const map = {
     running: '运行中',
+    queued: '排队中',
+    stopping: '正在停止…',
+    stopped: '已停止',
+    forced: '已强制停止',
+    cancelled: '已取消',
     finished: '已完成',
     failed: '失败',
-    stopped: '已停止',
     pending: '排队中',
   }
   return map[job.value?.status] || job.value?.status || '—'
@@ -626,6 +1224,7 @@ async function loadFlow() {
   loadError.value = ''
   try {
     flow.value = await getPartFlow(currentPart.value)
+    if (flow.value?.route_pref) applyRoutePref({ route_pref: flow.value.route_pref })
     loadProfile()
   } catch (err) {
     flow.value = null
@@ -647,26 +1246,6 @@ async function downloadEntry(entry) {
   }
 }
 
-async function ensureDesign() {
-  if (!currentPart.value) return
-  designing.value = true
-  try {
-    const data = await createDesign(currentPart.value)
-    if (data.state === 'created' || data.state === 'registered') {
-      ElMessage.success(data.message || '工艺设计已就绪')
-    } else if (data.state === 'infeasible') {
-      ElMessage.warning(data.message || '推荐路线按默认参数不可行')
-    } else {
-      ElMessage.error(data.message || '补算上游设计失败')
-    }
-    await loadFlow(currentPart.value)
-  } catch (err) {
-    ElMessage.error(err?.response?.data?.message || '补算上游设计失败')
-  } finally {
-    designing.value = false
-  }
-}
-
 async function startRun() {
   if (!currentPart.value) return
   starting.value = true
@@ -676,14 +1255,14 @@ async function startRun() {
       models: [],
       routes: null,
       force: false,
-      ensure_design: true,
+      ensure_design: false,
     })
     if (!data.success) {
       ElMessage.error(data.message || '启动失败')
       return
     }
-    ElMessage.success('已启动：先补算缺失的上游设计，再保留缓存只补缺')
-    job.value = data.job || null
+    ElMessage.success('已启动：不补算设计，只输出推荐工艺路线（保留缓存只补缺）')
+    job.value = data.job ? { ...data.job, status: data.job.status || 'running' } : null
     startPolling()
   } catch (err) {
     ElMessage.error(err?.response?.data?.message || '启动失败')
@@ -692,12 +1271,33 @@ async function startRun() {
   }
 }
 
-async function stopRun() {
+async function stopRun(mode = 'graceful') {
+  if (mode === 'force') {
+    try {
+      await ElMessageBox.confirm(
+        '强制停止会立即结束正在运行的子进程，写到一半的产物可能不完整。确定强制停止？',
+        '强制停止',
+        { confirmButtonText: '强制停止', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  stopping.value = true
   try {
-    await stopPipeline()
-    ElMessage.info('已请求停止（当前单元结束后退出）')
+    const data = await stopPipeline(mode)
+    if (mode === 'force') {
+      const killed = data?.killed || []
+      ElMessage.warning(killed.length ? `已强制停止：${killed.join('、')}` : '已请求强制停止')
+    } else {
+      ElMessage.info('已请求停止（当前单元结束后退出）')
+    }
+    job.value = { ...(job.value || {}), status: 'stopping' }
+    startPolling()
   } catch (err) {
     ElMessage.error(err?.response?.data?.message || '停止失败')
+  } finally {
+    stopping.value = false
   }
 }
 
@@ -706,16 +1306,23 @@ async function pollOnce() {
     const data = await getStatus()
     status.value = data
     const jobId = job.value?.id || data.job_id
-    if (jobId) {
-      const detail = await getJob(jobId)
-      job.value = detail.job || job.value
-      if (job.value?.status && job.value.status !== 'running') {
-        stopPolling()
-        await loadFlow()
-      }
-    } else {
+    if (!jobId) {
       stopPolling()
+      return
     }
+    const detail = await getJob(jobId)
+    job.value = detail.job || job.value
+    const state = job.value?.status
+    if (state === 'stopping' && !data.running && !data.stopping) {
+      job.value = { ...job.value, status: 'stopped' }
+      stopPolling()
+      await loadFlow()
+      return
+    }
+    if (state && RUNNING_STATES.includes(state)) return
+    if (!state && (data.running || data.stopping)) return
+    stopPolling()
+    await loadFlow()
   } catch (err) {
     /* 轮询失败忽略，下一轮再试 */
   }
@@ -733,10 +1340,257 @@ function stopPolling() {
   }
 }
 
+function formatTime(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
+    date.getMinutes(),
+  )}:${pad(date.getSeconds())}`
+}
+
+function onUploadChange(file, fileList) {
+  const list = Array.isArray(fileList) && fileList.length ? fileList : [file]
+  const raws = list.map((item) => item?.raw).filter(Boolean)
+  const accepted = raws.filter((raw) => /\.(stp|step)$/i.test(raw.name || ''))
+  const rejected = raws.length - accepted.length
+  pickedFiles.value = accepted
+  uploadPercent.value = 0
+  if (rejected) ElMessage.warning(`已忽略 ${rejected} 个非 .stp/.step 文件`)
+}
+
+async function refreshParts() {
+  try {
+    parts.value = (await getParts()).parts || []
+  } catch (err) {
+    /* 旧后端或网络错误：保留现有列表 */
+  }
+}
+
+function isUploadActive(state) {
+  return ['measuring', 'queued', 'pending', 'running', 'processing'].includes(
+    String(state || '').toLowerCase(),
+  )
+}
+
+function isUploadFailed(state) {
+  return ['failed', 'error'].includes(String(state || '').toLowerCase())
+}
+
+function uploadStatusText(state) {
+  const map = {
+    measuring: '测量中',
+    queued: '排队中',
+    pending: '排队中',
+    running: '测量中',
+    processing: '测量中',
+    done: '完成',
+    completed: '完成',
+    finished: '完成',
+    failed: '失败',
+    error: '失败',
+  }
+  return map[String(state || '').toLowerCase()] || state || '—'
+}
+
+function uploadTagType(state) {
+  const key = String(state || '').toLowerCase()
+  if (['done', 'completed', 'finished'].includes(key)) return 'success'
+  if (isUploadFailed(key)) return 'danger'
+  if (['measuring', 'running', 'processing'].includes(key)) return 'primary'
+  return 'info'
+}
+
+function uploadStatusHint(state) {
+  const key = String(state || '').toLowerCase()
+  if (isUploadActive(key)) return '正在测量并入库，完成后自动刷新'
+  if (isUploadFailed(key)) return '测量失败，请查看错误信息'
+  if (['done', 'completed', 'finished'].includes(key)) return '已完成，可选中该件查看'
+  return ''
+}
+
+function uploadRowClass({ row }) {
+  if (isUploadActive(row?.status)) return 'upload-row-active'
+  if (isUploadFailed(row?.status)) return 'upload-row-error'
+  return ''
+}
+
+function uploadProgressOf(row) {
+  const n = Number(row?.progress)
+  if (!Number.isFinite(n)) return 0
+  return Math.max(0, Math.min(100, Math.round(n > 1 ? n : n * 100)))
+}
+
+function startUploadPolling() {
+  stopUploadPolling()
+  uploadPollTimer = window.setInterval(loadUploads, 2000)
+}
+
+function stopUploadPolling() {
+  if (uploadPollTimer) {
+    window.clearInterval(uploadPollTimer)
+    uploadPollTimer = null
+  }
+}
+
+async function loadUploads() {
+  try {
+    const data = await getUploads()
+    uploadTasks.value = data.tasks || []
+    if (Number(data.parallel) > 0) uploadParallel.value = Number(data.parallel)
+  } catch (err) {
+    return
+  }
+  let hasActive = false
+  let hasDone = false
+  uploadTasks.value.forEach((task) => {
+    const state = String(task?.status || '').toLowerCase()
+    if (isUploadActive(state)) hasActive = true
+    if (!['done', 'completed', 'finished'].includes(state)) return
+    const key = task?.task_id || `${task?.part}-${task?.created_at}`
+    if (uploadHandled.has(key)) return
+    uploadHandled.add(key)
+    hasDone = true
+  })
+  if (hasDone) {
+    await refreshParts()
+    await loadFlow()
+  }
+  if (!hasActive) stopUploadPolling()
+}
+
+async function doUpload() {
+  if (!pickedFiles.value.length) {
+    ElMessage.warning('请先选择 STEP 文件')
+    return
+  }
+  uploading.value = true
+  uploadPercent.value = 0
+  try {
+    const data = await uploadParts(pickedFiles.value, (percent) => {
+      uploadPercent.value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)))
+    })
+    const submitted = Array.isArray(data?.tasks) ? data.tasks : []
+    const count = Number(data?.count) || submitted.length || pickedFiles.value.length
+    const parallel = Number(data?.parallel) || uploadParallel.value
+    uploadParallel.value = parallel
+    ElMessage.success(`已提交 ${count} 个测量任务（最多 ${parallel} 路并行）`)
+    if (Array.isArray(data?.errors) && data.errors.length) {
+      const detail = data.errors
+        .map((item) => `${item.file || '文件'}: ${item.error || '未接收'}`)
+        .join('；')
+      ElMessage.warning(`有 ${data.errors.length} 个文件未接收：${detail}`)
+    }
+    pickedFiles.value = []
+    uploadPercent.value = 0
+    uploaderRef.value?.clearFiles?.()
+    await refreshParts()
+    const firstPart = submitted[0]?.part || data?.part
+    if (firstPart) selectPart(firstPart)
+    await loadUploads()
+    startUploadPolling()
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.message || err?.message || '上传失败')
+  } finally {
+    uploading.value = false
+  }
+}
+
+function selectPart(part) {
+  if (!part) return
+  currentPart.value = part
+  loadFlow()
+  loadRoutePref()
+}
+
+function onPartChange() {
+  loadFlow()
+  loadRoutePref()
+}
+
+function applyRoutePref(data) {
+  const payload = data?.route_pref || data || {}
+  if (payload.impl) routePref.impl = String(payload.impl)
+  if (payload.direction) {
+    routePref.direction = String(payload.direction)
+    if (routePref.direction.startsWith('angle:')) {
+      const value = Number.parseFloat(routePref.direction.slice(6))
+      if (Number.isFinite(value)) manualAngle.value = value
+    }
+  }
+  if (Array.isArray(payload.impls) && payload.impls.length) routePref.impls = payload.impls
+  if (Array.isArray(payload.directions) && payload.directions.length) {
+    routePref.directions = payload.directions
+  }
+  if (payload.effective) routePref.effective = payload.effective
+}
+
+async function loadRoutePref() {
+  if (!currentPart.value) return
+  routePrefLoading.value = true
+  try {
+    applyRoutePref(await getRoutePref(currentPart.value))
+  } catch (err) {
+    routePref.effective = null
+  } finally {
+    routePrefLoading.value = false
+  }
+}
+
+function applyAngle() {
+  const value = Number(manualAngle.value)
+  if (!Number.isFinite(value)) {
+    ElMessage.warning('请输入 −180～180 之间的角度')
+    return
+  }
+  changeRoutePref('direction', `angle:${value.toFixed(2)}`)
+}
+
+async function changeRoutePref(field, value) {
+  if (!currentPart.value) return
+  const previous = { impl: routePref.impl, direction: routePref.direction }
+  routePrefSaving.value = true
+  try {
+    const payload = {
+      model: '成型_外径形腔',
+      impl: routePref.impl,
+      direction: routePref.direction,
+      [field]: value,
+    }
+    applyRoutePref(await setRoutePref(currentPart.value, payload))
+    ElMessage.success('路线偏好已保存，下次运行生效')
+  } catch (err) {
+    routePref.impl = previous.impl
+    routePref.direction = previous.direction
+    ElMessage.error(err?.response?.data?.message || '路线偏好保存失败，已回滚')
+  } finally {
+    routePrefSaving.value = false
+  }
+}
+
+function implLabel(key) {
+  if (key === '121') return '121（保形）'
+  if (key === 'c1') return 'c1（默认）'
+  return key || '—'
+}
+
+function directionLabel(key) {
+  if (key === 'auto') return 'auto（自动）'
+  if (key === 'angle') return '手动角度（绕 Z）'
+  if (!key) return '—'
+  return String(key).toUpperCase()
+}
+
 onMounted(async () => {
   await loadStatus()
   await loadFlow()
-  if (status.value?.running && status.value?.job_id) {
+  await loadRoutePref()
+  await loadUploads()
+  if (uploadTasks.value.some((task) => isUploadActive(task?.status))) {
+    startUploadPolling()
+  }
+  if ((status.value?.running || status.value?.stopping) && status.value?.job_id) {
     try {
       const detail = await getJob(status.value.job_id)
       job.value = detail.job || null
@@ -747,7 +1601,10 @@ onMounted(async () => {
   }
 })
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  stopUploadPolling()
+})
 </script>
 
 <style scoped>
@@ -1020,6 +1877,302 @@ onBeforeUnmount(stopPolling)
   display: flex;
   gap: 4px;
   min-height: 20px;
+}
+
+/* 上传区 */
+.upload-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.upload-name {
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-tasks {
+  margin-top: 4px;
+}
+
+.upload-task-msg {
+  font-size: 12px;
+  color: var(--el-text-color-regular, #606266);
+  word-break: break-all;
+}
+
+.upload-task-msg.is-error {
+  color: var(--el-color-danger, #f56c6c);
+}
+
+.upload-empty {
+  padding: 6px 0;
+}
+
+.upload-parallel-hint {
+  margin: -4px 0 10px;
+}
+
+:deep(.el-table .upload-row-active > td) {
+  background: var(--el-color-primary-light-9, #ecf5ff);
+}
+
+:deep(.el-table .upload-row-error > td) {
+  background: var(--el-color-danger-light-9, #fef0f0);
+}
+
+/* 工艺摘要 */
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.summary-block {
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.summary-block-wide {
+  grid-column: span 2;
+}
+
+@media (max-width: 720px) {
+  .summary-block-wide {
+    grid-column: auto;
+  }
+}
+
+.summary-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  margin-bottom: 4px;
+}
+
+.summary-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--el-text-color-primary, #303133);
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-value .unit {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.summary-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.summary-route {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: var(--el-text-color-primary, #303133);
+}
+
+.summary-reason {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-regular, #606266);
+  line-height: 1.5;
+}
+
+.summary-route-hero {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--el-color-primary-light-7, #a0cfff);
+  border-left: 4px solid var(--el-color-primary, #409eff);
+  border-radius: 8px;
+  background: var(--el-color-primary-light-9, #ecf5ff);
+}
+
+.summary-hero-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.summary-route-hero .summary-route {
+  font-size: 18px;
+}
+
+.summary-basis {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-missing {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--el-color-warning-dark-2, #b88230);
+}
+
+.summary-draw {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.draw-item b {
+  color: var(--el-color-primary, #409eff);
+  font-size: 15px;
+}
+
+.summary-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.summary-chart {
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 8px;
+  padding: 8px 10px 4px;
+}
+
+.summary-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  margin-bottom: 2px;
+}
+
+.plane-switch {
+  display: inline-flex;
+  align-items: center;
+}
+
+.chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.chart-grid-line {
+  stroke: var(--el-border-color-lighter, #ebeef5);
+  stroke-width: 1;
+}
+
+.chart-axis-text {
+  fill: var(--el-text-color-secondary, #909399);
+  font-size: 10px;
+}
+
+.chart-axis-name {
+  fill: var(--el-text-color-secondary, #909399);
+  font-size: 10px;
+}
+
+.chart-line-main {
+  stroke: var(--el-color-primary, #409eff);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+
+.chart-line-wall {
+  stroke: var(--el-color-success, #67c23a);
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+}
+
+.chart-dot-start {
+  fill: var(--el-color-success, #67c23a);
+}
+
+.chart-dot-end {
+  fill: var(--el-color-danger, #f56c6c);
+}
+
+.chart-legend {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  padding: 2px 0 4px;
+}
+
+.chart-legend .dot,
+.chart-legend .dot-start,
+.chart-legend .dot-end {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+  background: var(--el-color-primary, #409eff);
+}
+
+.chart-legend .dot-start {
+  background: var(--el-color-success, #67c23a);
+}
+
+.chart-legend .dot-end {
+  background: var(--el-color-danger, #f56c6c);
+}
+
+.chart-legend .dot-wall {
+  background: var(--el-color-success, #67c23a);
+}
+
+.chart-empty {
+  padding: 24px 0;
+  text-align: center;
+}
+
+/* 外径形腔路线 */
+.route-pref-row {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.route-pref-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.route-pref-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.route-pref-meta {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.route-pref-note {
+  margin-top: 8px;
+  line-height: 1.6;
+  margin-left: 0;
 }
 
 </style>

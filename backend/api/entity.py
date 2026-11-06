@@ -3,13 +3,19 @@
 前端「一体化流水线」页面用到的全部接口：
 
 * ``GET  /status``            运行状态、可选件/模型/路线、输出根目录
-* ``GET  /parts``             扫 ``settings.SRC_PARTS_DIR`` 的原始管件
+* ``GET  /parts``             扫 ``settings.SRC_PARTS_DIR``（含 ``uploads/``）的原始管件
+* ``GET  /parts/<part>``      单件全流程（含 ``process_summary`` / ``route_pref`` / ``c1_impl``；
+  别名 ``/parts/<part>/flow``）
 * ``GET  /plan``              静态计划预览（件 × 模型 × 路线）
 * ``POST /run``               后台线程执行 ``core.entity.orchestrator.run(ctx)``
 * ``GET  /jobs``              任务列表（内存）
 * ``GET  /jobs/<id>``         任务进度：每件 × 每类 × 每路线的状态/体积/面数/耗时
 * ``GET  /jobs/<id>/files``   该任务已产出的文件清单
-* ``POST /stop``              协作式停止（置 ``ctx.options['stop_event']``）
+* ``POST /stop``              两档停止：``{"mode":"graceful"|"force"}``
+* ``POST /upload``            上传 1..N 个 .stp/.step → 子进程并行测量 + 入库
+* ``GET  /uploads``           上传任务列表（含并行度 / 活跃数）
+* ``GET  /uploads/<id>``      单个上传任务
+* ``GET|POST /parts/<part>/route-pref``  外径形腔 c1 / 121 与分型方向偏好
 * ``GET  /download?path=``    下载 ``out_root`` 白名单内的 STEP / 报告
 
 orchestrator 由 S7 并行开发，本文件只在函数内部 import，缺失时返回可读的
@@ -19,12 +25,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import threading
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -43,9 +51,46 @@ _DOWNLOAD_SUFFIXES = frozenset({
     '.step', '.stp', '.json', '.md', '.csv', '.log', '.stl', '.txt',
 })
 _SOURCE_SUFFIXES = frozenset({'.stp', '.step'})
+#: 上传件子目录（相对 ``settings.SRC_PARTS_DIR``）
+_UPLOAD_SUBDIR = 'uploads'
+#: 上传任务保留条数
+_MAX_UPLOAD_TASKS = 50
+#: 上传后台线程等待「当前任务结束」的轮询间隔（秒）与上限
+_UPLOAD_POLL_SECONDS = 2.0
+_UPLOAD_WAIT_LIMIT = 4 * 3600.0
+
+#: 路线偏好：目前只有外径形腔可选 c1 / 121
+ROUTE_PREF_MODEL = '成型_外径形腔'
+ROUTE_PREF_IMPLS = ('c1', '121')
+ROUTE_PREF_DIRECTIONS = ('auto', 'X', 'Y', 'Z')
+#: 手动角度写法：``angle:-27`` / ``angle=-27`` / ``angle_z:-27`` / ``angle:-27°``
+_ANGLE_RE = re.compile(
+    r"^angle(?:\s*[_ -]?\s*z)?\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*°?$",
+    re.IGNORECASE,
+)
 
 _JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.RLock()
+
+#: 上传任务（内存）：{task_id: task}
+_UPLOAD_TASKS: dict[str, dict] = {}
+_UPLOAD_TASKS_LOCK = threading.RLock()
+#: 上传测量并行数：环境变量 ``GTAPP_UPLOAD_PARALLEL``，默认 2（OCP 重，别开太高）
+_UPLOAD_PARALLEL_ENV = 'GTAPP_UPLOAD_PARALLEL'
+_UPLOAD_PARALLEL_DEFAULT = 2
+_UPLOAD_PARALLEL_MAX = 8
+#: 每个并行度一个线程池（测量跑子进程，线程只做等待/解析/入库）
+_UPLOAD_EXECUTORS: dict[int, ThreadPoolExecutor] = {}
+_UPLOAD_EXECUTOR_LOCK = threading.Lock()
+#: 入库互斥：测量已经并行，SQLite 写入仍串行，避免 database is locked
+_UPLOAD_DB_LOCK = threading.Lock()
+
+#: ``process_summary`` 的小缓存：{part: (key, summary)}
+_SUMMARY_CACHE: dict[str, tuple] = {}
+_SUMMARY_CACHE_LOCK = threading.RLock()
+#: 没有登记设计时，工艺摘要「道次」区的固定提示（设计由人工导入，不再自动补算）
+_MISSING_DESIGN_NOTE = (
+    '未导入工艺设计；请人工判断后导入数据库，流水线只给推荐路线（本区暂无道次）')
 
 
 # ---------------------------------------------------------------- 通用小工具
@@ -124,11 +169,460 @@ def _mtime_of(path):
         return None
 
 
+# ---------------------------------------------------------------- 路线偏好
+# route_prefs.py 由 A2 维护；它还没落地时，本文件的等价实现接管（同一份 JSON、
+# 同一套语义），保证本接口在并行开发期也能读写/解析偏好。
+
+_PREFS_FILENAME = 'route_prefs.json'
+_PREFS_LOCK = threading.RLock()
+_PREFS_CACHE = {'key': None, 'data': None}
+
+
+def _prefs_file() -> Path:
+    """``route_prefs.json`` 路径（``OUT_ROOT/_config/route_prefs.json``）。"""
+    try:
+        from core.entity import route_prefs
+        return Path(route_prefs.prefs_path())
+    except Exception:
+        try:
+            out_root = Path(_settings().OUT_ROOT)
+        except Exception:
+            out_root = Path('.')
+        return out_root / '_config' / _PREFS_FILENAME
+
+
+def _prefs_default() -> dict:
+    return {'version': 1, 'parts': {}}
+
+
+def _prefs_read_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return _prefs_default()
+    if not isinstance(data, dict):
+        return _prefs_default()
+    data.setdefault('version', 1)
+    if not isinstance(data.get('parts'), dict):
+        data['parts'] = {}
+    return data
+
+
+def _load_route_prefs() -> dict:
+    """读路线偏好；缺失/损坏 → ``{"version":1,"parts":{}}``（不抛异常）。"""
+    try:
+        from core.entity import route_prefs
+    except Exception:
+        route_prefs = None
+    if route_prefs is not None:
+        try:
+            data = route_prefs.load_prefs()
+            if isinstance(data, dict):
+                data.setdefault('version', 1)
+                if not isinstance(data.get('parts'), dict):
+                    data['parts'] = {}
+                return data
+        except Exception:
+            pass
+    path = _prefs_file()
+    try:
+        stat = path.stat()
+    except OSError:
+        return _prefs_default()
+    cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _PREFS_LOCK:
+        if _PREFS_CACHE.get('key') == cache_key and _PREFS_CACHE.get('data') is not None:
+            return _PREFS_CACHE['data']
+    data = _prefs_read_file(path)
+    with _PREFS_LOCK:
+        _PREFS_CACHE['key'] = cache_key
+        _PREFS_CACHE['data'] = data
+    return data
+
+
+def _save_route_prefs(prefs: dict) -> dict:
+    """写路线偏好（优先走 ``route_prefs.save_prefs``，否则就地写 JSON）。"""
+    prefs = dict(prefs or {})
+    prefs.setdefault('version', 1)
+    if not isinstance(prefs.get('parts'), dict):
+        prefs['parts'] = {}
+    try:
+        from core.entity import route_prefs
+    except Exception:
+        route_prefs = None
+    if route_prefs is not None and callable(getattr(route_prefs, 'save_prefs', None)):
+        try:
+            saved = route_prefs.save_prefs(prefs)
+            if isinstance(saved, dict):
+                return saved
+        except Exception:
+            pass
+    path = _prefs_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise RuntimeError(f'无法写入路线偏好 {path}：{exc}') from exc
+    with _PREFS_LOCK:
+        _PREFS_CACHE['key'] = None
+        _PREFS_CACHE['data'] = None
+    return prefs
+
+
+def _normalize_direction(value) -> str:
+    """``auto`` / ``X`` / ``Y`` / ``Z`` / ``angle:<度>``（大小写不敏感）；非法返回空串。
+
+    ``angle`` 是绕 +Z 轴、从 +X 逆时针为正的角度（页面「手动输入角度」用），
+    例如 ``-27`` → ``angle:-27``。
+    """
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    if text.lower() == 'auto':
+        return 'auto'
+    upper = text.upper()
+    if upper in ('X', 'Y', 'Z'):
+        return upper
+    match = _ANGLE_RE.match(text)
+    if match:
+        return 'angle:%g' % float(match.group(1))
+    return ''
+
+
+def _normalize_model_pref(raw) -> dict:
+    if isinstance(raw, str):
+        raw = {'impl': raw}
+    raw = raw if isinstance(raw, dict) else {}
+    impl = str(raw.get('impl') or 'default').strip().lower()
+    if impl not in ('default',) + ROUTE_PREF_IMPLS:
+        impl = 'default'
+    return {
+        'impl': impl,
+        'direction': _normalize_direction(raw.get('direction')) or 'auto',
+    }
+
+
+def _normalize_part_pref(raw) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    models = {}
+    source = raw.get('models')
+    if isinstance(source, dict):
+        for key, value in source.items():
+            models[str(key)] = _normalize_model_pref(value)
+    return {
+        'direction': _normalize_direction(raw.get('direction')) or 'auto',
+        'models': models,
+    }
+
+
+def _part_pref(prefs, part) -> dict:
+    """该件的偏好；无记录 → ``{"direction":"auto","models":{}}``。"""
+    if not isinstance(prefs, dict):
+        prefs = _prefs_default()
+    try:
+        from core.entity import route_prefs
+        pref = route_prefs.get_part_pref(prefs, part)
+        if isinstance(pref, dict):
+            return _normalize_part_pref(pref)
+    except Exception:
+        pass
+    return _normalize_part_pref((prefs.get('parts') or {}).get(part))
+
+
+def _model_pref(prefs, part, key) -> dict:
+    """该件该模型的偏好；无记录 → ``{"impl":"default","direction":"auto"}``。"""
+    if not isinstance(prefs, dict):
+        prefs = _prefs_default()
+    try:
+        from core.entity import route_prefs
+        pref = route_prefs.get_model_pref(prefs, part, key)
+        if isinstance(pref, dict):
+            return _normalize_model_pref(pref)
+    except Exception:
+        pass
+    models = (prefs.get('parts') or {}).get(part)
+    raw = (models or {}).get('models') if isinstance(models, dict) else None
+    return _normalize_model_pref((raw or {}).get(key))
+
+
+def _resolve_impl(prefs, part, key) -> str:
+    """该「件 + 模型」在 c1 侧的实现：``"c1"`` 或 ``"121"``。"""
+    impl = _model_pref(prefs, part, key).get('impl') or 'default'
+    if impl in ROUTE_PREF_IMPLS:
+        return impl
+    try:
+        from core.entity import route_prefs
+        value = str(route_prefs.resolve_impl(prefs, part, key) or '').strip().lower()
+        if value in ROUTE_PREF_IMPLS:
+            return value
+    except Exception:
+        pass
+    contracts = _contracts()
+    try:
+        reference = bool(contracts.uses_reference_route(part, key, prefs))
+    except TypeError:
+        reference = bool(contracts.uses_reference_route(part, key))
+    return '121' if reference else 'c1'
+
+
+def _resolve_direction(prefs, part, key) -> str:
+    """该「件 + 模型」的分型方向：``auto`` / ``X`` / ``Y`` / ``Z``。"""
+    direction = _normalize_direction(_model_pref(prefs, part, key).get('direction'))
+    if direction and direction != 'auto':
+        return direction
+    try:
+        from core.entity import route_prefs
+        value = _normalize_direction(route_prefs.resolve_direction(prefs, part, key))
+        if value:
+            return value
+    except Exception:
+        pass
+    part_direction = _normalize_direction(_part_pref(prefs, part).get('direction'))
+    if part_direction and part_direction != 'auto':
+        return part_direction
+    return 'auto'
+
+
+def _end_treatment_for(part, key=None, prefs=None) -> str:
+    """端部口径：``121`` 保形（含参考件）→ ``v1``，其余 ``c1``。"""
+    contracts = _contracts()
+    pref = _load_route_prefs() if prefs is None else prefs
+    try:
+        return str(contracts.end_treatment_for(part, key, pref))
+    except TypeError:
+        pass
+    except Exception:
+        pass
+    try:
+        if _resolve_impl(pref, part, key or ROUTE_PREF_MODEL) == '121':
+            return 'v1'
+    except Exception:
+        pass
+    try:
+        return str(contracts.end_treatment_for(part, key))
+    except TypeError:
+        return str(contracts.end_treatment_for(part))
+
+
+def _set_model_pref(prefs, part, key, *, impl=None, direction=None) -> dict:
+    """就地写入一条模型偏好（``impl`` / ``direction`` 为 None 时保持原值）。"""
+    prefs = dict(prefs or _prefs_default())
+    prefs.setdefault('version', 1)
+    parts = prefs.get('parts')
+    if not isinstance(parts, dict):
+        parts = prefs['parts'] = {}
+    pref = parts.get(part)
+    if not isinstance(pref, dict):
+        pref = parts[part] = {'direction': 'auto', 'models': {}}
+    pref.setdefault('direction', 'auto')
+    models = pref.get('models')
+    if not isinstance(models, dict):
+        models = pref['models'] = {}
+    current = _normalize_model_pref(models.get(key))
+    if impl is not None:
+        current['impl'] = impl
+    if direction is not None:
+        current['direction'] = direction
+    models[key] = current
+    return prefs
+
+
+def _validate_route_prefs(prefs) -> str:
+    """校验 route_prefs 结构；返回错误文案（空串 = 合法）。"""
+    if prefs is None:
+        return ''
+    if not isinstance(prefs, dict):
+        return 'route_prefs 必须是 JSON 对象'
+    parts = prefs.get('parts')
+    if parts is None:
+        return ''
+    if not isinstance(parts, dict):
+        return 'route_prefs.parts 必须是对象'
+    for part, pref in parts.items():
+        if not isinstance(pref, dict):
+            return f'route_prefs.parts[{part}] 必须是对象'
+        direction = pref.get('direction')
+        if direction not in (None, '') and not _normalize_direction(direction):
+            return f'非法方向：{direction}（可选：auto / X / Y / Z / angle:<角度>）'
+        models = pref.get('models')
+        if models is None:
+            continue
+        if not isinstance(models, dict):
+            return f'route_prefs.parts[{part}].models 必须是对象'
+        for key, spec in models.items():
+            if isinstance(spec, str):
+                spec = {'impl': spec}
+            if not isinstance(spec, dict):
+                return f'route_prefs.parts[{part}].models[{key}] 必须是对象'
+            impl = spec.get('impl')
+            if impl not in (None, '', 'default'):
+                if str(impl).strip().lower() not in ROUTE_PREF_IMPLS:
+                    return f'非法实现：{impl}（可选：c1 / 121）'
+            direction = spec.get('direction')
+            if direction not in (None, ''):
+                if not _normalize_direction(direction):
+                    return f'非法方向：{direction}（可选：auto / X / Y / Z / angle:<角度>）'
+    return ''
+
+
+def _merge_route_prefs(base, override) -> dict:
+    """磁盘偏好为底、请求体覆盖（按件、按模型逐层合并）。"""
+    merged = {'version': 1, 'parts': {}}
+    for source in (base, override):
+        if not isinstance(source, dict):
+            continue
+        if source.get('version') and not override:
+            merged['version'] = source['version']
+        parts = source.get('parts')
+        if not isinstance(parts, dict):
+            continue
+        for part, pref in parts.items():
+            if not isinstance(pref, dict):
+                continue
+            target = merged['parts'].setdefault(str(part), {})
+            direction = _normalize_direction(pref.get('direction'))
+            if direction:
+                target['direction'] = direction
+            models = pref.get('models')
+            if not isinstance(models, dict):
+                continue
+            slot = target.setdefault('models', {})
+            for key, spec in models.items():
+                if isinstance(spec, str):
+                    spec = {'impl': spec}
+                if not isinstance(spec, dict):
+                    continue
+                current = dict(slot.get(str(key)) or {})
+                impl = str(spec.get('impl') or '').strip().lower()
+                if impl in ROUTE_PREF_IMPLS:
+                    current['impl'] = impl
+                direction = _normalize_direction(spec.get('direction'))
+                if direction:
+                    current['direction'] = direction
+                slot[str(key)] = current
+    return merged
+
+
+def _direction_vector(direction) -> list | None:
+    """偏好里的方向字符串 → 单位向量；``auto`` / 非法值返回 None。"""
+    try:
+        from core.entity import directions
+        vec = directions.parse_direction(direction)
+        if vec is None:
+            return None
+        return [round(float(c), 6) for c in vec]
+    except Exception:
+        return None
+
+
+def _direction_angle(vector) -> float | None:
+    """XY 平面角度（度，绕 +Z、从 +X 逆时针）；竖直 / 无效返回 None。"""
+    if not vector:
+        return None
+    try:
+        from core.entity import directions
+        return directions.angle_of_xy(vector)
+    except Exception:
+        return None
+
+
+def _prefs_payload(part, prefs=None) -> dict:
+    """GET/POST ``route-pref`` 的返回体（老字段不动，只新增）。"""
+    pref = _load_route_prefs() if prefs is None else prefs
+    models = {}
+    try:
+        contracts = _contracts()
+        keys = list(contracts.MODEL_KEYS)
+    except Exception:
+        keys = [ROUTE_PREF_MODEL]
+    for key in keys:
+        impl = _resolve_impl(pref, part, key)
+        models[key] = {
+            'impl': impl,
+            'direction': _resolve_direction(pref, part, key),
+            'end_treatment': _end_treatment_for(part, key, pref),
+        }
+    focus = _model_pref(pref, part, ROUTE_PREF_MODEL)
+    effective_impl = models.get(ROUTE_PREF_MODEL, {}).get('impl', 'c1')
+    effective_direction = _resolve_direction(pref, part, ROUTE_PREF_MODEL)
+    vector = _direction_vector(effective_direction)
+    payload = {
+        'success': True,
+        'ok': True,
+        'part': part,
+        'model': ROUTE_PREF_MODEL,
+        'impl': effective_impl,
+        'direction': effective_direction,
+        'direction_vector': vector,
+        'direction_angle_deg': _direction_angle(vector),
+        'impls': list(ROUTE_PREF_IMPLS),
+        'directions': list(ROUTE_PREF_DIRECTIONS),
+        'effective': {
+            'impl': effective_impl,
+            'end_treatment': _end_treatment_for(part, ROUTE_PREF_MODEL, pref),
+        },
+        'stored': focus,
+        'route_pref': _part_pref(pref, part),
+        'models': models,
+    }
+    return payload
+
+
 # ---------------------------------------------------------------- 契约数据
 
 
+def _part_source_files(src: Path):
+    """源目录里的 STEP：先顶层（builtin），再 ``uploads/`` 递归（upload）。
+
+    返回 ``[(path, source), ...]``；``source`` 为 ``"builtin"`` / ``"upload"``。
+    跳过以 ``_`` / ``.`` 开头的文件与目录（``_cache``、`_tmp` 等）。
+    """
+    found = []
+    try:
+        top = sorted(src.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        top = []
+    for file_path in top:
+        try:
+            if not file_path.is_file():
+                continue
+        except OSError:
+            continue
+        if file_path.name.startswith(('_', '.')):
+            continue
+        if file_path.suffix.lower() in _SOURCE_SUFFIXES:
+            found.append((file_path, 'builtin'))
+
+    uploads = src / _UPLOAD_SUBDIR
+    if uploads.is_dir():
+        try:
+            uploaded = sorted(uploads.rglob('*'), key=lambda p: str(p).lower())
+        except OSError:
+            uploaded = []
+        for file_path in uploaded:
+            try:
+                if not file_path.is_file():
+                    continue
+            except OSError:
+                continue
+            try:
+                rel_parts = file_path.relative_to(uploads).parts
+            except ValueError:
+                rel_parts = (file_path.name,)
+            if any(part.startswith(('_', '.')) for part in rel_parts):
+                continue
+            if file_path.suffix.lower() in _SOURCE_SUFFIXES:
+                found.append((file_path, 'upload'))
+    return found
+
+
 def _scan_parts():
-    """扫 SRC_PARTS_DIR，返回 (parts, src_dir)。同 stem 的 .stp/.step 只留一个。"""
+    """扫 SRC_PARTS_DIR（含 ``uploads/``），返回 (parts, src_dir)。
+
+    同件号只留一份：顶层（builtin）优先于上传件；``.stp`` / ``.step`` 同 stem 也只留一个。
+    """
     settings = _settings()
     src = Path(settings.SRC_PARTS_DIR)
     src_str = str(src)
@@ -136,15 +630,11 @@ def _scan_parts():
         return [], src_str
 
     contracts = _contracts()
-    files = sorted(
-        (p for p in src.iterdir() if p.is_file() and p.suffix.lower() in _SOURCE_SUFFIXES),
-        key=lambda p: p.name.lower(),
-    )
     parts = []
     seen = set()
-    for file_path in files:
+    for file_path, source in _part_source_files(src):
         name = file_path.stem
-        if name in seen:
+        if not name or name in seen:
             continue
         seen.add(name)
         parts.append({
@@ -153,8 +643,11 @@ def _scan_parts():
             'path': str(file_path),
             'size': _size_of(file_path),
             'mtime': _mtime_of(file_path),
-            'end_treatment': contracts.end_treatment_for(name),
+            'end_treatment': _end_treatment_for(name, ROUTE_PREF_MODEL),
             'reference': name in contracts.REFERENCE_PARTS,
+            'source': source,
+            'builtin': source == 'builtin',
+            'uploaded': source == 'upload',
         })
     return parts, src_str
 
@@ -250,6 +743,11 @@ def _new_job(parts, models, routes, force, ensure_design=False):
         'traceback': None,
         'current_part': None,
         'stop_requested': False,
+        'stop_mode': None,
+        'forced': False,
+        'killed': [],
+        'completed': False,
+        'route_prefs': None,
         'logs': [],
         'items': _build_items(parts, models, routes),
         'counts': None,
@@ -269,7 +767,13 @@ def _new_job(parts, models, routes, force, ensure_design=False):
 
 
 def _job_running(job) -> bool:
-    return job.get('status') in ('pending', 'running')
+    """任务还占着「当前任务」坑位：``pending`` / ``running`` / ``stopping``。
+
+    ``stopping`` 是 graceful 停止的中间态：几何还在收尾，必须继续占坑，
+    否则下一个任务会和正在收尾的 OCP 调用撞车。``force`` 会把状态直接改成
+    ``stopped``，立刻释放坑位（旧线程的异常/收尾不再影响坑位）。
+    """
+    return job.get('status') in ('pending', 'running', 'stopping')
 
 
 def _active_job_locked():
@@ -395,7 +899,7 @@ def _scan_part_artifacts(job, part):
 
 def _apply_result(item, result, out_root, part):
     status = str(result.get('status') or '').strip().lower()
-    if status not in ('ok', 'failed', 'skipped', 'running', 'pending'):
+    if status not in ('ok', 'failed', 'skipped', 'stopped', 'running', 'pending'):
         status = 'ok' if result.get('step') else 'failed'
     item['status'] = status
     step = result.get('step') or result.get('step_path')
@@ -426,7 +930,7 @@ def _counts(job):
             status = 'pending'
         counts[status] += 1
     counts['done'] = (
-        counts['ok'] + counts['failed'] + counts['skipped'] + counts['produced']
+        counts['ok'] + counts['failed'] + counts['skipped'] + counts['produced'] + counts['stopped']
     )
     return counts
 
@@ -442,7 +946,7 @@ def _collect_locked(job, *, final=False):
 
         for (key, route), file_path in produced.items():
             item = job['_index'].get((part, key, route))
-            if not item or item['status'] in ('ok', 'failed', 'skipped'):
+            if not item or item['status'] in ('ok', 'failed', 'skipped', 'stopped'):
                 continue
             if item['status'] in ('pending', 'running'):
                 item['status'] = 'produced'
@@ -574,9 +1078,19 @@ def _run_job(job_id: str):
     if not job:
         return
     with _JOBS_LOCK:
-        job['status'] = 'running'
         job['started'] = _now_iso()
         job['_started_ts'] = time.time()
+        if job.get('forced'):
+            # 还没开跑就被 force 掉了：不再碰 OCP，直接收尾
+            job['status'] = 'stopped'
+            job['_thread_done'] = True
+            job['finished'] = _now_iso()
+            job['_finished_ts'] = time.time()
+            return
+        if job['_stop_event'].is_set():
+            job['status'] = 'stopping'  # 已经收到 graceful 请求，别覆盖成 running
+        else:
+            job['status'] = 'running'
 
     def log(message):
         _append_log(job, message)
@@ -604,6 +1118,12 @@ def _run_job(job_id: str):
             'stop_requested': stop_event.is_set,
             'progress': lambda event: _record_progress(job, event),
         })
+        # 路线偏好：``/run`` 请求体覆盖磁盘配置，最终合并结果写在这里，
+        # orchestrator 若支持会据此改 c1 / 121 与分型方向。
+        route_prefs = job.get('route_prefs')
+        if route_prefs is None:
+            route_prefs = _load_route_prefs()
+        ctx.options['route_prefs'] = route_prefs
         # 有些实现倾向把停止信号挂在 ctx 上；契约字段不变，仅附加属性。
         try:
             setattr(ctx, 'stop_event', stop_event)
@@ -637,19 +1157,31 @@ def _run_job(job_id: str):
 
         stopped = stop_event.is_set()
         with _JOBS_LOCK:
-            job['status'] = 'stopped' if stopped else 'finished'
-        if stopped:
-            log('[stop] 任务已停止（协作式：已完成的单元保留）')
+            if job.get('forced'):
+                job['status'] = 'stopped'
+            else:
+                job['status'] = 'stopped' if stopped else 'finished'
+        if job.get('forced'):
+            log('[stop] 任务已被强制停止（子进程已终止）')
+        elif stopped:
+            log('[stop] 任务已停止（graceful：已完成的单元保留，未开始的跳过）')
         else:
             log('流水线执行结束')
     except BaseException as exc:  # 后台线程：任何异常都不能让状态永久 running
         with _JOBS_LOCK:
-            job['status'] = 'failed'
-            job['error'] = f'{type(exc).__name__}: {exc}'
-            job['traceback'] = traceback.format_exc(limit=20)
+            if job.get('forced'):
+                # force 之后被杀掉的子进程/中断异常属于预期收尾，不当失败上报
+                job['status'] = 'stopped'
+                job.setdefault('stop_note', f'收尾异常已忽略：{type(exc).__name__}: {exc}')
+            else:
+                job['status'] = 'failed'
+                job['error'] = f'{type(exc).__name__}: {exc}'
+                job['traceback'] = traceback.format_exc(limit=20)
         log(f'[error] {type(exc).__name__}: {exc}')
     finally:
         with _JOBS_LOCK:
+            job['_thread_done'] = True
+            job['completed'] = True
             job['_finished_ts'] = time.time()
             job['finished'] = _now_iso()
             if job['_started_ts']:
@@ -683,10 +1215,19 @@ def _job_summary(job):
         'default_routes': _default_routes_payload(),
         'current_part': job['current_part'],
         'stop_requested': job['stop_requested'],
+        'stop_mode': job.get('stop_mode'),
+        'forced': bool(job.get('forced')),
+        'killed': list(job.get('killed') or []),
+        'completed': bool(job.get('completed')),
+        'route_prefs': dict(job.get('route_prefs') or {}),
         'counts': counts,
         'progress_pct': job.get('progress_pct') or 0.0,
         'error': job['error'],
         'ensure_design': bool(job.get('ensure_design')),
+        'design_mode': 'auto' if job.get('ensure_design') else 'manual',
+        'design_note': (
+            '运行前自动补算缺失设计' if job.get('ensure_design')
+            else '不自动补算设计：设计由人工判断后导入数据库，流水线只输出推荐路线'),
         'designs': dict(job.get('designs') or {}),
     }
 
@@ -1000,6 +1541,14 @@ def _safe_name(text):
     return cleaned or 'part'
 
 
+def _first_existing(*paths):
+    """返回第一个存在的文件；都不存在时返回第一个（用于展示「未生成」）。"""
+    for path in paths:
+        if Path(path).is_file():
+            return Path(path)
+    return Path(paths[0]) if paths else Path('')
+
+
 def _file_entry(path, out_root, download_name=None):
     path = Path(path)
     exists = path.is_file()
@@ -1112,7 +1661,7 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
     try:
         settings = _settings()
         contracts = _contracts()
-        end_treatment = end_treatment or contracts.end_treatment_for(part)
+        end_treatment = end_treatment or _end_treatment_for(part, ROUTE_PREF_MODEL)
         out_root = Path(out_root or settings.OUT_ROOT)
         profile = _profile_for(part, end_treatment, out_root)
         length = float(profile.get('length_mm') or 0)
@@ -1134,12 +1683,34 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
                 l4 = float(row.get('value') or 0)
             except (TypeError, ValueError):
                 l4 = 0.0
+    if l4 <= 0:
+        # 没有已登记设计时从实测型线算直线段 L4（按 mtime 缓存）。
+        # recommend_pp_method 内部按「形线总长 − L4」判断，漏掉 L4 会把
+        # 631mm 的弯管误判成 ≥300mm 的长管。
+        try:
+            from core.entity import design_gen
+            l4 = float(design_gen.straight_length_for(part, out_root))
+        except Exception:  # noqa: BLE001
+            l4 = 0.0
+    line_length = max(0.0, length - l4)
 
-    rec = recommend_pp_method(length, max_d, min_d, l4) or {}
-    options = rec.get('all_options') or []
+    recommended_label = ''
+    if length <= 0 or max_d <= 0:
+        # 还没测量（或缓存缺失）时型线为空，算法只会把 0mm/0mm 算成「仅TP抽」。
+        # 这种推荐没有意义，宁可不给，等测量完成后再刷新。
+        rec = {}
+        options = []
+    else:
+        rec = recommend_pp_method(length, max_d, min_d, l4) or {}
+        options = rec.get('all_options') or []
     key_to_label = {item.get('method'): item.get('label') for item in options}
     feasibility = {item.get('label'): bool(item.get('feasible')) for item in options}
-    recommended_label = key_to_label.get(rec.get('recommended')) or rec.get('recommended') or ''
+    recommended_label = (
+        recommended_label
+        or key_to_label.get(rec.get('recommended'))
+        or rec.get('recommended')
+        or ''
+    )
     chosen = (design or {}).get('pp_method') or None
     methods = set(available_pp_methods())
 
@@ -1158,18 +1729,98 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
         groups.append({'id': group_id, 'title': title, 'subtitle': subtitle, 'items': items})
 
     return {
-        'line_length_mm': round(length, 3),
+        'line_length_mm': round(line_length, 3),
+        'centerline_length_mm': round(length, 3),
+        'l4_mm': round(l4, 3),
         'd_change_pct': round(float(rec.get('D_change') or 0), 3),
         'max_diameter_mm': round(max_d, 3),
         'min_diameter_mm': round(min_d, 3),
         'recommended_label': recommended_label,
-        'reason': rec.get('reason') or '',
+        'reason': rec.get('reason') or (
+            '' if recommended_label else '该件尚未测量（或测量缓存缺失），暂不推荐工艺路线'
+        ),
         'chosen': chosen,
         'chosen_is_recommended': bool(chosen and recommended_label and chosen == recommended_label),
         'groups': groups,
         'free_combo': ['普通抽', 'TP抽', 'Taper', '扩口'],
         'source': '按本件实测型线计算默认推荐（与「工艺参数优化」页同规则）',
     }
+
+
+def _c1_impl(part, key=ROUTE_PREF_MODEL, prefs=None):
+    """该「件 + 模型」在 c1 侧的实现标签：``121保形`` / ``自参考保形`` / ``C1外推``。
+
+    优先用 ``orchestrator.c1_impl``（A2 维护的判定，认识 ``prefs``）；不可用时按
+    121 规则兜底（参考件 2052 的外径形腔 = 121 保形）。
+    """
+    pref = _load_route_prefs() if prefs is None else prefs
+    try:
+        orchestrator = _import_orchestrator()
+        value = getattr(orchestrator, 'c1_impl', None)
+        if callable(value):
+            try:
+                return str(value(part, key, pref) or 'C1外推')
+            except TypeError:
+                legacy = str(value(part, key) or '')
+                if legacy:
+                    # 旧签名不认 prefs：仍然让显式 121 覆盖标签
+                    if _resolve_impl(pref, part, key) == '121':
+                        return '121保形'
+                    return legacy
+    except Exception:
+        pass
+    try:
+        if _resolve_impl(pref, part, key) == '121':
+            return '121保形'
+    except Exception:
+        pass
+    return 'C1外推'
+
+
+def _process_summary_for(part, measured, design, route_plan, out_root):
+    """``core.entity.process_summary.build_process_summary`` 的带缓存包装。
+
+    缓存键 = ``(measured mtime, size, design id)``；模块未就绪或生成失败时返回
+    ``(None, 错误文案)``，绝不把异常抛给接口。
+    """
+    try:
+        from core.entity import process_summary
+    except Exception as exc:  # noqa: BLE001 - A3 并行开发期可能还没落地
+        return None, f'process_summary 不可用：{type(exc).__name__}: {exc}'
+    try:
+        stat = Path(measured).stat()
+        measured_key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        measured_key = (None, None)
+    design_id = design.get('id') if isinstance(design, dict) else None
+    cache_key = (measured_key, design_id)
+    with _SUMMARY_CACHE_LOCK:
+        cached = _SUMMARY_CACHE.get(part)
+        if cached and cached[0] == cache_key:
+            return cached[1], None
+    try:
+        summary = process_summary.build_process_summary(
+            part=part,
+            measured_path=str(measured),
+            design=design,
+            route_plan=route_plan,
+            out_root=str(out_root),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f'process_summary 生成失败：{type(exc).__name__}: {exc}'
+    if not isinstance(summary, dict):
+        return None, 'process_summary 返回了非字典结果'
+    if not design:
+        # 没有登记设计时，摘要仍给推荐路线；「道次」明确留空并说明原因，
+        # 不再显示 0 / 空表让用户误以为已自动生成。
+        summary['design_missing'] = True
+        drawing = summary.get('drawing')
+        if isinstance(drawing, dict):
+            drawing['missing_design'] = True
+            drawing['note'] = _MISSING_DESIGN_NOTE
+    with _SUMMARY_CACHE_LOCK:
+        _SUMMARY_CACHE[part] = (cache_key, summary)
+    return summary, None
 
 
 def _part_flow(part, out_root=None):
@@ -1179,7 +1830,7 @@ def _part_flow(part, out_root=None):
     out_root = Path(out_root or settings.OUT_ROOT)
     parts, src_dir = _scan_parts()
     meta = next((p for p in parts if p['name'] == part), None)
-    end_treatment = meta['end_treatment'] if meta else contracts.end_treatment_for(part)
+    end_treatment = meta['end_treatment'] if meta else _end_treatment_for(part)
     out_dir = out_root / part
     if meta is None and not out_dir.is_dir():
         return None
@@ -1191,6 +1842,13 @@ def _part_flow(part, out_root=None):
         route_plan = _route_plan_for(part, design, end_treatment, out_root)
     except Exception as exc:  # noqa: BLE001
         route_plan = {'error': str(exc)}
+
+    prefs = _load_route_prefs()
+    try:
+        process_summary, process_summary_error = _process_summary_for(
+            part, measured, design, route_plan, out_root)
+    except Exception as exc:  # noqa: BLE001 - 汇总视图永不因摘要失败
+        process_summary, process_summary_error = None, f'{type(exc).__name__}: {exc}'
 
     models = []
     for model in contracts.MODELS:
@@ -1217,7 +1875,7 @@ def _part_flow(part, out_root=None):
                 volume_error_pct=item.get('volume_error_pct'),
                 seconds=item.get('seconds'),
             ))
-        reference_route = contracts.uses_reference_route(part, model.key)
+        reference_route = _resolve_impl(prefs, part, model.key) == '121'
         route_label = contracts.ROUTE_LABELS.get(default_route, default_route)
         if reference_route:
             route_label = '口径保形（c1 路线，参考件）'
@@ -1232,9 +1890,17 @@ def _part_flow(part, out_root=None):
             'slug': model.slug,
             'default_route': default_route,
             'route_label': route_label,
+            'impl': _resolve_impl(prefs, part, model.key),
+            'direction': _resolve_direction(prefs, part, model.key),
+            'c1_impl': _c1_impl(part, model.key, prefs),
             'params': params,
             'original': _file_entry(
-                out_dir / '00_models' / f'{model.slug}.stp', out_root, names['model']),
+                _first_existing(
+                    out_dir / '00_models' / f'{model.key}.stp',
+                    out_dir / '00_models' / f'{model.slug}.stp',
+                ),
+                out_root, names['model'],
+            ),
             'outputs': outputs,
         })
 
@@ -1244,7 +1910,8 @@ def _part_flow(part, out_root=None):
         'src_dir': src_dir,
         'out_root': str(out_root),
         'out_dir': str(out_dir),
-        'source': meta or {'name': part, 'file': f'{part}.stp', 'path': None},
+        'source': meta or {'name': part, 'file': f'{part}.stp', 'path': None,
+                           'source': 'unknown'},
         'end_treatment': end_treatment,
         'reference': part in contracts.REFERENCE_PARTS,
         'measured': _file_entry(measured, out_root, f'{_safe_name(part)}_测量.json'),
@@ -1261,11 +1928,24 @@ def _part_flow(part, out_root=None):
             if design
             else {
                 'state': 'missing',
-                'message': '未登记工艺设计；可点「补算上游设计」按推荐路线自动生成（不可行时会提示）',
+                'message': ('未登记工艺设计；设计请人工判断后导入数据库'
+                            '（流水线只给推荐路线，不再自动补算）'),
             }
         ),
         'route_plan': route_plan,
         'route_steps': _route_steps(part, meta, end_treatment, design),
+        'route_pref': _part_pref(prefs, part),
+        'route_pref_effective': {
+            'model': ROUTE_PREF_MODEL,
+            'impl': _resolve_impl(prefs, part, ROUTE_PREF_MODEL),
+            'direction': _resolve_direction(prefs, part, ROUTE_PREF_MODEL),
+            'end_treatment': _end_treatment_for(part, ROUTE_PREF_MODEL, prefs),
+            'impls': list(ROUTE_PREF_IMPLS),
+            'directions': list(ROUTE_PREF_DIRECTIONS),
+        },
+        'c1_impl': _c1_impl(part, ROUTE_PREF_MODEL, prefs),
+        'process_summary': process_summary,
+        'process_summary_error': process_summary_error,
         'models': models,
         'report': _file_entry(report_path, out_root, f'{_safe_name(part)}_报告.json'),
         'summary': _file_entry(
@@ -1320,6 +2000,7 @@ def entity_parts():
 
 
 @entity_bp.route('/parts/<part>', methods=['GET'])
+@entity_bp.route('/parts/<part>/flow', methods=['GET'])
 def entity_part_flow(part):
     """单件全流程：默认参数、5 类模型的默认路线、可下载产物。"""
     part = (part or '').strip()
@@ -1336,6 +2017,558 @@ def entity_part_flow(part):
     if payload is None:
         return _error(f'管件不存在：{part}', 404)
     return jsonify(payload)
+
+
+# ---------------------------------------------------------------- 路由：路线偏好
+
+
+@entity_bp.route('/parts/<part>/route-pref', methods=['GET'])
+def entity_part_route_pref(part):
+    """该件外径形腔的 c1 / 121 与分型方向偏好（``model`` 查询参数可选）。"""
+    part = (part or '').strip()
+    if not part:
+        return _error('缺少管件名称', 404)
+    try:
+        contracts = _contracts()
+        prefs = _load_route_prefs()
+    except Exception as exc:  # noqa: BLE001
+        return _error(f'读取路线偏好失败：{type(exc).__name__}: {exc}', 500)
+    model = str(request.args.get('model') or ROUTE_PREF_MODEL).strip()
+    if model not in contracts.MODEL_KEYS:
+        return _error(f'未知模型：{model}（可选：{", ".join(contracts.MODEL_KEYS)}）')
+    payload = _prefs_payload(part, prefs)
+    payload['model'] = model
+    payload['impl'] = _resolve_impl(prefs, part, model)
+    payload['direction'] = _resolve_direction(prefs, part, model)
+    payload['effective'] = {
+        'impl': payload['impl'],
+        'end_treatment': _end_treatment_for(part, model, prefs),
+    }
+    payload['stored'] = _model_pref(prefs, part, model)
+    return jsonify(payload)
+
+
+@entity_bp.route('/parts/<part>/route-pref', methods=['POST'])
+def entity_part_route_pref_set(part):
+    """写一条偏好：``{"model": "成型_外径形腔", "impl": "121", "direction": "auto"}``。"""
+    part = (part or '').strip()
+    if not part:
+        return _error('缺少管件名称', 404)
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return _error('请求体必须是 JSON 对象：{"model": ..., "impl": ..., "direction": ...}')
+    try:
+        contracts = _contracts()
+    except Exception as exc:  # noqa: BLE001
+        return _error(f'实体化模块不可用：{exc}', 500)
+
+    model = str(data.get('model') or ROUTE_PREF_MODEL).strip()
+    if model not in contracts.MODEL_KEYS:
+        return _error(f'未知模型：{model}（可选：{", ".join(contracts.MODEL_KEYS)}）')
+
+    impl = None
+    raw_impl = data.get('impl')
+    if raw_impl is not None and str(raw_impl).strip():
+        impl = str(raw_impl).strip().lower()
+        if impl not in ROUTE_PREF_IMPLS:
+            return _error(f'非法实现：{raw_impl}（可选：c1 / 121）')
+
+    direction = None
+    raw_direction = data.get('direction')
+    if raw_direction is not None and str(raw_direction).strip():
+        direction = _normalize_direction(raw_direction)
+        if not direction:
+            return _error(f'非法方向：{raw_direction}（可选：auto / X / Y / Z / angle:<角度>）')
+
+    if impl is None and direction is None:
+        return _error('至少需要 impl 或 direction 之一')
+
+    try:
+        prefs = _load_route_prefs()
+        prefs = _set_model_pref(prefs, part, model, impl=impl, direction=direction)
+        saved = _save_route_prefs(prefs)
+    except Exception as exc:  # noqa: BLE001
+        return _error(f'保存路线偏好失败：{type(exc).__name__}: {exc}', 500)
+    if not isinstance(saved, dict) or not isinstance(saved.get('parts'), dict):
+        saved = prefs
+
+    payload = _prefs_payload(part, saved)
+    payload['model'] = model
+    payload['impl'] = _resolve_impl(saved, part, model)
+    payload['direction'] = _resolve_direction(saved, part, model)
+    payload['effective'] = {
+        'impl': payload['impl'],
+        'end_treatment': _end_treatment_for(part, model, saved),
+    }
+    payload['stored'] = _model_pref(saved, part, model)
+
+    plan = None
+    plan_error = None
+    try:
+        settings = _settings()
+        design = _design_for(part)
+        end_treatment = _end_treatment_for(part, model, saved)
+        plan = _route_plan_for(part, design, end_treatment, Path(settings.OUT_ROOT))
+    except Exception as exc:  # noqa: BLE001 - 计划只是附带信息
+        plan_error = f'{type(exc).__name__}: {exc}'
+    payload['plan'] = plan
+    if plan_error:
+        payload['plan_error'] = plan_error
+    return jsonify(payload)
+
+
+# ---------------------------------------------------------------- 路由：上传
+
+_UPLOAD_ACTIVE_STATUSES = ('queued', 'measuring', 'saving')
+
+
+def _upload_parallel() -> int:
+    """上传测量并行数（``GTAPP_UPLOAD_PARALLEL``，默认 2，夹在 1..8）。"""
+    raw = os.environ.get(_UPLOAD_PARALLEL_ENV, '').strip()
+    try:
+        value = int(raw) if raw else _UPLOAD_PARALLEL_DEFAULT
+    except ValueError:
+        value = _UPLOAD_PARALLEL_DEFAULT
+    return max(1, min(value, _UPLOAD_PARALLEL_MAX))
+
+
+def _upload_executor() -> ThreadPoolExecutor:
+    """按当前并行度取（或创建）线程池；测量本身仍在子进程里跑。"""
+    workers = _upload_parallel()
+    with _UPLOAD_EXECUTOR_LOCK:
+        executor = _UPLOAD_EXECUTORS.get(workers)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix='entity-upload')
+            _UPLOAD_EXECUTORS[workers] = executor
+        return executor
+
+
+def _uploads_busy():
+    """有上传任务在排队/测量/入库时返回一句描述，否则 ``None``。
+
+    上传测量跑在独立子进程里，流水线也跑在子进程里；两边同时进 OCP 会互相
+    踩内存，所以 /run 在上传任务活跃期间直接拒绝。
+    """
+    with _UPLOAD_TASKS_LOCK:
+        for task in _UPLOAD_TASKS.values():
+            if task.get('status') in _UPLOAD_ACTIVE_STATUSES:
+                return (f"上传任务 {task.get('part') or task.get('task_id')}"
+                        f"（{task.get('status')}）正在进行")
+    return None
+
+
+_UPLOAD_PROGRESS_RE = re.compile(r'(\d{1,3})\s*%')
+
+
+def _uploads_dir() -> Path:
+    return Path(_settings().SRC_PARTS_DIR) / _UPLOAD_SUBDIR
+
+
+def _unique_upload_path(directory: Path, filename: str) -> Path:
+    """同名文件加 ``_2`` / ``_3`` … 后缀（不覆盖已有件）。"""
+    stem = Path(filename).stem or 'upload'
+    suffix = Path(filename).suffix or '.stp'
+    candidate = directory / f'{stem}{suffix}'
+    if not candidate.exists():
+        return candidate
+    for index in range(2, 1000):
+        candidate = directory / f'{stem}_{index}{suffix}'
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError('同名上传文件过多（已到 _999），请先清理 uploads/ 目录')
+
+
+def _upload_task_summary(task) -> dict:
+    return {
+        'task_id': task.get('task_id'),
+        'part': task.get('part'),
+        'file': task.get('file'),
+        'status': task.get('status'),
+        'phase': task.get('phase'),
+        'progress': task.get('progress') or 0.0,
+        'message': task.get('message') or '',
+        'created_at': task.get('created_at'),
+        'updated_at': task.get('updated_at'),
+        'error': task.get('error'),
+        'warning': task.get('warning'),
+        'tube_id': task.get('tube_id'),
+        'end_treatment': task.get('end_treatment'),
+        'seconds': task.get('seconds'),
+    }
+
+
+def _upload_set(task, **fields):
+    """更新上传任务并留一条时间戳（消息进 logs，最多 200 行）。"""
+    with _UPLOAD_TASKS_LOCK:
+        message = fields.get('message')
+        for key, value in fields.items():
+            if value is not None:
+                task[key] = value
+        task['updated_at'] = _now_iso()
+        if message:
+            logs = task.setdefault('logs', [])
+            logs.append(f'{task["updated_at"]} {message}')
+            if len(logs) > 200:
+                del logs[:-200]
+
+
+def _prune_uploads_locked():
+    if len(_UPLOAD_TASKS) <= _MAX_UPLOAD_TASKS:
+        return
+    ordered = sorted(_UPLOAD_TASKS.values(), key=lambda t: t.get('created_at') or '')
+    for task in ordered:
+        if len(_UPLOAD_TASKS) <= _MAX_UPLOAD_TASKS:
+            break
+        if task.get('status') in _UPLOAD_ACTIVE_STATUSES:
+            continue
+        _UPLOAD_TASKS.pop(task.get('task_id'), None)
+
+
+def _upload_db_payload(analysis: dict) -> dict:
+    """把测量 analysis 组装成 ``save_full_analysis`` 要的 payload。"""
+    data = dict(analysis or {})
+    sections = data.get('sections_full')
+    data['sections_full'] = sections if isinstance(sections, list) else []
+    try:
+        centerline_length = float(data.get('center_line_length') or 0.0)
+    except (TypeError, ValueError):
+        centerline_length = 0.0
+    data['center_line_length'] = centerline_length
+    try:
+        data['actual_z_length'] = float(data.get('actual_z_length') or centerline_length)
+    except (TypeError, ValueError):
+        data['actual_z_length'] = centerline_length
+    try:
+        data['volume'] = float(data.get('volume') or 0.0)
+    except (TypeError, ValueError):
+        data['volume'] = 0.0
+    segments = data.get('segments')
+    data['segments'] = segments if isinstance(segments, dict) else {}
+    data['algorithm'] = str(data.get('algorithm') or 'A')
+    data.setdefault('source_format', 'stp')
+    return data
+
+
+def _upload_save_to_library(task, analysis):
+    """把测量结果写进 ``tube_analysis``（失败不致命 → ``(None, warning)``）。"""
+    try:
+        import hashlib
+        import shutil
+        from config import PP_TUBE_DB, PP_TUBE_SAVED_DIR
+        from core.pp.thickness_db import save_full_analysis
+    except Exception as exc:  # noqa: BLE001
+        return None, f'入库模块不可用：{type(exc).__name__}: {exc}'
+
+    source = Path(task['path'])
+    saved_path = str(source)
+    try:
+        saved_dir = Path(PP_TUBE_SAVED_DIR)
+        saved_dir.mkdir(parents=True, exist_ok=True)
+        target = saved_dir / f'{uuid.uuid4().hex[:8]}_{_safe_name(source.name)}'
+        shutil.copy2(source, target)
+        saved_path = str(target)
+    except Exception:  # noqa: BLE001 - 复制失败就直接指向上传文件
+        saved_path = str(source)
+
+    file_hash = ''
+    try:
+        digest = hashlib.sha256()
+        with open(saved_path, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 16), b''):
+                digest.update(chunk)
+        file_hash = digest.hexdigest()
+    except Exception:  # noqa: BLE001
+        file_hash = ''
+
+    payload = _upload_db_payload(analysis)
+    try:
+        tube_id, error = save_full_analysis(
+            file_name=task.get('file') or source.name,
+            display_name=task['part'],
+            source_file_path=saved_path,
+            source_file_type=(source.suffix.lstrip('.') or 'stp').lower(),
+            file_hash=file_hash,
+            payload=payload,
+            db_path=PP_TUBE_DB,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f'入库异常：{type(exc).__name__}: {exc}'
+    if tube_id is None or int(tube_id) < 0:
+        return None, f'入库失败：{error or "未知错误"}'
+    return int(tube_id), None
+
+
+def _upload_worker(task_id: str):
+    """线程池任务：排队 → 子进程测量（measure_only）→ 解析 → 入库。
+
+    测量走 ``prepare_proc.run_prepare(measure_only=True)``：每个任务一个子进程，
+    线程池只控制并发数，OCP 不会在线程间共享。异常按「测量 / 结果读取 /
+    入库」分别落到 ``task['error']``，前端可以直接展示。
+    """
+    task = _UPLOAD_TASKS.get(task_id)
+    if not task:
+        return
+    started = time.time()
+
+    def log(message):
+        text = str(message or '').strip()
+        if not text:
+            return
+        progress = None
+        match = _UPLOAD_PROGRESS_RE.search(text)
+        if match:
+            pct = max(0, min(100, int(match.group(1))))
+            progress = round(5 + pct * 0.83, 1)
+        _upload_set(task, message=text[:500], progress=progress)
+
+    try:
+        settings = _settings()
+        out_root = Path(settings.OUT_ROOT)
+        end_treatment = task.get('end_treatment') or _end_treatment_for(task['part'])
+        task['end_treatment'] = end_treatment
+        cache_path = Path(settings.measured_path(task['part'], end_treatment, out_root))
+        task['cache_path'] = str(cache_path)
+
+        # 1) 排队：等当前流水线任务结束（流水线子进程同样吃 OCP）
+        deadline = time.time() + _UPLOAD_WAIT_LIMIT
+        announced = False
+        while True:
+            with _JOBS_LOCK:
+                active = _active_job_locked()
+                active_id = active['id'] if active else None
+            if not active_id:
+                break
+            if time.time() > deadline:
+                raise TimeoutError(
+                    f'等待任务 {active_id} 结束超时（{_UPLOAD_WAIT_LIMIT:.0f} s）')
+            if not announced:
+                _upload_set(
+                    task, status='queued', phase='queued', progress=2.0,
+                    message=f'排队中：等待当前任务 {active_id} 结束…')
+                announced = True
+            time.sleep(_UPLOAD_POLL_SECONDS)
+        if task.get('cancelled'):
+            raise RuntimeError('上传任务已取消')
+
+        # 2) 子进程测量（measure_only：只测量，不导出 5 类模型）
+        _upload_set(task, status='measuring', phase='measuring', progress=5.0,
+                    message=f'开始测量截面（端部口径 {end_treatment}）…')
+        from core.entity import prepare_proc
+        try:
+            result = prepare_proc.run_prepare(
+                part=task['part'],
+                step=task['path'],
+                end_treatment=end_treatment,
+                out_root=str(out_root),
+                measure_only=True,
+                log=log,
+            )
+        except prepare_proc.PrepareCancelled as exc:
+            raise RuntimeError(f'测量已取消：{exc}') from None
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f'测量失败：{type(exc).__name__}: {exc}') from exc
+
+        measured_path = Path((result or {}).get('measured_path') or cache_path)
+        task['cache_path'] = str(measured_path)
+        try:
+            analysis = json.loads(measured_path.read_text(encoding='utf-8'))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f'测量结果读取失败：{type(exc).__name__}: {exc}') from exc
+        if not isinstance(analysis, dict):
+            raise RuntimeError('测量结果不是 JSON 对象')
+        if analysis.get('error'):
+            raise RuntimeError(f'测量失败：{analysis.get("error")}')
+        cached = bool((result or {}).get('cached'))
+        _upload_set(
+            task, status='saving', phase='saving', progress=88.0,
+            message=('测量缓存命中' if cached else '测量完成') + '，准备入库…')
+
+        # 3) 入库（失败不致命：任务仍算 done，带 warning）；SQLite 写入串行
+        try:
+            with _UPLOAD_DB_LOCK:
+                tube_id, warning = _upload_save_to_library(task, analysis)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f'入库异常：{type(exc).__name__}: {exc}') from exc
+        seconds = round(time.time() - started, 1)
+        if warning:
+            _upload_set(
+                task, status='done', phase='done', progress=100.0, tube_id=tube_id,
+                warning=warning, seconds=seconds, cached=cached,
+                message=('复用测量缓存' if cached else '测量完成') + f'，但入库失败：{warning}')
+        else:
+            _upload_set(
+                task, status='done', phase='done', progress=100.0, tube_id=tube_id,
+                warning=None, seconds=seconds, cached=cached,
+                message=f"完成：{'复用已有测量缓存' if cached else '已测量'}并入库（tube_id={tube_id}，{seconds} s）")
+    except Exception as exc:  # noqa: BLE001 - 后台任务不能把异常抛给 Flask
+        seconds = round(time.time() - started, 1)
+        _upload_set(
+            task, status='error', phase='error', seconds=seconds,
+            error=f'{type(exc).__name__}: {exc}',
+            message=f'失败：{type(exc).__name__}: {exc}')
+
+
+def _create_upload_task(file_storage, uploads: Path) -> dict:
+    """保存单个上传文件并登记任务（不负责调度）。
+
+    返回 ``{"task": task, "size": int}``；后缀/空文件抛 ``ValueError``，
+    保存失败抛 ``RuntimeError``，文案可直接展示给用户。
+    """
+    raw_name = Path(str(file_storage.filename or '').replace('\\', '/')).name
+    suffix = Path(raw_name).suffix.lower()
+    if suffix not in _SOURCE_SUFFIXES:
+        raise ValueError(f'只支持 .stp / .step 文件（收到：{raw_name or "空文件名"}）')
+
+    safe_stem = _safe_name(Path(raw_name).stem) or 'upload'
+    try:
+        uploads.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f'无法创建上传目录：{type(exc).__name__}: {exc}') from exc
+    target = _unique_upload_path(uploads, f'{safe_stem}{suffix}')
+    try:
+        file_storage.save(str(target))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f'保存上传文件失败：{type(exc).__name__}: {exc}') from exc
+    try:
+        size = target.stat().st_size
+    except OSError:
+        size = 0
+    if not size:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise ValueError('上传文件为空或保存失败')
+
+    part = target.stem
+    end_treatment = _end_treatment_for(part, ROUTE_PREF_MODEL)
+    task_id = f'up_{uuid.uuid4().hex[:12]}'
+    task = {
+        'task_id': task_id,
+        'part': part,
+        'file': target.name,
+        'path': str(target),
+        'status': 'queued',
+        'phase': 'queued',
+        'progress': 2.0,
+        'message': '排队中：等待测量线程…',
+        'created_at': _now_iso(),
+        'updated_at': _now_iso(),
+        'error': None,
+        'warning': None,
+        'tube_id': None,
+        'end_treatment': end_treatment,
+        'seconds': None,
+        'cancelled': False,
+        'out_root': str(_settings().OUT_ROOT),
+        'cache_path': str(_settings().measured_path(part, end_treatment)),
+        'logs': [],
+    }
+    with _UPLOAD_TASKS_LOCK:
+        _UPLOAD_TASKS[task_id] = task
+        _prune_uploads_locked()
+    return {'task': task, 'size': size}
+
+
+@entity_bp.route('/upload', methods=['POST'])
+def entity_upload():
+    """上传一个或多个 ``.stp`` / ``.step`` → 落 ``SRC_PARTS_DIR/uploads/`` → 并行测量。
+
+    multipart 字段名 ``files``（可重复）；为兼容旧前端仍接受单文件字段 ``file``。
+    每个文件独立 task，立即返回 task 列表；测量走子进程线程池（默认 2 路）。
+    """
+    candidates = []
+    seen = set()
+    for storage in list(request.files.getlist('files')) + list(request.files.getlist('file')):
+        if storage is None or not str(storage.filename or '').strip():
+            continue
+        key = id(storage)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(storage)
+    if not candidates:
+        return _error('缺少上传文件（multipart 字段名 files，兼容 file）')
+
+    uploads = _uploads_dir()
+    entries, errors = [], []
+    for storage in candidates:
+        try:
+            entries.append(_create_upload_task(storage, uploads))
+        except Exception as exc:  # noqa: BLE001 - 单个文件失败不拖累其它文件
+            errors.append({
+                'file': Path(str(storage.filename or '').replace('\\', '/')).name,
+                'error': str(exc) or f'{type(exc).__name__}',
+            })
+    if not entries:
+        detail = '；'.join(f"{item['file']}：{item['error']}" for item in errors)
+        return _error(f'上传失败：{detail or "没有可用文件"}', 400)
+
+    executor = _upload_executor()
+    for entry in entries:
+        task = entry['task']
+        task['_future'] = executor.submit(_upload_worker, task['task_id'])
+
+    parallel = _upload_parallel()
+    tasks = [entry['task'] for entry in entries]
+    first = tasks[0]
+    response = {
+        'success': True,
+        'ok': True,
+        'task_id': first['task_id'],
+        'part': first['part'],
+        'status': first['status'],
+        'file': first['file'],
+        'size': entries[0]['size'],
+        'end_treatment': first['end_treatment'],
+        'task': _upload_task_summary(first),
+        'tasks': [_upload_task_summary(task) for task in tasks],
+        'count': len(tasks),
+        'errors': errors,
+        'parallel': parallel,
+        'message': (f'已接收 {len(tasks)} 个文件，后台并行测量'
+                    f'（最多 {parallel} 路）'),
+    }
+    return jsonify(response)
+
+
+@entity_bp.route('/uploads', methods=['GET'])
+def entity_uploads():
+    limit = request.args.get('limit', type=int) or _MAX_UPLOAD_TASKS
+    limit = max(1, min(limit, _MAX_UPLOAD_TASKS))
+    with _UPLOAD_TASKS_LOCK:
+        tasks = sorted(
+            _UPLOAD_TASKS.values(),
+            key=lambda t: (t.get('created_at') or '', t.get('task_id') or ''),
+            reverse=True,
+        )
+        active = sum(
+            1 for task in tasks if task.get('status') in _UPLOAD_ACTIVE_STATUSES)
+        items = [_upload_task_summary(task) for task in tasks[:limit]]
+    return jsonify({
+        'success': True,
+        'tasks': items,
+        'count': len(items),
+        'active': active,
+        'parallel': _upload_parallel(),
+        'uploads_dir': str(_uploads_dir()),
+    })
+
+
+@entity_bp.route('/uploads/<task_id>', methods=['GET'])
+def entity_upload_task(task_id):
+    with _UPLOAD_TASKS_LOCK:
+        task = _UPLOAD_TASKS.get(str(task_id or '').strip())
+        if not task:
+            return _error(f'上传任务不存在：{task_id}', 404)
+        payload = _upload_task_summary(task)
+        payload['logs'] = list(task.get('logs') or [])[-50:]
+        payload['cache_path'] = task.get('cache_path')
+    return jsonify({'success': True, **payload, 'task': payload})
 
 
 @entity_bp.route('/parts/<part>/profile', methods=['GET'])
@@ -1487,6 +2720,19 @@ def entity_run():
         if unknown_routes:
             return _error(f'未知路线：{", ".join(unknown_routes)}（可选：{", ".join(all_routes)}）')
 
+    # 路线偏好：请求体（可选）覆盖磁盘配置，合并后透传给 orchestrator。
+    raw_prefs = data.get('route_prefs')
+    prefs_error = _validate_route_prefs(raw_prefs)
+    if prefs_error:
+        return _error(prefs_error, 400)
+    try:
+        merged_prefs = _merge_route_prefs(_load_route_prefs(), raw_prefs)
+    except Exception as exc:  # noqa: BLE001 - 偏好文件坏了不该挡住跑批
+        merged_prefs = _merge_route_prefs(_prefs_default(), raw_prefs)
+        raw_prefs_error = f'{type(exc).__name__}: {exc}'
+    else:
+        raw_prefs_error = None
+
     if not _orchestrator_path().is_file():
         return _error(
             'orchestrator 尚未就绪：core/entity/orchestrator.py 不存在（S7 并行开发中）', 503)
@@ -1499,12 +2745,17 @@ def entity_run():
         return _error('orchestrator 未提供 run(ctx) 或 run_part(ctx, part)', 503)
 
     force = bool(data.get('force'))
-    ensure_design = bool(data.get('ensure_design', True))
+    # 默认不补算设计：设计由人工判断后导入数据库，流水线只输出推荐工艺路线。
+    ensure_design = bool(data.get('ensure_design', False))
+    busy_upload = _uploads_busy()
+    if busy_upload:
+        return _error(f'{busy_upload}，请等上传测量完成后再启动流水线（避免 OCP 并发）', 409)
     with _JOBS_LOCK:
         active = _active_job_locked()
         if active:
             return _error(f'已有流水线任务在运行（{active["id"]}），请先停止或等待完成', 409)
         job = _new_job(selected_parts, selected_models, selected_routes, force, ensure_design)
+        job['route_prefs'] = merged_prefs
         _JOBS[job['id']] = job
         _prune_jobs_locked()
 
@@ -1522,23 +2773,55 @@ def entity_run():
                      f'{len(selected_models)} 模型 × '
                      f'{"默认路线（外径形腔 c1 / 其余 pipe）" if not selected_routes else ",".join(selected_routes)}'
                      f' = {cells} 格（force={force}，补算上游设计={ensure_design}）')
+    if not ensure_design:
+        _append_log(
+            job, '设计：不自动补算缺失设计；设计请人工判断后导入数据库，'
+                 '本任务只输出推荐工艺路线')
+    if merged_prefs.get('parts'):
+        selected_impls = [
+            f'{part}:{_resolve_impl(merged_prefs, part, ROUTE_PREF_MODEL)}'
+            for part in selected_parts
+            if _resolve_impl(merged_prefs, part, ROUTE_PREF_MODEL) == '121'
+        ]
+        if selected_impls:
+            _append_log(job, f'[prefs] 121 保形：{", ".join(selected_impls)}')
+        else:
+            _append_log(job, '[prefs] 无 121 保形覆盖（全部按默认 c1 / pipe）')
+    if raw_prefs_error:
+        _append_log(job, f'[prefs] 读取磁盘偏好失败，已只用请求体：{raw_prefs_error}')
     with _JOBS_LOCK:
         payload = _job_summary(job)
     return jsonify({'success': True, 'job_id': job['id'], 'job': payload})
 
 
-@entity_bp.route('/stop', methods=['POST'])
-def entity_stop():
-    with _JOBS_LOCK:
-        active = _active_job_locked()
-        if not active:
-            return _error('当前没有运行中的流水线任务', 409)
-        job_id = active['id']
-        active['stop_requested'] = True
-        active['_stop_event'].set()
-        _append_log(active, '[stop] 已置停止标志：orchestrator 会在当前单元结束后的安全检查点退出')
+def _terminate_all_procs():
+    """终止 ``proc_control`` 登记的子进程（A1 未就绪时返回空列表 + 提示）。
 
-    # 尽量通知 orchestrator 自己的停止钩子（有就调，没有/签名不符就忽略）。
+    返回 ``(killed_labels, note)``；``note`` 为 None 表示没有可报告的异常。
+    """
+    try:
+        from core.entity import proc_control
+    except Exception as exc:  # noqa: BLE001 - 并行开发期该模块可能还不存在
+        return [], f'proc_control 不可用（{type(exc).__name__}），未终止子进程'
+    try:
+        killed = proc_control.terminate_all()
+        # A1 的 terminate_all 只处理调用瞬间的快照；worker 可能恰好在快照之后
+        # 才登记。再扫一次，避免强制停止后仍留一个测量子进程。
+        time.sleep(0.3)
+        second = proc_control.terminate_all()
+        merged = list(killed or []) + [
+            label for label in (second or []) if label not in (killed or [])
+        ]
+        killed = merged
+    except Exception as exc:  # noqa: BLE001
+        return [], f'终止子进程失败：{type(exc).__name__}: {exc}'
+    if killed is None:
+        return [], None
+    return [str(label) for label in killed], None
+
+
+def _notify_stop_hooks():
+    """尽力通知 orchestrator 自己的停止钩子（有就调，没有/签名不符就忽略）。"""
     try:
         orchestrator = _import_orchestrator()
         for name in ('request_stop', 'request_cancel', 'cancel', 'stop'):
@@ -1553,12 +2836,75 @@ def entity_stop():
     except Exception:
         pass
 
-    return jsonify({
+
+@entity_bp.route('/stop', methods=['POST'])
+def entity_stop():
+    """两档停止。
+
+    * ``{"mode": "graceful"}``（默认）：置 ``stop_event``，状态 → ``stopping``，
+      当前「件 × 模型 × 路线」单元跑完后的安全检查点退出；已完成的单元保留。
+    * ``{"mode": "force"}``：再调 ``proc_control.terminate_all()`` 杀掉登记的
+      OCP / FreeCAD 子进程，状态立即 → ``stopped``（立刻释放当前任务坑位），
+      返回被终止的进程标签 ``killed``。
+    """
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return _error('请求体必须是 JSON 对象：{"mode": "graceful" | "force"}')
+    mode = str(data.get('mode') or 'graceful').strip().lower()
+    if mode not in ('graceful', 'force'):
+        return _error(f'未知停止模式：{mode}（可选：graceful / force）')
+
+    killed, note = [], None
+    with _JOBS_LOCK:
+        active = _active_job_locked()
+        if not active:
+            return _error('当前没有运行中的流水线任务', 409)
+        job_id = active['id']
+        active['stop_requested'] = True
+        active['_stop_event'].set()
+        active['stop_mode'] = mode
+        if mode == 'force':
+            # 立刻让出坑位：旧线程即使还在收尾，也不能让 /run 永久 409
+            active['forced'] = True
+            active['status'] = 'stopped'
+            _append_log(active, '[stop] force：已置停止标志并释放任务坑位，正在终止子进程…')
+        else:
+            if active['status'] in ('pending', 'running'):
+                active['status'] = 'stopping'
+            _append_log(active, '[stop] graceful：已置停止标志，'
+                                'orchestrator 会在当前单元结束后的安全检查点退出')
+
+    if mode == 'force':
+        killed, note = _terminate_all_procs()
+        with _JOBS_LOCK:
+            active['killed'] = list(killed)
+            if note:
+                active['kill_note'] = note
+            _append_log(active, f'[stop] force：已终止 {len(killed)} 个子进程'
+                                + (f'（{", ".join(killed)}）' if killed else '')
+                                + (f'；{note}' if note else ''))
+
+    _notify_stop_hooks()
+
+    payload = {
         'success': True,
+        'ok': True,
+        'mode': mode,
         'job_id': job_id,
-        'message': '已请求停止：orchestrator 会在当前「件 × 模型 × 路线」单元结束后的安全检查点退出，'
-                   '已完成的单元保留；几何调用本身不可中断（单件测量最长约 6 分钟）。',
-    })
+        'status': 'stopped' if mode == 'force' else 'stopping',
+    }
+    if mode == 'force':
+        payload['killed'] = list(killed)
+        if note:
+            payload['note'] = note
+        payload['message'] = (f'已强制停止：终止 {len(killed)} 个子进程'
+                              f'{"" if killed else "（无可终止的登记进程）"}，任务状态已置 stopped。')
+    else:
+        payload['message'] = ('已请求停止（graceful）：当前单元跑完后的安全检查点退出，'
+                             '已完成的单元保留；需要立即中断几何调用请用 mode=force。')
+    return jsonify(payload)
 
 
 # ---------------------------------------------------------------- 路由：任务查询

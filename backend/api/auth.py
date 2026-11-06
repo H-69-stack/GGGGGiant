@@ -7,7 +7,8 @@ from functools import wraps
 from flask import Blueprint, request, jsonify, make_response
 from core.common.db import UserDB
 from core.common.license import license_check, get_license_manager, dev_mode, dev_status
-from core.common.licensing.fingerprint import get_machine_fingerprint, format_machine_code
+from core.common.licensing.fingerprint import get_machine_fingerprint
+from core.common.licensing.manager import fingerprint_meta
 from core.common.licensing.install import install_license_content
 from core.common.licensing.activation_code import ActivationCodeError
 from core.common.network_config import get_public_info, save_network_config
@@ -28,6 +29,24 @@ VALID_APPROVAL_STATUSES = {'pending', 'approved', 'rejected'}
 def _license_status():
     """开发态（门禁关闭）返回合成"有效"状态；正式态返回 license.dat 真实状态。"""
     return dev_status() if dev_mode() else get_license_manager().get_status()
+
+
+def _machine_code_payload(fp: str) -> dict:
+    """机器码 + 稳定性扩展字段。
+
+    新指纹模块（MachineGuid 单一强标识 + 首次锚定）会提供
+    ``fingerprint_details()``；未落地时 fingerprint_meta 会返回中性默认值，
+    因此本接口在旧模块下同样可用。
+    """
+    meta = fingerprint_meta(fp)
+    return {
+        'machine_code': meta['machine_code'],
+        'fingerprint': fp,
+        'fingerprint_stable': meta['fingerprint_stable'],
+        'fingerprint_source': meta['fingerprint_source'],
+        'fingerprint_anchored': meta['fingerprint_anchored'],
+        'machine_code_hint': meta['machine_code_hint'],
+    }
 
 
 def _server_license_expires_at():
@@ -685,7 +704,12 @@ def public_signup():
 @auth_bp.route('/license-status', methods=['GET'])
 def license_status():
     status = _license_status()
-    return jsonify({'success': True, 'license': status.to_public_dict()})
+    # 顶层再给一份机器码扩展信息（不含完整指纹），供激活页/排障直接使用。
+    fp_info = _machine_code_payload(get_machine_fingerprint())
+    fp_info.pop('fingerprint', None)
+    body = {'success': True, 'license': status.to_public_dict()}
+    body.update(fp_info)
+    return jsonify(body)
 
 
 @auth_bp.route('/allowed-roles', methods=['GET'])
@@ -701,13 +725,11 @@ def allowed_roles():
 
 @auth_bp.route('/machine-code', methods=['GET'])
 def machine_code():
-    """返回本机机器码（公开接口，供激活页展示）。"""
+    """返回本机机器码（公开接口，供激活页展示）。无需登录。"""
     fp = get_machine_fingerprint()
-    return jsonify({
-        'success': True,
-        'machine_code': format_machine_code(fp),
-        'fingerprint': fp,
-    })
+    payload = {'success': True}
+    payload.update(_machine_code_payload(fp))
+    return jsonify(payload)
 
 
 @auth_bp.route('/activate', methods=['POST'])
@@ -745,10 +767,10 @@ def deployment_info():
     status = get_license_manager().get_status()
     net = get_public_info()
     access = build_access_urls()
+    fp_info = _machine_code_payload(fp)
     return jsonify({
         'success': True,
-        'machine_code': format_machine_code(fp),
-        'fingerprint': fp,
+        **fp_info,
         'bind_server_machine': BIND_SERVER_MACHINE,
         'license': status.to_public_dict(),
         'network': net,

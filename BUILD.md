@@ -124,4 +124,9 @@ cd backend; $env:GTAPP_LICENSE_GATE='0'; & '...\python.exe' run_release.py
   （会让现有客户许可证全部失效）。开发/试用可以保持 `GTAPP_LICENSE_GATE=0`。
 - **不要带的东西**：`logs\`、`backend\data\logs\`、`__pycache__\`、`.tmp\`、`.pytest_cache\`、`giant_tube.pid`、
   以及 `backend\data\rfm_sessions\`（每次生成几 MB 的会话 JSON，批量跑会涨到几 GB）。
-- `backend\database\`（161 MB：`tube_analysis.db` + `pp_design.db`）含本机测量与工艺设计数据，按需保留。
+- **机器码锚点与测试许可证**：`license\machine_anchor.json` 只属于本机，**绝不能进安装包**；`license\license.dat`
+  若是本机测试授权，交付前删除，只留 `PUT_LICENSE_HERE.txt` 占位。
+- `backend\database\`（`tube_analysis.db` + `pp_design.db`）含本机测量与工艺设计数据；要给客户干净库，先清空。
+  一键预览/清理：`python tools\clean_package_data.py`（预览），确认后 `python tools\clean_package_data.py --apply`。
+  它会清 `entity_out`、上传件、测量缓存、日志、`.tmp`、锚点、测试许可证，并清空两个业务库后 VACUUM。
+- 若希望客户打开就有示例产物，可在清理后只保留 `entity_out\<样件>\` 的 `00_models` 与最终 STEP，不带 `_cache`。

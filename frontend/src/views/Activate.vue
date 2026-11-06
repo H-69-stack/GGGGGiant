@@ -15,11 +15,32 @@
 
       <div class="machine-section">
         <div class="section-label">本机机器码</div>
-        <div class="machine-code">{{ machineCode || '读取中…' }}</div>
+        <div ref="machineCodeEl" class="machine-code">{{ machineCode || '读取中…' }}</div>
         <el-button type="primary" link :disabled="!machineCode" @click="copyMachineCode">
           复制机器码
         </el-button>
+        <p v-if="machineCodeHint" class="machine-hint">{{ machineCodeHint }}</p>
       </div>
+
+      <el-alert
+        v-if="fingerprintStable === false"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="机器码可能不稳定"
+        description="本次采集未拿到稳定系统标识，机器码可能变化，请联系供应商"
+        class="unstable-alert"
+      />
+
+      <el-alert
+        v-if="machineMismatchMessage"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="许可证与本机机器码不匹配，请按本机机器码重新申请许可证"
+        :description="machineMismatchMessage"
+        class="mismatch-alert"
+      />
 
       <el-form @submit.prevent="handleActivate">
         <el-form-item label="授权码">
@@ -58,6 +79,10 @@ const router = useRouter()
 const authStore = useAuthStore()
 
 const machineCode = ref('')
+const machineCodeHint = ref('')
+const fingerprintStable = ref(null)
+const machineMismatchMessage = ref('')
+const machineCodeEl = ref(null)
 const activationCode = ref('')
 const loading = ref(false)
 
@@ -68,6 +93,8 @@ onMounted(async () => {
       axios.get('/api/auth/license-status'),
     ])
     machineCode.value = mcRes.data.machine_code || ''
+    machineCodeHint.value = mcRes.data.machine_code_hint || ''
+    fingerprintStable.value = mcRes.data.fingerprint_stable ?? null
     const lic = licRes.data.license || {}
     if (lic.valid) {
       authStore.setLicenseState(true, { start: lic.issued_at, end: lic.expires_at })
@@ -78,19 +105,42 @@ onMounted(async () => {
   }
 })
 
-function copyMachineCode() {
+// 复制失败时退化为「选中机器码」，让用户按 Ctrl+C 手动复制。
+function selectMachineCode() {
+  const el = machineCodeEl.value
+  if (!el || !window.getSelection) return false
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  const selection = window.getSelection()
+  selection.removeAllRanges()
+  selection.addRange(range)
+  return true
+}
+
+async function copyMachineCode() {
   if (!machineCode.value) return
-  navigator.clipboard.writeText(machineCode.value).then(() => {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(machineCode.value)
     ElMessage.success('机器码已复制')
-  }).catch(() => {
-    ElMessage.error('复制失败，请手动选择复制')
-  })
+  } catch (e) {
+    const selected = selectMachineCode()
+    ElMessage.warning(selected ? '已选中机器码，请按 Ctrl+C 复制' : '复制失败，请手动选择复制')
+  }
+}
+
+// 激活失败时把「机器码不匹配」单独突出展示，提示需要重新签发。
+function showActivateError(message) {
+  const msg = message || '激活失败'
+  ElMessage.error(msg)
+  machineMismatchMessage.value = msg.includes('机器码') ? msg : ''
 }
 
 async function handleActivate() {
   const code = activationCode.value.trim()
   if (!code) return
   loading.value = true
+  machineMismatchMessage.value = ''
   try {
     const res = await axios.post('/api/auth/activate', { activation_code: code })
     if (res.data.success) {
@@ -99,10 +149,10 @@ async function handleActivate() {
       ElMessage.success(res.data.message || '激活成功')
       router.push('/login')
     } else {
-      ElMessage.error(res.data.message || '激活失败')
+      showActivateError(res.data.message)
     }
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || '激活失败')
+    showActivateError(e.response?.data?.message)
   } finally {
     loading.value = false
   }
@@ -160,5 +210,15 @@ async function handleActivate() {
   color: var(--el-color-primary);
   word-break: break-all;
   margin-bottom: 4px;
+}
+.machine-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+.unstable-alert,
+.mismatch-alert {
+  margin-bottom: 20px;
 }
 </style>

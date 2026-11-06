@@ -1178,6 +1178,10 @@ def recommend_pp_method(
     def feasible_by_length(ll, dc, threshold=30):
         return ll < 150 and dc < threshold
 
+    def feasible_by_length_high_change(ll, dc, threshold=30):
+        # 形线短、外径变化大 → 普通抽+扩口（与下方推荐分支同一条件）。
+        return ll < 150 and dc >= threshold
+
     def feasible_by_length2(ll, dc):
         return 150 <= ll < 300
 
@@ -1202,7 +1206,7 @@ def recommend_pp_method(
     options.append({
         'method': 'normal+flaring',
         'label': '普通抽+扩口',
-        'feasible': feasible_by_length(line_length, D_change),
+        'feasible': feasible_by_length_high_change(line_length, D_change),
     })
     options.append({
         'method': 'tp+flaring',

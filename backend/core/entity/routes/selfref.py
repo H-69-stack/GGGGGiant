@@ -200,13 +200,22 @@ def _resolve_direction(direction: Any) -> tuple[np.ndarray | None, str]:
     """把调用方的 ``direction`` 归一成 (单位向量 | None, 标签)。
 
     ``None`` / ``"auto"`` 表示交给 vendor 的对称轴检测（用于没有显式方向的场景）。
+    字符串支持 ``X``/``Y``/``Z``（可带 ``+``/``-``）、``[x,y,z]``、``0.89,-0.45,0``
+    与 ``angle:-27``（绕 +Z、从 +X 逆时针为正）。
     """
     if direction is None:
         return None, "auto"
     if isinstance(direction, str):
         text = direction.strip()
-        if not text or text.lower() == "auto":
+        if not text or text.lower() in {"auto", "none", "自动"}:
             return None, "auto"
+        try:
+            from .. import directions
+            vec = directions.parse_direction(text)
+            if vec is not None:
+                return vec, directions.direction_label(text)
+        except Exception:  # noqa: BLE001 - 解析失败再走旧的轴写法
+            pass
         vec = np.zeros(3)
         axis = text[0].upper()
         if axis not in "XYZ" or len(text) > 2:
@@ -786,16 +795,29 @@ def run(spec: ModelSpec, ctx: PipelineContext) -> RouteResult:
         out_path = spec.out_path("c1")
         result.rule = "selfref"
 
+        # 手动分型方向（路由偏好 / CLI --direction）优先：给了就跳过自动规则。
+        # 121 保形与 2052 走同一条 _apply_direction 路径（投影为每截面 a 轴）。
         direction = None
-        try:
-            rings = sections_from_step(step)
-            resolved = _direction_from_rules(rings, (op, spec.key), log, tag)
-            direction = resolved.get("vector")
-            result.direction_label = resolved.get("label")
-            result.rule = f"selfref/{resolved.get('rule', '?')}"
-            log(f"{tag} 分型方向 {result.direction_label}（rule={resolved.get('rule')}）")
-        except Exception as exc:  # noqa: BLE001
-            log(f"{tag} 分型方向解析失败（{exc}），交给 vendor 自动对称轴")
+        manual = getattr(spec, "direction", None)
+        if manual is not None and str(manual).strip().lower() not in ("", "auto", "none"):
+            try:
+                direction, manual_label = _resolve_direction(manual)
+                result.direction_label = manual_label
+                result.rule = "selfref/manual"
+                log(f"{tag} 分型方向 {manual_label}（手动指定，rule=manual）")
+            except Exception as exc:  # noqa: BLE001
+                log(f"{tag} 手动分型方向 {manual!r} 不可用（{exc}），改用自动规则")
+                direction = None
+        if direction is None:
+            try:
+                rings = sections_from_step(step)
+                resolved = _direction_from_rules(rings, (op, spec.key), log, tag)
+                direction = resolved.get("vector")
+                result.direction_label = resolved.get("label")
+                result.rule = f"selfref/{resolved.get('rule', '?')}"
+                log(f"{tag} 分型方向 {result.direction_label}（rule={resolved.get('rule')}）")
+            except Exception as exc:  # noqa: BLE001
+                log(f"{tag} 分型方向解析失败（{exc}），交给 vendor 自动对称轴")
 
         info = build_from_step(
             step,

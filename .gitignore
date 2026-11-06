@@ -123,3 +123,7 @@ logs/
 *.log
 backend/data/rfm_*/
 backend/data/rfm_sessions/
+
+# machine anchor (per-machine runtime state, never package it)
+license/machine_anchor.json
+**/machine_anchor.json

@@ -12,3 +12,4 @@ backend/database
 # 离线镜像导出产物，避免被打进构建上下文
 deploy/images
 dist
+license/machine_anchor.json

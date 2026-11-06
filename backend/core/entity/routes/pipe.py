@@ -180,7 +180,7 @@ def _run_headless(spec, out_dir, opts, ctx, logs):
     except Exception:  # noqa: BLE001
         jobs_dir = None
     return headless.run(spec.step, out_dir, opts, log=logs.append, jobs_dir=jobs_dir,
-                        timeout=_freecad_timeout())
+                        timeout=_freecad_timeout(), label="freecad:%s" % getattr(spec, "part", ""))
 
 
 # --------------------------------------------------------------------------- 归一化

@@ -28,8 +28,8 @@ Markdown 结构
 实现约定
 --------
 
-* 顶层只 import 标准库 + :mod:`.contracts` + :mod:`.checks`（后者也是纯标准库，
-  OCP 只在函数内部延迟加载），没装 OCP 的环境里也能 import 本模块；
+* 顶层只 import 标准库 + :mod:`.contracts` + :mod:`.checks` + :mod:`.process_summary`
+  （三者都是纯标准库，OCP 只在函数内部延迟加载），没装 OCP 的环境里也能 import 本模块；
 * **不引第三方库**：列宽用自写的 :func:`text_width` / :func:`pad` 按显示宽度补齐
   （中文、全角标点算 2 宽度，组合符算 0），表格因此是「源码里就对齐」的 Markdown 表格；
 * 写盘一律 UTF-8 **无 BOM**、``\n`` 换行、JSON ``ensure_ascii=False``；
@@ -59,6 +59,7 @@ from .contracts import (
     json_safe,
     now_iso,
 )
+from .process_summary import summary_markdown as process_summary_markdown
 
 __all__ = [
     "REPORT_JSON",
@@ -599,8 +600,16 @@ def _model_rows(results: list[dict]) -> list[list[str]]:
     return rows
 
 
-def part_markdown(report: dict, env: Optional[dict] = None) -> str:
-    """件级 Markdown（标题 / 环境 → 每类模型一节 → 合规与问题）。"""
+def part_markdown(
+    report: dict,
+    env: Optional[dict] = None,
+    process_summary: Optional[dict] = None,
+) -> str:
+    """件级 Markdown（标题 / 环境 → 每类模型一节 → 合规与问题 → 工艺摘要）。
+
+    ``process_summary`` 不传时用报告里已有的 ``report["process_summary"]``；
+    两者都没有时输出与旧版逐字节一致（不追加章节）。
+    """
     report = _report_dict(report)
     env = env or environment()
     part = str(report.get("part") or "") or "（未知件号）"
@@ -697,6 +706,11 @@ def part_markdown(report: dict, env: Optional[dict] = None) -> str:
         lines.append("```text")
         lines.extend(logs[-20:])
         lines.append("```")
+        lines.append("")
+
+    summary = process_summary if isinstance(process_summary, dict) else report.get("process_summary")
+    if isinstance(summary, dict) and summary:
+        lines.append(process_summary_markdown(summary, heading="## 工艺摘要", part=part).rstrip("\n"))
         lines.append("")
 
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -1031,12 +1045,22 @@ def summary_markdown(
 # ---------------------------------------------------------------- 落盘（件级）
 
 
-def write_part_report(report: Any = None, out_dir: Any = None, **kwargs: Any) -> dict:
+def write_part_report(
+    report: Any = None,
+    out_dir: Any = None,
+    *,
+    process_summary: Optional[dict] = None,
+    **kwargs: Any,
+) -> dict:
     """写件级 ``report.json`` + ``report.md``，返回落盘信息（纯 dict）。
 
     签名按 ``ENTITY_PIPELINE.md`` §9：``write_part_report(report, out_dir)``。
     早期 orchestrator 的 ``write_part_report(part_dir, report)`` 也照旧能跑
     （两个位置参数的类型反过来时自动交换）。
+
+    ``process_summary``（可选，A3 工艺摘要）：给了就写进 ``report.json`` 的
+    ``process_summary`` 字段，并在 ``report.md`` 末尾追加「## 工艺摘要」章节；
+    不传时输出与旧版完全一致。
     """
     if kwargs:
         raise TypeError(f"write_part_report 收到未知参数：{', '.join(sorted(kwargs))}")
@@ -1075,6 +1099,8 @@ def write_part_report(report: Any = None, out_dir: Any = None, **kwargs: Any) ->
             "logs": [str(item) for item in (data.get("logs") or [])][-200:],
         }
     )
+    if process_summary is not None:
+        payload["process_summary"] = process_summary
 
     json_started = time.perf_counter()
     json_bytes = _write_json(json_path, payload)

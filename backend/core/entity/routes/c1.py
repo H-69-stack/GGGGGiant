@@ -14,11 +14,24 @@
 （早期版本的 ``成型_实心内径`` 已按需求下线，本模块只处理外轮廓；Giant 主程序的
 「成型 → 实心内径」业务功能不受影响。）
 
-分型方向：**几何的分型缝由实测截面帧决定** —— ``prepare_section`` 用 ``Section.side``
-（= measured.json 的 ``basis_u``）取 ± 极点，缝就落在 ±basis_u 上。因此
-``directions.resolve_for_category`` 只用来产出 ``direction / direction_label / rule``
-三个报告字段并做一致性校验；规则方向与实测帧冲突时只记 ``problems``，不掰几何
-（掰了会移动分型点，体积必然偏离金标准）。
+分型方向（A6）：**分型缝按「方向 ±a 极点」落位**，与 selfref 同口径 ——
+``routes.selfref._apply_direction(sections, vec)`` 把方向投影进每个截面平面当 a 轴
+（``Section.side``），再 ``geometry.prepare_sections(sections, half_samples)``，
+±a 极值点即 U=0 / U=0.5 的缝端点。
+
+* 手动 ``spec.direction``（``"X"``/``"Y"``/``"Z"``，也吃 ``"-Y"``/``[x,y,z]``）：
+  **以手动为准** —— 即使与实测截面帧不一致也重排 a 轴，并在 ``notes`` /
+  ``artifacts.direction_override`` 里说明；
+* ``"auto"``（缺省）：沿用 ``directions.resolve_for_category`` 的规则方向；规则方向与
+  实测帧冲突时按既有策略**回落实测帧**（不掰几何，保证 1 mm³ 级 c1 金标准）；
+* 拿不到方向（``None``）时跳过分型准备、记 ``problems``，保持旧的实测点序分型。
+
+``vendor.giant_sections.load_giant_sections`` 其实已经用实测帧 ``Section.side``
+（= measured.json 的 ``basis_u``）跑过一次 ``prepare_sections``；所以「目标方向与实测帧
+同轴」时重跑**没有收益**，还会把 ``giant_ends.smooth_extrapolated_ends`` 改写过的端部
+形貌覆盖回原始平移轮廓（它只改 ``top_pts``/``points``，不改 ``edge``），破坏金标准体积。
+因此只有目标方向真的换轴时才重排 + 重跑 prepare，实际动作记在
+``artifacts.seam_anchor`` / ``artifacts.prepared`` / ``artifacts.parting_prepare.action``。
 
 参考路线：``contracts.uses_reference_route(part, key)`` 为真时（本流水线里是
 2052-2 的 ``成型_外径形腔``）转调 :mod:`core.entity.routes.selfref`，用本件刚导出的
@@ -184,8 +197,13 @@ def _execute(
         f"（源 {info.get('raw') if info.get('raw') is not None else '?'} 站）"
     )
 
-    # 报告字段：规则方向 + 与实测帧的一致性（几何不掰）
+    # 分型方向：手动 spec.direction 优先；auto 用规则方向（冲突仍回落实测帧）
     direction = _resolve_direction(category, sections, log)
+    parting = _prepare_parting(sections, spec, direction, options, log)
+    log(
+        f"  [c1] {spec.part} / {spec.key}：分型方向 {direction.get('label') or '?'}"
+        f"（{'对称轴极点' if parting['seam_anchor'] == 'symmetry_poles' else '实测点序，未落在对称轴极点'}）"
+    )
 
     BuildOptions, _, _, write_step = _geometry()
     build_from_closed_sections = _assemble()
@@ -229,6 +247,13 @@ def _execute(
         "seam_max_angle_deg": getattr(built, "seam_max_angle_deg", None),
         "warnings": list(getattr(built, "warnings", None) or []),
         "direction": direction,
+        "seam_anchor": parting["seam_anchor"],
+        "direction_override": parting["override"],
+        "prepared": bool(parting["prepared"]),
+        "parting_prepare": {
+            "action": parting["action"],
+            "applier": parting["applier"],
+        },
         "ref_volume_mm3": result.ref_volume_mm3,
         "bytes": _file_size(out_path),
         "sha256": _sha256_file(out_path),
@@ -242,9 +267,10 @@ def _execute(
     # 体检（checks 缺失/失败只记 problems）+ 四条硬指标
     problems: list[str] = list(getattr(built, "warnings", None) or [])
     problems.extend(direction["notes"])
+    problems.extend(parting["notes"])
     _apply_checks(result, out_path, log)
     problems.extend(_conformance(result))
-    result.problems = problems
+    result.problems = list(dict.fromkeys(problems))
     result.status = STATUS_OK
     log(
         f"  [c1] {spec.part} / {spec.key}：体积 {result.volume_mm3} mm³"
@@ -380,7 +406,12 @@ def _resolve_direction(
     sections: list,
     log: Callable[[Any], None],
 ) -> dict:
-    """规则方向（报告用）+ 与实测截面帧的一致性校验。几何一律按实测帧。"""
+    """规则方向（auto 用）+ 与实测截面帧的一致性校验。
+
+    返回的方向只决定「分型缝应该落在哪条对称轴上」：``auto`` 与实测帧冲突时这里
+    会回落到实测帧（几何不掰），手动 ``spec.direction`` 的覆盖在
+    :func:`_prepare_parting` 里做。
+    """
     frame = np.asarray(sections[0].side, dtype=float) if sections else None
     frame_axis = _axis_of(frame)
     info: dict[str, Any] = {
@@ -429,14 +460,25 @@ def _resolve_direction(
         label = frame_axis
         rule = "measured_frame"
     elif frame is not None and not _same_axis(vector, frame):
-        info["conflict"] = True
-        info["notes"].append(
-            f"规则方向 {label or _axis_of(vector)} 与实测截面帧 {frame_axis} 不一致："
-            "几何以实测帧为准（掰方向会移动分型点、体积必然偏离金标准）"
-        )
-        vector = [float(c) for c in frame]
-        label = frame_axis
-        rule = f"{rule}→measured_frame"
+        if rule == "bend_plane":
+            # 平面弯：规则方向就是弯曲平面法向，必须真的换轴（不能留实测帧），
+            # 否则分型线会偏离弯曲平面（H0A3Z2 世界 X 与真实法向差 27°）。
+            info["notes"].append(
+                f"自动弯曲平面法向 {label or _axis_of(vector)} 与实测截面帧 {frame_axis} 不同轴："
+                "按弯曲平面重排截面 a 轴（体积会相对实测帧金标准小幅变化）"
+            )
+            log(
+                f"  [c1] 分型方向取弯曲平面法向 {label}（与实测帧 {frame_axis} 不同轴，重排 a 轴）"
+            )
+        else:
+            info["conflict"] = True
+            info["notes"].append(
+                f"规则方向 {label or _axis_of(vector)} 与实测截面帧 {frame_axis} 不一致："
+                "几何以实测帧为准（掰方向会移动分型点、体积必然偏离金标准）"
+            )
+            vector = [float(c) for c in frame]
+            label = frame_axis
+            rule = f"{rule}→measured_frame"
 
     axis = label if label in ("X", "Y", "Z") else _axis_of(vector)
     info["vector"] = vector
@@ -493,6 +535,296 @@ def _unit(vector: Any) -> Optional[np.ndarray]:
     if norm < 1e-12:
         return None
     return array / norm
+
+
+# ------------------------------------------------------------------ 分型极点准备
+
+
+#: 截面 a 轴与目标方向的点积阈值：≥ 该值即视为「缝已落在该方向的对称轴极点」
+_ALIGNED_DOT = 1.0 - 1e-6
+
+#: 方向在截面平面内的最短投影长度（与 selfref.MIN_AXIS_PROJECTION 同值）
+_MIN_AXIS_PROJECTION = 0.15
+
+#: 重跑 prepare_sections 前要快照、失败后要回滚的坐标系 / 极点字段
+_FRAME_FIELDS = (
+    "normal",
+    "side",
+    "up",
+    "axis_name",
+    "symmetry_scores",
+    "t_right",
+    "t_left",
+    "right",
+    "left",
+    "tangent_right",
+    "tangent_left",
+    "top_pts",
+    "bottom_pts",
+)
+
+
+def _prepare_parting(
+    sections: list,
+    spec: ModelSpec,
+    direction: dict,
+    options: dict,
+    log: Callable[[Any], None],
+) -> dict:
+    """把分型缝挪到「方向 ±a 极点」（与 selfref 同口径）。
+
+    ``load_giant_sections`` 已经用实测帧 ``Section.side``（= ``basis_u``）跑过一次
+    ``prepare_sections``，缝落在 ±实测帧上。本函数只在与目标方向**不同轴**时才重排
+    a 轴并重跑 prepare：
+
+    * 重跑会把 ``giant_ends.smooth_extrapolated_ends`` 改写过的端部形貌覆盖回原始
+      平移轮廓（它只改 ``top_pts``/``points``、不改 ``edge``），体积随之偏离 1 mm³
+      级 c1 金标准；同轴时重跑零收益，故跳过；
+    * ``auto`` 的规则方向与实测帧冲突时按既有策略回落实测帧，因此 auto 永远不会
+      换轴（金标准保持 bit 级一致），只有手动 ``spec.direction`` 才真正重排 a 轴；
+    * 换轴失败（方向几乎平行于截面法向等）时用快照回滚，保持旧的实测点序分型。
+
+    返回 ``{"prepared", "seam_anchor", "override", "action", "applier", "notes"}``，
+    并回填 ``direction`` 的 ``label / pair / rule / vector / source`` 供报告使用。
+    """
+    notes: list[str] = []
+    manual, manual_label, manual_note = _manual_direction(spec)
+    if manual_note:
+        notes.append(manual_note)
+
+    rule_auto = str(direction.get("rule") or "")
+    frame_axis = direction.get("frame_axis")
+    override: Optional[str] = None
+    vector: Optional[np.ndarray] = None
+    axis: Optional[str] = direction.get("label")
+    source = "auto"
+
+    if manual is not None:
+        vector = _unit(manual)
+        axis = _axis_of(manual) or "custom"
+        source = "manual"
+        override = axis
+        if not _same_axis(manual, direction.get("frame")):
+            direction["conflict"] = False
+            note = (
+                f"手动分型方向 {manual_label or axis} 与实测截面帧 {frame_axis} 不一致："
+                f"以手动为准，重排截面 a 轴使分型缝落在 ±{axis} 极点"
+            )
+            notes.append(note)
+            direction["notes"].append(note)
+            log(f"  [c1] {spec.part} / {spec.key}：{note}")
+    else:
+        vector = _unit(direction.get("vector"))
+
+    direction["vector"] = None if vector is None else [round(float(c), 6) for c in vector]
+    direction["label"] = axis
+    direction["pair"] = f"{axis}+/{axis}-" if axis in ("X", "Y", "Z") else None
+    direction["rule"] = "manual" if source == "manual" else (rule_auto or None)
+    direction["source"] = source
+    direction["seam_anchor"] = "raw"
+    direction["prepared"] = "skipped"
+
+    parting: dict[str, Any] = {
+        "prepared": False,
+        "seam_anchor": "raw",
+        "override": override,
+        "action": "skipped",
+        "applier": None,
+        "notes": notes,
+    }
+
+    if vector is None:
+        note = (
+            "拿不到可用的分型方向（规则方向与实测帧都缺失）：跳过分型准备，"
+            "保持实测点序分型（旧行为）"
+        )
+        notes.append(note)
+        direction["notes"].append(note)
+        return parting
+
+    if source != "manual" and "measured_frame" in rule_auto:
+        # auto 冲突 → 已回落实测帧：几何一律不动，只报问题
+        parting["action"] = "measured_frame"
+        return parting
+
+    if _aligned(sections, vector):
+        parting.update({"prepared": True, "seam_anchor": "symmetry_poles", "action": "aligned"})
+        direction["seam_anchor"] = "symmetry_poles"
+        direction["prepared"] = "aligned"
+        return parting
+
+    prepare_sections = _geometry()[2]
+    snapshot = [_frame_snapshot(section) for section in sections]
+    try:
+        applier = _apply_seam_direction(sections, vector)
+        prepare_sections(sections, int(options["half_samples"]))
+    except Exception as exc:  # noqa: BLE001 - 失败就退回实测帧，不能让 c1 崩
+        _restore_frames(sections, snapshot)
+        note = (
+            f"分型准备失败（{type(exc).__name__}: {exc}）：已还原实测帧，"
+            "保持实测点序分型"
+        )
+        notes.append(note)
+        direction["notes"].append(note)
+        log(f"  [c1] {spec.part} / {spec.key}：{note}")
+        return parting
+
+    parting.update(
+        {
+            "prepared": True,
+            "seam_anchor": "symmetry_poles",
+            "action": "reapplied",
+            "applier": applier,
+        }
+    )
+    direction["seam_anchor"] = "symmetry_poles"
+    direction["prepared"] = "reapplied"
+    log(
+        f"  [c1] {spec.part} / {spec.key}：按分型方向 {axis} 重排截面 a 轴并重算 ±极点"
+        f"（{applier}）"
+    )
+    return parting
+
+
+def _manual_direction(
+    spec: ModelSpec,
+) -> tuple[Optional[np.ndarray], Optional[str], Optional[str]]:
+    """``spec.direction`` → ``(单位向量 | None, 标签, 备注)``；向量 None 表示 auto。
+
+    解析优先复用 :func:`routes.selfref._resolve_direction`（``"auto"``/``None`` →
+    auto，``"X"``/``"-Y"``/``[x,y,z]`` → 单位向量 + 标签），不可用时退化为本文件
+    的极简轴解析。
+    """
+    value = getattr(spec, "direction", "auto")
+    if value is None:
+        return None, None, None
+    if not isinstance(value, str):
+        unit = _unit(value)
+        if unit is None:
+            return None, None, f"spec.direction={value!r} 不是合法方向向量，按 auto 处理"
+        return unit, _axis_of(unit) or "custom", None
+
+    text = value.strip()
+    if not text or text.lower() == "auto":
+        return None, None, None
+
+    parsed: Any = None
+    label: Optional[str] = None
+    try:
+        from . import selfref  # 与参考路线共用同一套方向解析
+
+        parsed, label = selfref._resolve_direction(value)
+    except Exception:  # noqa: BLE001 - selfref 未落地时用极简解析
+        parsed, label = None, None
+
+    if parsed is None:
+        body = text.replace(" ", "")
+        sign = 1.0
+        if body[:1] in ("-", "−", "+"):
+            sign = -1.0 if body[0] in ("-", "−") else 1.0
+            body = body[1:]
+        head = body[:1].upper()
+        tail = body[1:]
+        if head in ("X", "Y", "Z") and tail in ("", "+", "-", "−", "+1", "-1", "−1"):
+            if tail in ("-", "−", "-1", "−1"):
+                sign = -sign
+            unit = np.zeros(3)
+            unit["XYZ".index(head)] = sign
+            parsed, label = unit, f"{head}{'+' if sign > 0 else '-'}"
+
+    unit = _unit(parsed)
+    if unit is None:
+        return None, None, f"手动分型方向 {value!r} 无法解析，按 auto 处理"
+    return unit, label or (_axis_of(unit) or "custom"), None
+
+
+def _aligned(sections: list, vector: np.ndarray, tol: float = _ALIGNED_DOT) -> bool:
+    """目标方向是否已经就是每个截面的 a 轴（±vector 极点 ⇔ ±a 极点）。"""
+    for section in sections:
+        normal = _unit(getattr(section, "normal", None))
+        side = _unit(getattr(section, "side", None))
+        if normal is None or side is None:
+            return False
+        projected = vector - float(np.dot(vector, normal)) * normal
+        unit = _unit(projected)
+        if unit is None:
+            return False
+        if abs(float(np.dot(unit, side))) < tol:
+            return False
+    return True
+
+
+def _apply_seam_direction(sections: list, vector: np.ndarray) -> str:
+    """把分型方向投影成每个截面的 a 轴；返回实际使用的实现名（便于报告）。"""
+    handler = None
+    try:
+        from . import selfref
+
+        handler = getattr(selfref, "_apply_direction", None)
+    except Exception:  # noqa: BLE001 - 相对 import 失败就用自己的等价实现
+        handler = None
+    if callable(handler):
+        handler(sections, vector)
+        return "routes.selfref._apply_direction"
+    _apply_direction_local(sections, vector)
+    return "c1._apply_direction_local"
+
+
+def _apply_direction_local(sections: list, vector: np.ndarray) -> None:
+    """``selfref._apply_direction`` 的等价实现（兜底用）。
+
+    投影方向到每个截面平面得到 a 轴（``side``），符号沿截面链连续；``up`` 取
+    ``cross(normal, side)``。之后 ``prepare_sections`` 的 ±a 极值点即 U=0/0.5。
+    """
+    previous_side: Optional[np.ndarray] = None
+    previous_up: Optional[np.ndarray] = None
+    for index, section in enumerate(sections):
+        normal = _unit(getattr(section, "normal", None))
+        if normal is None:
+            raise ValueError(f"第 {index} 个截面的法向退化，无法建立截面坐标系")
+        side = vector - float(np.dot(vector, normal)) * normal
+        length = float(np.linalg.norm(side))
+        if length < _MIN_AXIS_PROJECTION:
+            raise ValueError(
+                f"第 {index} 个截面上分型方向的投影长度仅 {length:.3f}，"
+                "说明方向与截面法向几乎平行（分型方向必须落在截面平面内）"
+            )
+        side = side / length
+        if previous_side is not None and float(np.dot(side, previous_side)) < 0.0:
+            side = -side
+        up = _unit(np.cross(normal, side))
+        if up is None:
+            raise ValueError(f"第 {index} 个截面的 up 轴退化")
+        if previous_up is not None and float(np.dot(up, previous_up)) < 0.0:
+            side, up = -side, -up
+        section.normal = normal
+        section.side = side
+        section.up = up
+        section.axis_name = "DIR"
+        previous_side, previous_up = side, up
+
+
+def _frame_snapshot(section) -> dict:
+    """快照一个截面的坐标系 / 极点字段（用于换轴失败时回滚）。"""
+    snap: dict[str, Any] = {}
+    for name in _FRAME_FIELDS:
+        value = getattr(section, name, None)
+        if isinstance(value, np.ndarray):
+            snap[name] = value.copy()
+        elif isinstance(value, dict):
+            snap[name] = dict(value)
+        else:
+            snap[name] = value
+    return snap
+
+
+def _restore_frames(sections: list, snapshots: list) -> None:
+    for section, snap in zip(sections, snapshots):
+        for name, value in snap.items():
+            if isinstance(value, np.ndarray):
+                setattr(section, name, value.copy())
+            else:
+                setattr(section, name, value)
 
 
 # ------------------------------------------------------------------ 体检

@@ -52,7 +52,7 @@ def available():
 
 
 def run(step_path, out_dir, options=None, log=None, *, jobs_dir=None, timeout=1200,
-        keep=True, exe=None, runner=None, cwd=None):
+        keep=True, exe=None, runner=None, cwd=None, label=None):
     """在一个全新的 FreeCADCmd 进程里跑 ``solidify.process_file``。
 
     :param step_path: 待重蒙皮的 STEP
@@ -60,6 +60,7 @@ def run(step_path, out_dir, options=None, log=None, *, jobs_dir=None, timeout=12
     :param options: solidify 选项（direction/half_points/max_sections/export_stl）
     :param jobs_dir: job/result json 目录（默认 ``config.jobs_dir()``）
     :param keep: 是否保留 job/result json
+    :param label: 注册到 ``proc_control`` 的标签（默认 ``freecad:<文件名>``）
     :returns: solidify 的 report dict，额外带 ``_job_path`` / ``_result_path`` /
               ``seconds_process`` / ``seconds_backend`` / ``mode``；失败抛 HeadlessError
     """
@@ -99,17 +100,46 @@ def run(step_path, out_dir, options=None, log=None, *, jobs_dir=None, timeout=12
     if log:
         log("FreeCADCmd 无头执行：%s（job %s）" % (step_path.name, job_id))
     t0 = time.time()
+    # 注册到 proc_control：force 停止时 taskkill /T /F 能把 FreeCADCmd 连同子孙进程一起清掉。
+    # 用 Popen 而不是 subprocess.run，因为 run 会阻塞到超时才返回，中途没有任何句柄可杀。
     try:
-        proc = subprocess.run([exe_path, "-c", code], text=True, encoding="utf-8",
-                              errors="replace", capture_output=True, env=env,
-                              cwd=workdir, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise HeadlessError("FreeCADCmd 处理超时（%ss）：%s" % (timeout, step_path.name)) from None
+        from ... import proc_control  # core.entity.proc_control
+    except Exception:  # noqa: BLE001 - 单独复用 vendor/pss 时退化为「不注册」
+        proc_control = None
+    proc_label = "freecad:%s" % (label or step_path.stem)
+    try:
+        proc = subprocess.Popen([exe_path, "-c", code], text=True, encoding="utf-8",
+                                errors="replace", stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, cwd=workdir)
     except OSError as exc:
         raise HeadlessError("FreeCADCmd 启动失败：%s（%s）" % (exc, exe_path)) from None
+    if proc_control is not None:
+        proc_control.register(proc, proc_label)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # 超时：先按树杀（taskkill /T /F），再兜底 kill，避免 FreeCADCmd 挂死占端口
+            try:
+                if proc_control is not None:
+                    proc_control.terminate_tree(proc.pid)
+                else:
+                    proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.communicate(timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            raise HeadlessError("FreeCADCmd 处理超时（%ss）：%s"
+                                % (timeout, step_path.name)) from None
+    finally:
+        # 正常/异常/超时路径都必须出表，否则 stop 会去杀一个已结束的 pid
+        if proc_control is not None:
+            proc_control.unregister(proc)
     seconds_process = round(time.time() - t0, 3)
 
-    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    output = ((stdout or "") + "\n" + (stderr or "")).strip()
     if log:
         log("FreeCADCmd 退出码 %s，墙钟 %.2fs" % (proc.returncode, seconds_process))
     if not result_path.is_file():

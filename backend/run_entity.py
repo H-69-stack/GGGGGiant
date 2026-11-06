@@ -27,9 +27,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:  # 保证 backend 在 sys.path（crash-safe 的 import core.*）
     sys.path.insert(0, _HERE)
 
-from core.entity import orchestrator, settings  # noqa: E402
+from core.entity import orchestrator, route_prefs, settings  # noqa: E402
 from core.entity.contracts import (  # noqa: E402
     MODEL_KEYS,
+    REFERENCE_MODELS,
     ROUTES,
     PipelineContext,
     default_route,
@@ -74,6 +75,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="关闭断点续跑，已有产物也重算")
     parser.add_argument("--limit", type=int, default=None, metavar="N",
                         help="最多跑前 N 件")
+    parser.add_argument("--shaping-route", dest="shaping_route", default=None,
+                        choices=("c1", "121"),
+                        help="成型_外径形腔实现：c1（默认）或 121（参考保形）；"
+                             "本次运行覆盖所有件（不改写偏好文件）")
+    parser.add_argument("--direction", dest="direction", default=None,
+                        choices=("auto", "X", "Y", "Z"),
+                        help="成型_外径形腔分型方向（auto/X/Y/Z）；本次运行覆盖所有件")
+    parser.add_argument("--no-subprocess", dest="no_subprocess", action="store_true",
+                        help="不用 prepare 子进程，改在进程内测量/导出（调试用）")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
                         help="只打印计划表，不写盘、不读几何")
     return parser
@@ -124,7 +134,7 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _dwidth(text))
 
 
-def _plan_rows(specs, routes, out_root: str) -> list[list[str]]:
+def _plan_rows(specs, routes, out_root: str, prefs=None) -> list[list[str]]:
     rows: list[list[str]] = []
     index = 0
     for spec in specs:
@@ -141,17 +151,18 @@ def _plan_rows(specs, routes, out_root: str) -> list[list[str]]:
                 spec.key,
                 spec.end_treatment,
                 route,
-                "solidify" if route == "pipe" else orchestrator.c1_impl(spec.part, spec.key),
+                "solidify" if route == "pipe" else orchestrator.c1_impl(spec.part, spec.key, prefs),
+                getattr(spec, "direction", "auto"),
                 "self" if spec.reference_step else "-",
                 shown,
             ])
     return rows
 
 
-def print_plan(src: str, out: str, parts: list[str], specs, routes) -> int:
+def print_plan(src: str, out: str, parts: list[str], specs, routes, prefs=None) -> int:
     """打印计划表，返回条数。**只读不写**。"""
-    rows = _plan_rows(specs, routes, out)
-    header = ["#", "件号", "模型", "口径", "路线", "实现", "参考件", "输出（相对 out）"]
+    rows = _plan_rows(specs, routes, out, prefs)
+    header = ["#", "件号", "模型", "口径", "路线", "实现", "方向", "参考件", "输出（相对 out）"]
     widths = [max(_dwidth(header[i]), *(_dwidth(row[i]) for row in rows)) if rows else _dwidth(header[i])
               for i in range(len(header))]
 
@@ -177,7 +188,7 @@ def print_plan(src: str, out: str, parts: list[str], specs, routes) -> int:
         counts[row[5]] = counts.get(row[5], 0) + 1
     detail = " / ".join(f"{name} {count}" for name, count in sorted(counts.items()))
     v1_parts = sorted({spec.part for spec in specs if spec.end_treatment == "v1"})
-    ref_rows = sum(1 for row in rows if row[6] != "-")
+    ref_rows = sum(1 for row in rows if row[7] != "-")
     route_counts: dict[str, int] = {}
     for row in rows:
         route_counts[row[4]] = route_counts.get(row[4], 0) + 1
@@ -243,6 +254,26 @@ def _default_options() -> dict:
     return options
 
 
+#: 外径形腔的模型键（``--shaping-route`` / ``--direction`` 作用对象）
+SHAPING_KEY = REFERENCE_MODELS[0]
+
+
+def _build_prefs(out: str, parts: list[str], args) -> dict:
+    """读磁盘路线偏好，再叠加本次 CLI 覆盖（只在内存，不改写用户的偏好文件）。"""
+    prefs = route_prefs.load_prefs(route_prefs.prefs_path(out))
+    if args.shaping_route is None and args.direction is None:
+        return prefs
+    for part in parts:
+        prefs = route_prefs.set_model_pref(
+            prefs,
+            part,
+            SHAPING_KEY,
+            impl=args.shaping_route,
+            direction=args.direction,
+        )
+    return prefs
+
+
 def _print_totals(totals: dict) -> None:
     print("=== 完成 ===")
     routes = tuple(totals.get("routes") or ())
@@ -267,13 +298,23 @@ def main(argv=None) -> int:
     except (FileNotFoundError, ValueError) as exc:
         return _fail(str(exc))
 
+    prefs = _build_prefs(out, parts, args)
+    if args.shaping_route or args.direction:
+        print(f"  CLI 覆盖：{SHAPING_KEY} → impl={args.shaping_route or '（保持偏好）'}"
+              f" / direction={args.direction or '（保持偏好）'}（仅本次运行，不改偏好文件）")
+
     if args.dry_run:
         try:
-            specs = orchestrator.build_specs(parts, models, routes, out_root=out)
+            specs = orchestrator.build_specs(parts, models, routes, out_root=out, prefs=prefs)
         except ValueError as exc:
             return _fail(str(exc))
-        print_plan(src, out, parts, specs, routes)
+        print_plan(src, out, parts, specs, routes, prefs)
         return EXIT_OK
+
+    options = _default_options()
+    options["route_prefs"] = prefs
+    if args.no_subprocess:
+        options["no_subprocess"] = True
 
     context = PipelineContext(
         src_dir=src,
@@ -283,7 +324,7 @@ def main(argv=None) -> int:
         models=tuple(models),
         force=bool(args.force),
         resume=bool(args.resume),
-        options=_default_options(),
+        options=options,
         log=_console,
     )
     try:

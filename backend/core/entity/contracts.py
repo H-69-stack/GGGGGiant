@@ -30,17 +30,51 @@ REFERENCE_PARTS = ("24TK_2052-2",)
 REFERENCE_MODELS = ("成型_外径形腔",)
 
 
-def end_treatment_for(part: str, key: str | None = None) -> str:
-    """该件（某模型）测量/导出用哪个端部口径。
+def _pref_impl(prefs, part: str, key: str | None) -> str:
+    """从 ``prefs`` 里取显式 ``impl``（``""`` = 没配置）；不 import route_prefs 以免循环依赖。"""
+    if not isinstance(prefs, dict) or key is None:
+        return ""
+    try:
+        parts = prefs.get("parts")
+        entry = parts.get(str(part)) if isinstance(parts, dict) else None
+        models = entry.get("models") if isinstance(entry, dict) else None
+        model = models.get(str(key)) if isinstance(models, dict) else None
+        value = model.get("impl") if isinstance(model, dict) else None
+    except Exception:  # noqa: BLE001 - 偏好文件脏了也不能把流水线带崩
+        return ""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().lower()
+    return text if text in ("c1", "121") else ""
 
-    ``key`` 目前只作将来按模型细分用；同件的口径保持一致，避免同一份
-    measured.json 出现两种口径。
+
+def end_treatment_for(part: str, key: str | None = None, prefs=None) -> str:
+    """该件（某模型）测量/导出用哪个端部口径（``c1`` / ``v1``）。
+
+    * ``prefs`` 显式把该模型设成 ``121`` → ``v1``；设成 ``c1`` → ``c1``；
+    * 未显式配置时保持原判据：:data:`REFERENCE_PARTS` 里的件统一 ``v1``。
+
+    ``key`` 为空时只能按件判定；同件 5 类共用一个 measured.json，所以调用方
+    （``orchestrator.build_specs``）按「件级」取口径，避免一份缓存出现两种口径。
     """
+    impl = _pref_impl(prefs, part, key)
+    if impl == "121":
+        return "v1"
+    if impl == "c1":
+        return "c1"
     return "v1" if part in REFERENCE_PARTS else DEFAULT_END_TREATMENT
 
 
-def uses_reference_route(part: str, key: str) -> bool:
-    """该件的该模型在 c1 路里是否走 121 保形（而不是 C1 外推）。"""
+def uses_reference_route(part: str, key: str, prefs=None) -> bool:
+    """该件的该模型在 c1 路里是否走 121 保形（而不是 C1 外推）。
+
+    ``prefs`` 显式配置优先（``121`` → True，``c1`` → False）；否则保持原判据。
+    """
+    impl = _pref_impl(prefs, part, key)
+    if impl == "121":
+        return True
+    if impl == "c1":
+        return False
     return part in REFERENCE_PARTS and key in REFERENCE_MODELS
 
 
@@ -146,6 +180,8 @@ class ModelSpec:
     measured_path: Optional[str] = None
     #: 可选：参考件 STEP（121 保形用；自参考时等于 step）
     reference_step: Optional[str] = None
+    #: 分型方向："auto" / "X" / "Y" / "Z"（加在末尾，保持旧位置参数兼容）
+    direction: str = "auto"
 
     @property
     def defn(self) -> ModelDef:

@@ -251,6 +251,10 @@ def build(repo: Path, out: Path, python_base: Path, site_packages: Path, make_zi
         src = repo / name
         if src.is_dir():
             copy_tree(src, out / name, exclude_names={"_logs", "_scratch"})
+    # 机器锚点记录的是「打包这台机器」的标识，绝不能随交付包发给客户。
+    stale_anchor = out / "license" / "machine_anchor.json"
+    if stale_anchor.exists():
+        stale_anchor.unlink()
     for src in repo.glob("gnt*"):
         if src.is_dir() and any(src.glob("*.stp")):
             copy_tree(src, out / src.name)

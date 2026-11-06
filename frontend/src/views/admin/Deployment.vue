@@ -27,10 +27,21 @@
             复制
           </el-button>
         </el-descriptions-item>
+        <el-descriptions-item label="机器码稳定状态">
+          <el-tag v-if="info.fingerprint_stable === true" type="success" size="small">
+            已锚定（重启/换网络不变）
+          </el-tag>
+          <el-tag v-else-if="info.fingerprint_stable === false" type="warning" size="small">
+            不稳定（机器码可能变化）
+          </el-tag>
+          <el-tag v-else type="info" size="small">未知</el-tag>
+          <span class="fingerprint-source">来源：{{ fingerprintSourceLabel }}</span>
+        </el-descriptions-item>
         <el-descriptions-item label="硬件绑定">
           {{ info.bind_server_machine ? '已开启（许可证须绑定本机）' : '未开启（托管模式）' }}
         </el-descriptions-item>
       </el-descriptions>
+      <p v-if="info.machine_code_hint" class="hint machine-hint">{{ info.machine_code_hint }}</p>
 
       <!-- 许可证状态 -->
       <h3>软件授权</h3>
@@ -161,6 +172,10 @@ const authStore = useAuthStore()
 
 const info = reactive({
   machine_code: '',
+  machine_code_hint: '',
+  fingerprint_stable: null,
+  fingerprint_source: '',
+  fingerprint_anchored: false,
   bind_server_machine: false,
   license: null,
   network: null,
@@ -196,12 +211,30 @@ const licenseAlertTitle = computed(() => {
   return lic.reason || '未授权'
 })
 
-function copyText(text) {
-  navigator.clipboard.writeText(text).then(() => {
+// 指纹来源的中文展示（后端 source 取值见 licensing/fingerprint.py 的 KIND_*）。
+const fingerprintSourceLabel = computed(() => {
+  const labels = {
+    'machine-guid': '系统安装标识（MachineGuid）',
+    anchor: '已锚定指纹',
+    'cim-uuid': '整机 UUID',
+    'nic-mac': '物理网卡 MAC',
+    platform: '系统平台标识',
+    hostname: '主机名（兜底）',
+    env: '环境变量注入（宿主机）',
+    unknown: '未知',
+  }
+  const key = info.fingerprint_source || 'unknown'
+  return labels[key] || key
+})
+
+async function copyText(text) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(text)
     ElMessage.success('已复制到剪贴板')
-  }).catch(() => {
+  } catch (e) {
     ElMessage.error('复制失败，请手动选择复制')
-  })
+  }
 }
 
 function onFileChange(uploadFile) {
@@ -213,6 +246,10 @@ async function loadInfo() {
     const res = await axios.get('/api/auth/deployment-info')
     if (res.data.success) {
       info.machine_code = res.data.machine_code
+      info.machine_code_hint = res.data.machine_code_hint || ''
+      info.fingerprint_stable = res.data.fingerprint_stable ?? null
+      info.fingerprint_source = res.data.fingerprint_source || ''
+      info.fingerprint_anchored = res.data.fingerprint_anchored === true
       info.bind_server_machine = res.data.bind_server_machine
       info.license = res.data.license
       info.network = res.data.network
@@ -331,6 +368,11 @@ h3 {
   font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.05em;
+}
+.fingerprint-source {
+  margin-left: 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .hint, .form-hint {
   font-size: 13px;

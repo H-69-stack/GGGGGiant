@@ -160,6 +160,55 @@ def _straight_length(rows: list[dict[str, float]]) -> float:
     return float(((fl.get("statistics") or {}).get("total_length")) or 0.0)
 
 
+_STRAIGHT_CACHE: dict[tuple[str, str, float], float] = {}
+
+
+def straight_length_for(part: str, out_root: Optional[str] = None) -> float:
+    """直线段 L4（按测量文件 mtime 缓存），供路线推荐统一口径使用。"""
+    path = _find_measured(part, out_root)
+    if path is None:
+        raise FileNotFoundError(f"未找到 {part} 的测量缓存")
+    key = (part, str(path), path.stat().st_mtime)
+    cached = _STRAIGHT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sections, _data = _sections(part, out_root)
+    value = _straight_length(_wall_rows(sections))
+    _STRAIGHT_CACHE[key] = value
+    return value
+
+
+_RECOMMEND_CACHE: dict[tuple[str, str, float], dict] = {}
+
+
+def recommend_for_part(part: str, out_root: Optional[str] = None) -> dict:
+    """按实测型线给出工艺路线推荐（L4 已扣除），与设计补算同一口径。"""
+    path = _find_measured(part, out_root)
+    if path is None:
+        raise FileNotFoundError(f"未找到 {part} 的测量缓存")
+    key = (part, str(path), path.stat().st_mtime)
+    cached = _RECOMMEND_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sections, data = _sections(part, out_root)
+    rows = _wall_rows(sections)
+    l4 = _straight_length(rows)
+    perims = [row["外径周长(mm)"] for row in rows]
+    max_d = max(perims) / PI
+    min_d = min(perims) / PI
+    length = float(data.get("center_line_length") or rows[-1]["中心线长度(mm)"])
+    from core.pp.optimization import recommend_pp_method
+
+    rec = dict(recommend_pp_method(length, max_d, min_d, l4) or {})
+    rec["line_length_mm"] = round(max(0.0, length - l4), 3)
+    rec["l4_mm"] = round(l4, 3)
+    rec["centerline_length_mm"] = round(length, 3)
+    rec["max_diameter_mm"] = round(max_d, 3)
+    rec["min_diameter_mm"] = round(min_d, 3)
+    _RECOMMEND_CACHE[key] = rec
+    return rec
+
+
 def _segments(sections: list[dict], rows: list[dict[str, float]]) -> dict[str, float]:
     from core.pp.wall_thickness_segments import analyze_uploaded_wall
 

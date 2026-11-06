@@ -45,6 +45,8 @@
 """
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Sequence
 
 import numpy as np
@@ -55,10 +57,15 @@ __all__ = [
     "SYMMETRY_TOL",
     "TIE_TOL",
     "DirectionResult",
+    "angle_direction",
+    "angle_of_xy",
     "axis_label",
     "bending_plane",
+    "direction_label",
     "normalize",
+    "parse_direction",
     "per_section_axes",
+    "planar_bend_normal",
     "resolve_for_category",
     "score_axes",
     "section_frames",
@@ -140,6 +147,92 @@ def _axis_vector(name: str) -> np.ndarray:
     return vec
 
 
+#: 手动角度写法：``angle:-27`` / ``angle=-27`` / ``angle_z:-27`` / ``angle:-27°``
+#: 角度约定：绕 +Z 轴、从 +X 逆时针为正（右手系），即方向 = (cosθ, sinθ, 0)。
+_ANGLE_RE = re.compile(
+    r"^angle(?:\s*[_ -]?\s*z)?\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*°?$",
+    re.IGNORECASE,
+)
+
+
+def angle_direction(degrees: Any) -> np.ndarray:
+    """「绕 Z 轴的角度（度）」→ 单位方向 ``(cosθ, sinθ, 0)``。"""
+    value = float(degrees)
+    if not math.isfinite(value):
+        raise ValueError(f"角度必须是有限数，收到 {degrees!r}")
+    rad = math.radians(value)
+    return np.array([math.cos(rad), math.sin(rad), 0.0], dtype=float)
+
+
+def _parse_angle(text: str) -> float | None:
+    match = _ANGLE_RE.match(str(text).strip())
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def angle_of_xy(vector: Any) -> float | None:
+    """方向在 XY 平面内的角度（度）；接近竖直（|z| 主导）时返回 None。"""
+    unit = _unit(vector)
+    if unit is None:
+        return None
+    if abs(float(unit[2])) > 0.999:
+        return None
+    return round(math.degrees(math.atan2(float(unit[1]), float(unit[0]))), 4)
+
+
+def planar_bend_normal(rings: Any, *, straight_tol: float = 1e-4,
+                       planar_tol: float = 5e-3) -> np.ndarray | None:
+    """平面弯的弯曲平面法向；直管 / 空间弯返回 None。
+
+    * 截面质心 PCA 的 ``s1/s0 <= straight_tol`` → 直管（无弯曲平面）；
+    * ``s2/s0 > planar_tol`` → 空间弯（不是单一平面），交给别的规则；
+    * 其余 → 返回 ``s2`` 对应主成分（弯曲平面法向），符号已规范化。
+    """
+    items = _ring_items(rings)
+    if len(items) < 3:
+        return None
+    centers = np.array(
+        [_centroid_of(item, pts) for item, pts in zip(items, _point_list(items))],
+        dtype=float,
+    )
+    q = centers - centers.mean(axis=0)
+    try:
+        _, sing, vh = np.linalg.svd(q, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    if len(sing) < 3 or sing[0] <= 0:
+        return None
+    if float(sing[1]) <= max(float(sing[0]) * straight_tol, 1e-9):
+        return None
+    if float(sing[2]) > float(sing[0]) * planar_tol:
+        return None
+    # 质心共面还不够：截面环必须是按弧长排序的闭合轮廓。随机点云 / 散点
+    # 的质心也可能近似共面，但相邻点间距与截面尺度同量级；真实截面约为
+    # 周长/点数，比尺度小一个数量级。
+    if not _rings_ordered_loops(rings):
+        return None
+    return _canonical(vh[-1])
+
+
+def _rings_ordered_loops(rings: Any, *, max_edge_ratio: float = 0.15) -> bool:
+    """截面环是否像按弧长排序的闭合轮廓（用于排除散点云）。"""
+    ratios: list[float] = []
+    for pts in _point_list(rings):
+        pts = np.asarray(pts, dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 8 or pts.shape[1] != 3:
+            return False
+        span = float(np.ptp(pts, axis=0).max())
+        if span <= 0 or not np.isfinite(span):
+            return False
+        steps = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        if not steps.size:
+            return False
+        ratios.append(float(np.median(steps)) / span)
+    return bool(ratios) and float(np.median(ratios)) <= max_edge_ratio
+
+
+
 def _format_vector(v: Any) -> str:
     return "custom(%.3f,%.3f,%.3f)" % (float(v[0]), float(v[1]), float(v[2]))
 
@@ -147,6 +240,21 @@ def _format_vector(v: Any) -> str:
 def _label_for(vector: Any) -> str:
     name = axis_label(vector)
     return name if name != "custom" else _format_vector(vector)
+
+
+def parse_direction(requested: Any) -> np.ndarray | None:
+    """公开的方向解析：``auto``/``None`` → None；轴 / ``[x,y,z]`` / ``angle:<度>`` → 单位向量。"""
+    return _explicit(requested)
+
+
+def direction_label(requested: Any) -> str:
+    """给 ``parse_direction`` 的结果配一个可读标签（``angle:`` 保留角度）。"""
+    if isinstance(requested, str):
+        degrees = _parse_angle(requested)
+        if degrees is not None:
+            return "angle:%g°" % degrees
+    vec = _explicit(requested)
+    return "auto" if vec is None else _label_for(vec)
 
 
 def _normalized_category(category: Any) -> str:
@@ -545,6 +653,9 @@ def _explicit(requested: Any) -> Any:
         return None
     if text.upper() in AXES:
         return _axis_vector(text.upper())
+    degrees = _parse_angle(text)
+    if degrees is not None:
+        return angle_direction(degrees)
     if text.startswith("custom(") and text.endswith(")"):
         text = text[len("custom(") : -1]
     parts = [p for p in text.replace(";", ",").split(",") if p.strip()]
@@ -597,12 +708,16 @@ def resolve_for_category(category: Any, rings: Any, requested: Any = "auto",
     op = _normalized_category(category)
     explicit = _explicit(requested)
     if explicit is not None:
+        manual_deg = None
+        if not isinstance(requested, (list, tuple, np.ndarray)):
+            manual_deg = _parse_angle(str(requested))
         return _make(
             explicit,
-            _label_for(explicit),
+            f"angle:{manual_deg:g}°" if manual_deg is not None else _label_for(explicit),
             "fixed",
             category=op or "other",
             requested=str(requested),
+            angle_deg=manual_deg if manual_deg is not None else angle_of_xy(explicit),
             note="人工指定方向，未做对称自检",
         )
 
@@ -631,7 +746,21 @@ def resolve_for_category(category: Any, rings: Any, requested: Any = "auto",
     elif op == "bending":
         return _resolve_bending(items, rings, scores, rounded, tol)
 
-    # shaping / 其它：硬约束「必须对称」
+    # shaping / 其它：优先「平面弯 → 弯曲平面法向」；直管 / 空间弯再回退三轴评分
+    normal = planar_bend_normal(rings)
+    if normal is not None:
+        degrees = angle_of_xy(normal)
+        angle_text = "竖直" if degrees is None else f"绕 Z {degrees:+.2f}°"
+        return _make(
+            normal,
+            _label_for(normal),
+            "bend_plane",
+            category=op or "other",
+            scores=rounded,
+            angle_deg=degrees,
+            note=f"平面弯：分型方向取弯曲平面法向（{angle_text}），分型面=弯曲平面",
+        )
+
     name, tied = _tied_min(scores)
     best = float(scores[name])
     if best > SYMMETRY_TOL:
