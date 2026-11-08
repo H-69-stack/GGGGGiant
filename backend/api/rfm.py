@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import tempfile
+import threading
+import time
 import uuid
 
 import numpy as np
@@ -119,6 +121,166 @@ def _require(sid):
     if sess is None:
         raise ValueError('会话不存在，请重新加载数据')
     return sess
+
+
+# ---------------------------------------------------------------------------
+# v1 口径：成型页选 121 时，先确保该件有 v1 测量缓存（没有就后台测）
+# ---------------------------------------------------------------------------
+_V1_TASKS = {}
+_V1_LOCK = threading.Lock()
+_V1_KEEP = 30
+
+
+def _v1_source(sess):
+    design = get_pp_design(int(sess.get('design_id') or 0), PP_DESIGN_DB)
+    if not design:
+        raise ValueError('工艺设计不存在，无法准备 v1 口径')
+    src = design.get('source_file_path') or ''
+    if not src or not os.path.isfile(src):
+        raise ValueError('工艺设计缺少原始管件文件，无法测量 v1 口径')
+    name = design.get('source_file_name') or os.path.basename(src)
+    part = os.path.splitext(os.path.basename(name))[0] or os.path.splitext(os.path.basename(src))[0]
+    return str(part), src, design
+
+
+def _v1_cache(part):
+    from core.entity import settings as entity_settings
+    return str(entity_settings.measured_path(part, 'v1'))
+
+
+def _v1_view(task):
+    return {k: task.get(k) for k in (
+        'task_id', 'status', 'progress', 'message', 'seconds', 'part',
+        'cached', 'error', 'started_at', 'measured_path',
+    )}
+
+
+def _v1_update(task_id, **fields):
+    with _V1_LOCK:
+        task = _V1_TASKS.get(task_id)
+        if task is not None:
+            task.update(fields)
+
+
+def _v1_worker(task_id, part, source, cache, force):
+    from core.entity import prepare_proc, settings as entity_settings
+    stop = threading.Event()
+    with _V1_LOCK:
+        task = _V1_TASKS.get(task_id)
+        if task is not None:
+            task['_stop'] = stop
+    state = {'pct': 0}
+
+    def log(line):
+        text = str(line or '')
+        pct = None
+        match = re.search(r'(\d+)\s*/\s*(\d+)', text)
+        if match:
+            done, total = int(match.group(1)), int(match.group(2))
+            if total >= 10 and 0 <= done <= total:
+                pct = int(100.0 * done / total)
+        if pct is None:
+            match = re.search(r'(\d+(?:\.\d+)?)\s*%', text)
+            if match:
+                pct = int(float(match.group(1)))
+        fields = {'message': text[-200:]} if text else {}
+        if pct is not None and pct > state['pct']:
+            state['pct'] = min(99, pct)
+            fields['progress'] = state['pct']
+        if fields:
+            _v1_update(task_id, **fields)
+
+    started = time.time()
+    try:
+        result = prepare_proc.run_prepare(
+            part=part,
+            step=source,
+            end_treatment='v1',
+            out_root=str(entity_settings.OUT_ROOT),
+            models=(),
+            force=bool(force),
+            log=log,
+            stop_event=stop,
+            timeout=7200.0,
+            measure_only=True,
+        )
+        _v1_update(
+            task_id, status='done', progress=100,
+            seconds=round(time.time() - started, 1),
+            measured_path=result.get('measured_path'),
+            cached=bool(result.get('cached')),
+            message='v1 测量完成',
+        )
+    except Exception as exc:  # noqa: BLE001 - 任务状态里报告
+        cancelled = type(exc).__name__ == 'PrepareCancelled'
+        _v1_update(
+            task_id,
+            status='cancelled' if cancelled else 'error',
+            seconds=round(time.time() - started, 1),
+            error=None if cancelled else str(exc),
+            message='已取消' if cancelled else f'v1 测量失败：{exc}',
+        )
+
+
+def _start_v1(sess, force=False):
+    if sess.get('operation') != 'shaping':
+        raise ValueError('只有成型/外径形腔需要 v1 口径')
+    part, source, _design = _v1_source(sess)
+    cache = _v1_cache(part)
+    if os.path.isfile(cache) and not force:
+        return {
+            'status': 'cached', 'cached': True, 'progress': 100,
+            'part': part, 'measured_path': cache,
+            'message': '已有 v1 测量缓存，直接复用',
+        }
+    with _V1_LOCK:
+        for existing in _V1_TASKS.values():
+            if existing.get('status') in ('running', 'cancelling'):
+                raise ValueError('已有 v1 测量在进行，请等它结束或先取消')
+        task_id = 'v1_' + uuid.uuid4().hex[:12]
+        task = {
+            'task_id': task_id, 'status': 'running', 'progress': 0,
+            'message': '正在启动 v1 测量…', 'part': part, 'cached': False,
+            'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        _V1_TASKS[task_id] = task
+        finished = [k for k, v in _V1_TASKS.items()
+                    if v.get('status') in ('done', 'error', 'cancelled')]
+        for key in finished[:-_V1_KEEP]:
+            _V1_TASKS.pop(key, None)
+    threading.Thread(
+        target=_v1_worker, args=(task_id, part, source, cache, force), daemon=True,
+    ).start()
+    return _v1_view(task)
+
+
+@rfm_bp.route('/v1/prepare', methods=['POST'])
+def v1_prepare():
+    data = _body()
+    sess = _require(data.get('session_id'))
+    return jsonify(success=True, **_start_v1(sess, bool(data.get('force'))))
+
+
+@rfm_bp.route('/v1/status/<task_id>')
+def v1_status(task_id):
+    with _V1_LOCK:
+        task = _V1_TASKS.get(task_id)
+    if task is None:
+        raise ValueError('v1 测量任务不存在或已过期')
+    return jsonify(success=True, **_v1_view(task))
+
+
+@rfm_bp.route('/v1/cancel/<task_id>', methods=['POST'])
+def v1_cancel(task_id):
+    with _V1_LOCK:
+        task = _V1_TASKS.get(task_id)
+        stop = task.get('_stop') if task else None
+    if task is None:
+        raise ValueError('v1 测量任务不存在或已过期')
+    if stop is not None:
+        stop.set()
+    _v1_update(task_id, status='cancelling', message='正在取消 v1 测量…')
+    return jsonify(success=True, **_v1_view(task))
 
 
 def check_measurement_quality(results):
@@ -311,6 +473,37 @@ def process():
     return jsonify(success=True, message='配置已保存，原生成结果已失效')
 
 
+def _v1_121_shape(sess, log):
+    """用该件的 v1 测量缓存导出成型外径形腔，再跑 121 保形。"""
+    from core.entity import checks, giant_adapter, rfm_bridge
+
+    part, _source, _design = _v1_source(sess)
+    cache = _v1_cache(part)
+    if not os.path.isfile(cache):
+        raise ValueError('该件还没有 v1 测量缓存，请先准备 v1 口径（后台测量约 5–30 分钟）')
+    root = os.path.join(str(DATA_DIR), 'rfm_v1', uuid.uuid4().hex[:10])
+    os.makedirs(root, exist_ok=True)
+    records = giant_adapter.export_models(
+        part=part, analysis=cache, out_dir=root,
+        models=['成型_外径形腔'], log=log, naming='key',
+    )
+    record = records.get('成型_外径形腔') or {}
+    if record.get('status') != 'ok' or not record.get('step'):
+        raise ValueError('v1 模型导出失败：' + str(record.get('reason') or '未知原因'))
+    out_step = os.path.join(root, 'shaping_cavity_v1_121.step')
+    built = rfm_bridge._build_selfref(
+        record['step'], out_step, '成型_外径形腔', 'shaping', log,
+    )
+    shape = checks.read_step(built.get('step') or out_step)
+    info = dict(built.get('info') or {})
+    info.update({
+        'route': '121', 'requested_route': '121', 'applied': True,
+        'caliber': 'v1', 'source_part': part,
+        'measured_path': cache,
+    })
+    return shape, info
+
+
 def _generate(kind):
     data = _body()
     sid = data.get('session_id')
@@ -347,23 +540,34 @@ def _generate(kind):
     # 反切模具是整块切出来的，不做 4 面化。
     entity_info = None
     if mold_info is None:
-        try:
-            from core.entity import rfm_bridge
-            conversion = rfm_bridge.convert_shape(
-                shape, op,
-                sections=sess.get('sections_full'),
-                kind=kind,
-                entity_route=data.get('entity_route') or data.get('route'),
-                log=lambda msg: logger.info('[entity] %s', msg),
+        requested = str(data.get('entity_route') or data.get('route') or '').strip().lower()
+        # 成型页选 121 = v1 测量口径 + 121 保形；扩口/压扁/压弯仍按当前工序外形。
+        if op == 'shaping' and not kind and requested in ('121', 'selfref', 'reference', '保形'):
+            shape, entity_info = _v1_121_shape(
+                sess, lambda msg: logger.info('[v1] %s', msg)
             )
-            shape = conversion['shape']
             mesh = mesh_from_shape(shape)
-            entity_info = conversion['info']
             quality = inspect_solid(shape)
-            logger.info('实体化完成：%s', rfm_bridge.describe(entity_info))
-        except Exception as exc:  # noqa: BLE001 - 实体化失败不拖垮原流程
-            entity_info = {'applied': False, 'error': str(exc)}
-            logger.warning('实体化失败，保留原模型：%s', exc)
+            from core.entity import rfm_bridge
+            logger.info('v1+121 实体化完成：%s', rfm_bridge.describe(entity_info))
+        else:
+            try:
+                from core.entity import rfm_bridge
+                conversion = rfm_bridge.convert_shape(
+                    shape, op,
+                    sections=sess.get('sections_full'),
+                    kind=kind,
+                    entity_route=data.get('entity_route') or data.get('route'),
+                    log=lambda msg: logger.info('[entity] %s', msg),
+                )
+                shape = conversion['shape']
+                mesh = mesh_from_shape(shape)
+                entity_info = conversion['info']
+                quality = inspect_solid(shape)
+                logger.info('实体化完成：%s', rfm_bridge.describe(entity_info))
+            except Exception as exc:  # noqa: BLE001 - 实体化失败不拖垮原流程
+                entity_info = {'applied': False, 'error': str(exc)}
+                logger.warning('实体化失败，保留原模型：%s', exc)
     else:
         entity_info = {'applied': False, 'reason': '反切模具不转 4 面实体'}
 

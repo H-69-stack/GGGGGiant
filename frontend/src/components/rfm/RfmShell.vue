@@ -50,6 +50,28 @@
           <el-option v-for="opt in routeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
         <span class="entity-route-hint">{{ routeHint }}</span>
+        <el-button
+          v-if="props.operation === 'shaping' && entityRoute === '121'"
+          size="small"
+          text
+          @click="remeasureV1"
+        >重新测量 v1</el-button>
+      </div>
+      <div v-if="v1Task && v1Task.status !== 'cached'" class="v1-status">
+        <el-progress
+          :percentage="v1Task.progress || 0"
+          :stroke-width="6"
+          :status="v1Task.status === 'error' ? 'exception' : undefined"
+          style="width: 220px"
+        />
+        <span class="v1-status-text">{{ v1Task.message || '准备 v1 口径…' }}</span>
+        <el-button
+          v-if="v1Task.status === 'running'"
+          size="small"
+          text
+          type="danger"
+          @click="cancelV1"
+        >取消</el-button>
       </div>
       <slot :config="config" />
       <MoldOutputOptions :config="config" />
@@ -142,7 +164,7 @@
 </template>
 
 <script setup>
-import { computed, ref, reactive, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
@@ -182,12 +204,14 @@ const viewerRef = ref(null)
 const outerViewerRef = ref(null)
 const cavityViewerRef = ref(null)
 const config = reactive({ mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
+const v1Task = ref(null)
+let v1Timer = null
 const cutaway = ref(true)
 const generatedConfig = ref('')
 const routeOptions = computed(() => (props.operation === 'shaping'
   ? [
     { value: 'c1', label: 'c1 外推（默认）' },
-    { value: '121', label: '121 保形（当前口径）' },
+    { value: '121', label: '121 保形（v1 口径）' },
     { value: 'pipe', label: 'pipe 重蒙皮' },
   ]
   : [
@@ -196,7 +220,7 @@ const routeOptions = computed(() => (props.operation === 'shaping'
     { value: '121', label: '121 保形（当前口径）' },
   ]))
 const routeHint = computed(() => (props.operation === 'shaping'
-  ? '121 用当前 STEP 截面保形，分型方向按弯曲平面法向自动判定；v1 口径只在「一体化流水线」里自动使用。'
+  ? '121 = v1 测量口径 + 121 保形：有 v1 缓存直接复用，没有会后台测量（显示进度，可取消）。'
   : 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'))
 const defaultEntityRoute = () => (props.operation === 'shaping' ? 'c1' : 'pipe')
 const entityRoute = ref(defaultEntityRoute())
@@ -270,6 +294,104 @@ watch(
   { immediate: true }
 )
 
+function stopV1Polling() {
+  if (v1Timer) {
+    clearInterval(v1Timer)
+    v1Timer = null
+  }
+}
+
+function pollV1(taskId) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    stopV1Polling()
+    v1Timer = setInterval(async () => {
+      try {
+        const res = await rfmApi.v1Status(taskId)
+        const task = res.data || {}
+        v1Task.value = { ...v1Task.value, ...task }
+        if (task.status === 'done') {
+          stopV1Polling()
+          resolve(task)
+        } else if (task.status === 'error') {
+          stopV1Polling()
+          reject(new Error(task.message || task.error || 'v1 测量失败'))
+        } else if (task.status === 'cancelled') {
+          stopV1Polling()
+          reject(new Error('已取消 v1 测量'))
+        } else if (Date.now() - started > 2 * 3600 * 1000) {
+          stopV1Polling()
+          reject(new Error('v1 测量超时'))
+        }
+      } catch (e) {
+        stopV1Polling()
+        reject(e)
+      }
+    }, 2000)
+  })
+}
+
+async function ensureV1(sid, force = false) {
+  if (props.operation !== 'shaping' || entityRoute.value !== '121') return
+  stopV1Polling()
+  v1Task.value = null
+  generatingStage.value = '正在检查 v1 测量缓存…'
+  const res = await rfmApi.prepareV1(sid, force)
+  const task = res.data || {}
+  v1Task.value = task
+  if (task.status === 'cached') {
+    ElMessage.info('已复用该件的 v1 测量缓存')
+    return
+  }
+  if (task.status !== 'running' && task.status !== 'cancelling') {
+    throw new Error(task.message || 'v1 测量启动失败')
+  }
+  // 测量期间放开 loading 遮罩，进度条和「取消」才点得到。
+  generating.value = false
+  generatingStage.value = '正在测量 v1 口径…'
+  try {
+    await pollV1(task.task_id)
+    ElMessage.success('v1 口径已就绪，继续生成 121 实体')
+  } finally {
+    generating.value = true
+  }
+}
+
+async function cancelV1() {
+  const task = v1Task.value
+  if (!task?.task_id) return
+  try {
+    await rfmApi.v1Cancel(task.task_id)
+    v1Task.value = { ...task, status: 'cancelling', message: '正在取消 v1 测量…' }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || e.message || '取消失败')
+  }
+}
+
+async function remeasureV1() {
+  const sid = rfmSessionId.value
+  if (!sid) {
+    ElMessage.warning('请先生成一次模型，再重新测量 v1 口径')
+    return
+  }
+  if (entityRoute.value !== '121') {
+    ElMessage.warning('请先把实体化路线切到 121')
+    return
+  }
+  try {
+    generating.value = false
+    await ensureV1(sid, true)
+    ElMessage.success('v1 口径已更新，请点击「生成模型」')
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || e.message || 'v1 测量失败')
+  } finally {
+    generating.value = false
+    generatingStage.value = '正在生成模型，请稍候…'
+  }
+}
+
+onBeforeUnmount(stopV1Polling)
+
 async function handleGenerate() {
   if (!rfmStore.hasSession) {
     ElMessage.warning('请先加载数据')
@@ -300,6 +422,7 @@ async function handleGenerate() {
     const processRes = await rfmApi.process(sid, effectiveConfig)
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
+    await ensureV1(sid)
     generatingStage.value = '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
     const genRes = await rfmApi.generate(sid, { entity_route: entityRoute.value })
     if (!genRes.data.success) {
@@ -454,6 +577,8 @@ async function handleDownloadCavity() {
 .entity-route-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .entity-route-label { font-size: 13px; color: #606266; }
 .entity-route-hint { font-size: 12px; color: #909399; }
+.v1-status { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+.v1-status-text { font-size: 12px; color: #606266; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .section-card { max-width: 1000px; }
 .viewer-wrap { margin-bottom: 12px; }
 </style>

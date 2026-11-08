@@ -30,6 +30,19 @@ export const rfmApi = {
     return api.post('/api/rfm/generate-mandrel', { session_id: sessionId, ...extra }, { timeout: 300000 })
   },
 
+  /** 成型 121：准备 v1 测量缓存（缺失时后台测量；已有缓存直接复用） */
+  prepareV1(sessionId, force = false) {
+    return api.post('/api/rfm/v1/prepare', { session_id: sessionId, force })
+  },
+
+  v1Status(taskId) {
+    return api.get(`/api/rfm/v1/status/${taskId}`)
+  },
+
+  v1Cancel(taskId) {
+    return api.post(`/api/rfm/v1/cancel/${taskId}`)
+  },
+
   downloadMandrel(sessionId) {
     return api.get(`/api/rfm/download-mandrel/${sessionId}`, { responseType: 'blob' })
   },
