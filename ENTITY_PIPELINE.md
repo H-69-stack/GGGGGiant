@@ -613,3 +613,13 @@ prepared`，报告与流程页直接引用。三种来源：
 - 前端 `AppLayout.vue` 用 `<keep-alive :max="12">` 包住 `<router-view>`：切换菜单不再销毁页面，上传/分析/优化的进度、结果与轮询得以保留（最多缓存 12 个页面）。
 - `vendor/pss/headless.py` 新增 `_hidden_window_kwargs()`：Windows 下 Popen / probe 传 `STARTUPINFO`（`STARTF_USESHOWWINDOW` + `SW_HIDE`）与 `CREATE_NO_WINDOW`，硬模成型/一体化调 `freecadcmd.exe` 时不再弹 CMD 窗口；非 Windows 返回空 dict。
 - `EntityPipeline.vue` 的 `loadFlow()` 末尾调用 `maybeAutoGenerate()`：当前件已有测量结果（`process_summary` 且无 error）、5 类模型都没有可用产物、且没有运行中任务时，自动 `startRun()` 一次（按件去重，失败不记，等上传测量结束后再由 `loadFlow` 重试）。上传完成后的轮询同样会走到这里，因此「上传分析 → 一体化自动生成 5 类实体」不需要再手点运行。
+
+## 18. 2026-11-08：成型页 121 = v1 测量口径 + 121 保形
+
+硬模成型页的 `121` 与流水线的 121 对齐：**先确保该件有 v1 测量缓存，再用本件 v1 口径导出的外径形腔 STEP 做保形重建**。
+
+- 设计记录 → 原始管件：`backend/api/rfm.py::_v1_source()` 读 `pp_design.source_file_name/source_file_path`，件号取文件名 stem。v1 缓存路径由 `settings.measured_path(part, "v1")` 给出（`<entity_out>/_cache/<件>_measured_v1.json`）。
+- 后台测量：`POST /api/rfm/v1/prepare {session_id, force}` → `_start_v1()`；缓存存在且非 force 直接返回 `status="cached"`；否则建 `v1_<12hex>` 任务，线程里调 `prepare_proc.run_prepare(..., end_treatment="v1", measure_only=True, timeout=7200)`，不占用 HTTP 连接。`GET /api/rfm/v1/status/<task_id>` 返回进度（从测量日志的 `a/b` 或百分比解析）与 `measured_path`；`POST /api/rfm/v1/cancel/<task_id>` 置停止事件，状态 `cancelling → cancelled`。同一时间只允许一个 v1 测量。
+- 生成：`POST /api/rfm/generate {entity_route:"121"}` 在成型工序走 `_v1_121_shape()`：`giant_adapter.export_models(part, cache, tmp, models=["成型_外径形腔"], naming="key")` → `rfm_bridge._build_selfref()`（自动弯曲平面法向）→ `checks.read_step()` 替换预览/下载；`entity.caliber="v1"`、`measured_path` 写进返回。
+- 前端 `RfmShell.vue`：选 121 时 `handleGenerate()` 先 `ensureV1(sid)`；缺缓存则进度条 + 取消，测完自动继续生成；有缓存提示复用。路线行另有「重新测量 v1」按钮（`force=true`，需已有一次生成的 session）。扩口/压扁/压弯的 121 仍按当前工序外形，不触发 v1 测量。
+- 实测（H0A3Z2-DT，design 1）：v1 测量 101,315,016 B / 约 17 min；页面 121 产出 4 面 / 1 实体 / 2 分型边 / 0 自由边 / valid，体积 1,024,836.221 mm³，分型方向 (0.8918, −0.4525, 0)，与流水线 v1+121 完全一致；约 58 s（含 c1 预处理）。取消路径实测 `cancelling → cancelled`，无残留 worker。
