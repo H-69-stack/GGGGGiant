@@ -607,3 +607,9 @@ prepared`，报告与流程页直接引用。三种来源：
 ## 16. 2026-11-06 追加：只输出推荐路线 + 多文件并行上传
 
 本轮改造后，流水线默认**不再自动补算工艺设计/道次**（/run 的 ensure_design 默认 false），只输出推荐工艺路线；人工判断参数后再导入数据库即可生成正式路线。上传接口支持一次多文件（iles 字段）并默认 2 路并行测量（GTAPP_UPLOAD_PARALLEL，1..8），单文件失败不拖累其它。接口字段、状态机与 measure_only 细节见 docs/ENTITY_PIPELINE_补充_2026-11-06.md。
+
+## 17. 2026-11-08：页面状态保留、隐藏 CMD、分析后自动生成
+
+- 前端 `AppLayout.vue` 用 `<keep-alive :max="12">` 包住 `<router-view>`：切换菜单不再销毁页面，上传/分析/优化的进度、结果与轮询得以保留（最多缓存 12 个页面）。
+- `vendor/pss/headless.py` 新增 `_hidden_window_kwargs()`：Windows 下 Popen / probe 传 `STARTUPINFO`（`STARTF_USESHOWWINDOW` + `SW_HIDE`）与 `CREATE_NO_WINDOW`，硬模成型/一体化调 `freecadcmd.exe` 时不再弹 CMD 窗口；非 Windows 返回空 dict。
+- `EntityPipeline.vue` 的 `loadFlow()` 末尾调用 `maybeAutoGenerate()`：当前件已有测量结果（`process_summary` 且无 error）、5 类模型都没有可用产物、且没有运行中任务时，自动 `startRun()` 一次（按件去重，失败不记，等上传测量结束后再由 `loadFlow` 重试）。上传完成后的轮询同样会走到这里，因此「上传分析 → 一体化自动生成 5 类实体」不需要再手点运行。

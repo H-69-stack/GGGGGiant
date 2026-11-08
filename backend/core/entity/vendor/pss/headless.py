@@ -38,6 +38,24 @@ def _render_runner_code(runner=None) -> str:
     return 'exec(compile(open(r"%s", encoding="utf-8").read(), "runner", "exec"))' % str(path)
 
 
+def _hidden_window_kwargs():
+    """Windows 下隐藏控制台窗口；freecadcmd.exe 是控制台程序。
+
+    打包版用 pythonw 启动，没有自己的控制台，每次 Popen freecadcmd 都会
+    新弹一个黑窗。STARTF_USESHOWWINDOW + SW_HIDE 隐藏窗口，
+    CREATE_NO_WINDOW 再保证不创建控制台。非 Windows 返回空 dict。
+    """
+    if os.name != "nt":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        "startupinfo": startupinfo,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+
+
 def available():
     """(是否可用, freecadcmd 路径或原因) —— 只查文件，不启动进程。"""
     exe = config.freecad_cmd()
@@ -110,7 +128,8 @@ def run(step_path, out_dir, options=None, log=None, *, jobs_dir=None, timeout=12
     try:
         proc = subprocess.Popen([exe_path, "-c", code], text=True, encoding="utf-8",
                                 errors="replace", stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=env, cwd=workdir)
+                                stderr=subprocess.PIPE, env=env, cwd=workdir,
+                                **_hidden_window_kwargs())
     except OSError as exc:
         raise HeadlessError("FreeCADCmd 启动失败：%s（%s）" % (exc, exe_path)) from None
     if proc_control is not None:
@@ -180,7 +199,8 @@ def cold_start_seconds(exe=None, timeout=120, log=None):
     try:
         proc = subprocess.run([exe_path, "-c", "print('ok')"], text=True, encoding="utf-8",
                               errors="replace", capture_output=True, env=env,
-                              cwd=str(config.ROOT), timeout=timeout)
+                              cwd=str(config.ROOT), timeout=timeout,
+                              **_hidden_window_kwargs())
     except Exception as exc:  # noqa: BLE001
         if log:
             log("冷启动测量失败：%s" % exc)

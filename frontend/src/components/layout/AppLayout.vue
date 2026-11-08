@@ -4,7 +4,13 @@
     <div class="main-area" :class="{ 'sidebar-collapsed': appStore.sidebarCollapsed }">
       <AppHeader />
       <main class="main-content">
-        <router-view />
+        <!-- 保留页面状态：切到别的菜单再回来时，加载/计算结果和轮询不丢。
+             最多缓存 12 个页面，避免长时间使用后内存无限增长。 -->
+        <router-view v-slot="{ Component }">
+          <keep-alive :max="12">
+            <component :is="Component" />
+          </keep-alive>
+        </router-view>
       </main>
     </div>
   </div>
