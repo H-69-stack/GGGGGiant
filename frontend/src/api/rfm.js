@@ -22,12 +22,12 @@ export const rfmApi = {
   },
 
   /** Generate belling cavity model (belling only) */
-  generateCavity(sessionId) {
-    return api.post('/api/rfm/generate-cavity', { session_id: sessionId }, { timeout: 300000 })
+  generateCavity(sessionId, extra = {}) {
+    return api.post('/api/rfm/generate-cavity', { session_id: sessionId, ...extra }, { timeout: 300000 })
   },
 
-  generateMandrel(sessionId) {
-    return api.post('/api/rfm/generate-mandrel', { session_id: sessionId }, { timeout: 300000 })
+  generateMandrel(sessionId, extra = {}) {
+    return api.post('/api/rfm/generate-mandrel', { session_id: sessionId, ...extra }, { timeout: 300000 })
   },
 
   downloadMandrel(sessionId) {

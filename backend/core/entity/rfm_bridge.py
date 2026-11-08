@@ -58,6 +58,31 @@ def _read_shape(step_path: str):
     return read_shape(step_path)
 
 
+def _sections_payload_from_step(step_path: str) -> list:
+    """把工序实体的 STEP 截面转成 c1 加载器认识的 measured 结构。
+
+    成型以外的工序（扩口/压扁/压弯）不能拿原始管件截面跑 c1，否则会把
+    芯轴/型腔重建成原管外形；这里从刚生成的外形上提截面，再做 c1 外推。
+    """
+    from .routes import selfref
+
+    rings = selfref.sections_from_step(step_path)
+    payload = []
+    for ring in rings:
+        payload.append({
+            "position": ring["centroid"].tolist(),
+            "outline_3d": ring["points"].tolist(),
+            "normal": ring["normal"].tolist(),
+            "basis_u": ring["side"].tolist(),
+            "basis_v": ring["up"].tolist(),
+            "perimeter": float(ring.get("perimeter") or 0.0),
+            "cumulative_length": float(ring.get("t") or 0.0),
+            "measurement_status": "measured",
+            "measurement_source": "shape_extract",
+        })
+    return payload
+
+
 def _build_c1(sections: list, key: str, work_dir: str, log) -> dict:
     """C1 外推：会话截面 → 4 面实体（进程内 OCP）。"""
     from .routes import c1 as c1_route
@@ -180,6 +205,8 @@ def convert_shape(
         explicit = "121"
     elif choice in ("c1", "extrapolate", "外推"):
         explicit = "c1"
+    elif choice in ("pipe", "freecad", "重蒙皮"):
+        explicit = "pipe"
     volume_before = None
     try:
         from core.common.solid_geometry import volume as shape_volume
@@ -212,6 +239,15 @@ def convert_shape(
                 used = "121"
             except Exception as exc:  # noqa: BLE001 - 保形失败退回 pipe
                 fallback_reason = f"121 保形失败：{exc}"
+        elif explicit == "c1":
+            try:
+                source_sections = sections if (operation == "shaping" and sections) else _sections_payload_from_step(_ensure_source_step())
+                built = _build_c1(source_sections, key, work_dir, log)
+                used = "c1"
+            except Exception as exc:  # noqa: BLE001 - 退化到 pipe / 保形
+                fallback_reason = f"c1 失败：{exc}"
+        elif explicit == "pipe":
+            pass
         elif default_route == "c1" and sections:
             try:
                 built = _build_c1(sections, key, work_dir, log)

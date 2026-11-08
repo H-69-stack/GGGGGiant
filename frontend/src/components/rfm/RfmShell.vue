@@ -44,13 +44,12 @@
     >
       <template #header><span>操作参数</span></template>
       <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
-      <div v-if="props.operation === 'shaping'" class="entity-route-row">
+      <div class="entity-route-row">
         <span class="entity-route-label">实体化路线</span>
         <el-select v-model="entityRoute" size="small" style="width: 230px">
-          <el-option label="c1 外推（默认）" value="c1" />
-          <el-option label="121 保形（分型更稳）" value="121" />
+          <el-option v-for="opt in routeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
-        <span class="entity-route-hint">121 用参考截面保形，分型边落在对称极点；弯管建议选 121。</span>
+        <span class="entity-route-hint">{{ routeHint }}</span>
       </div>
       <slot :config="config" />
       <MoldOutputOptions :config="config" />
@@ -185,13 +184,28 @@ const cavityViewerRef = ref(null)
 const config = reactive({ mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
 const cutaway = ref(true)
 const generatedConfig = ref('')
-const entityRoute = ref('c1')
-const generatedRoute = ref('c1')
+const routeOptions = computed(() => (props.operation === 'shaping'
+  ? [
+    { value: 'c1', label: 'c1 外推（默认）' },
+    { value: '121', label: '121 保形（分型更稳）' },
+    { value: 'pipe', label: 'pipe 重蒙皮' },
+  ]
+  : [
+    { value: 'pipe', label: 'pipe 重蒙皮（默认）' },
+    { value: 'c1', label: 'c1 外推（4 面）' },
+    { value: '121', label: '121 保形' },
+  ]))
+const routeHint = computed(() => (props.operation === 'shaping'
+  ? '121 用参考截面保形，分型边落在对称极点；弯管建议选 121。'
+  : 'pipe 为默认；c1 直接按截面外推成 4 面实体，121 用参考截面保形。'))
+const defaultEntityRoute = () => (props.operation === 'shaping' ? 'c1' : 'pipe')
+const entityRoute = ref(defaultEntityRoute())
+const generatedRoute = ref(defaultEntityRoute())
 const entityInfo = ref(null)
 const entityMandrelInfo = ref(null)
 const entityCavityInfo = ref(null)
 const configChanged = computed(() => generatedConfig.value !== JSON.stringify(config)
-  || (props.operation === 'shaping' && generatedRoute.value !== entityRoute.value))
+  || generatedRoute.value !== entityRoute.value)
 
 function fmtVolume(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
@@ -221,8 +235,8 @@ watch(
   () => {
     if (!rfmStore.hasSession) return
     sessionReady.value = false
-    entityRoute.value = 'c1'
-    generatedRoute.value = 'c1'
+    entityRoute.value = defaultEntityRoute()
+    generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
     for (const key of Object.keys(config)) delete config[key]
     Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
@@ -287,7 +301,7 @@ async function handleGenerate() {
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
     generatingStage.value = '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
-    const genRes = await rfmApi.generate(sid, props.operation === 'shaping' ? { entity_route: entityRoute.value } : {})
+    const genRes = await rfmApi.generate(sid, { entity_route: entityRoute.value })
     if (!genRes.data.success) {
       ElMessage.error(genRes.data.message || '生成失败')
       return
@@ -318,7 +332,7 @@ async function handleGenerate() {
     }
     if (props.operation === 'belling') {
       generatingStage.value = '正在生成扩口芯轴…'
-      const mandrelRes = genRes.data.model_kind === 'mandrel' ? genRes : await rfmApi.generateMandrel(sid)
+      const mandrelRes = genRes.data.model_kind === 'mandrel' ? genRes : await rfmApi.generateMandrel(sid, { entity_route: entityRoute.value })
       if (!mandrelRes.data.success) throw new Error(mandrelRes.data.message || '芯轴生成失败')
       hasMandrel.value = true
       mandrelInfo.value = mandrelRes.data.belling_profile
@@ -328,7 +342,7 @@ async function handleGenerate() {
       mandrelPreviewKey.value++
       activePreviewTab.value = 'mandrel'
       generatingStage.value = '芯轴已生成，正在生成扩口型腔…'
-      const cavityRes = await rfmApi.generateCavity(sid)
+      const cavityRes = await rfmApi.generateCavity(sid, { entity_route: entityRoute.value })
       if (!cavityRes.data.success) throw new Error(cavityRes.data.message || '扩口型腔生成失败')
       hasCavityModel.value = true
       cavityInfo.value = cavityRes.data.belling_profile
