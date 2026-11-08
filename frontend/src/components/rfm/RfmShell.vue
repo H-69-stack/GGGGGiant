@@ -187,17 +187,17 @@ const generatedConfig = ref('')
 const routeOptions = computed(() => (props.operation === 'shaping'
   ? [
     { value: 'c1', label: 'c1 外推（默认）' },
-    { value: '121', label: '121 保形（分型更稳）' },
+    { value: '121', label: '121 保形（当前口径）' },
     { value: 'pipe', label: 'pipe 重蒙皮' },
   ]
   : [
     { value: 'pipe', label: 'pipe 重蒙皮（默认）' },
     { value: 'c1', label: 'c1 外推（4 面）' },
-    { value: '121', label: '121 保形' },
+    { value: '121', label: '121 保形（当前口径）' },
   ]))
 const routeHint = computed(() => (props.operation === 'shaping'
-  ? '121 用参考截面保形，分型边落在对称极点；弯管建议选 121。'
-  : 'pipe 为默认；c1 直接按截面外推成 4 面实体，121 用参考截面保形。'))
+  ? '121 用当前 STEP 截面保形，分型方向按弯曲平面法向自动判定；v1 口径只在「一体化流水线」里自动使用。'
+  : 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'))
 const defaultEntityRoute = () => (props.operation === 'shaping' ? 'c1' : 'pipe')
 const entityRoute = ref(defaultEntityRoute())
 const generatedRoute = ref(defaultEntityRoute())

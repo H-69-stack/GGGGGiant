@@ -141,12 +141,29 @@ def _build_pipe(step_path: str, key: str, work_dir: str, log) -> dict:
 def _build_selfref(step_path: str, out_step: str, key: str, op: str, log) -> dict:
     from .routes import selfref
 
+    # 页面里的 121 与流水线一样按「类别规则」自动定分型方向（平面弯 → 弯曲
+    # 平面法向），否则 build_from_step 会退回截面自带的三轴对称评分，弯管就会
+    # 切在偏了 20~30° 的 ±X 上。
+    direction = None
+    try:
+        rings = selfref.sections_from_step(step_path)
+        resolved = selfref._direction_from_rules(
+            rings, (op, key), log or (lambda _m: None), "[RFM]"
+        )
+        direction = resolved.get("vector")
+        if log:
+            log(f"[RFM] 121 保形分型方向 {resolved.get('label')}（rule={resolved.get('rule')}）")
+    except Exception as exc:  # noqa: BLE001 - 方向失败仍可退回三轴评分
+        if log:
+            log(f"[RFM] 121 保形分型方向自动解析失败（{exc}），退回截面自带对称轴")
+
     report = selfref.build_from_step(
         step_path,
         out_step,
         part="RFM",
         key=key,
         op=op,
+        direction=direction,
         log=log,
     )
     info = {
