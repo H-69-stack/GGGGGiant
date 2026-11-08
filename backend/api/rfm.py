@@ -353,6 +353,7 @@ def _generate(kind):
                 shape, op,
                 sections=sess.get('sections_full'),
                 kind=kind,
+                entity_route=(data.get('entity_route') or data.get('route')) if op == 'shaping' else None,
                 log=lambda msg: logger.info('[entity] %s', msg),
             )
             shape = conversion['shape']

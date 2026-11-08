@@ -44,6 +44,14 @@
     >
       <template #header><span>操作参数</span></template>
       <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
+      <div v-if="props.operation === 'shaping'" class="entity-route-row">
+        <span class="entity-route-label">实体化路线</span>
+        <el-select v-model="entityRoute" size="small" style="width: 230px">
+          <el-option label="c1 外推（默认）" value="c1" />
+          <el-option label="121 保形（分型更稳）" value="121" />
+        </el-select>
+        <span class="entity-route-hint">121 用参考截面保形，分型边落在对称极点；弯管建议选 121。</span>
+      </div>
       <slot :config="config" />
       <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
@@ -177,10 +185,13 @@ const cavityViewerRef = ref(null)
 const config = reactive({ mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
 const cutaway = ref(true)
 const generatedConfig = ref('')
+const entityRoute = ref('c1')
+const generatedRoute = ref('c1')
 const entityInfo = ref(null)
 const entityMandrelInfo = ref(null)
 const entityCavityInfo = ref(null)
-const configChanged = computed(() => generatedConfig.value !== JSON.stringify(config))
+const configChanged = computed(() => generatedConfig.value !== JSON.stringify(config)
+  || (props.operation === 'shaping' && generatedRoute.value !== entityRoute.value))
 
 function fmtVolume(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
@@ -210,6 +221,8 @@ watch(
   () => {
     if (!rfmStore.hasSession) return
     sessionReady.value = false
+    entityRoute.value = 'c1'
+    generatedRoute.value = 'c1'
     analysisWarnings.value = ''
     for (const key of Object.keys(config)) delete config[key]
     Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
@@ -274,7 +287,7 @@ async function handleGenerate() {
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
     generatingStage.value = '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
-    const genRes = await rfmApi.generate(sid)
+    const genRes = await rfmApi.generate(sid, props.operation === 'shaping' ? { entity_route: entityRoute.value } : {})
     if (!genRes.data.success) {
       ElMessage.error(genRes.data.message || '生成失败')
       return
@@ -340,6 +353,7 @@ async function handleGenerate() {
     sessionReady.value = true
     rfmStore.rememberProcessConfig(props.operation, effectiveConfig)
     generatedConfig.value = JSON.stringify(config)
+    generatedRoute.value = entityRoute.value
     emit('generated')
     ElMessage.success(props.operation === 'belling' ? '扩口芯轴与型腔已生成' : genRes.data.model_kind === 'mold' ? '反切模具生成成功' : '模型生成成功')
   } catch (e) {
@@ -423,6 +437,9 @@ async function handleDownloadCavity() {
 
 <style scoped>
 .rfm-shell { display: flex; flex-direction: column; gap: 16px; }
+.entity-route-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.entity-route-label { font-size: 13px; color: #606266; }
+.entity-route-hint { font-size: 12px; color: #909399; }
 .section-card { max-width: 1000px; }
 .viewer-wrap { margin-bottom: 12px; }
 </style>

@@ -17,8 +17,8 @@ export const rfmApi = {
   },
 
   /** Generate 3D model */
-  generate(sessionId) {
-    return api.post('/api/rfm/generate', { session_id: sessionId }, { timeout: 300000 })
+  generate(sessionId, extra = {}) {
+    return api.post('/api/rfm/generate', { session_id: sessionId, ...extra }, { timeout: 300000 })
   },
 
   /** Generate belling cavity model (belling only) */

@@ -148,6 +148,7 @@ def convert_shape(
     kind: str = "",
     keep_dir: Optional[str] = None,
     log=None,
+    entity_route: Optional[str] = None,
 ) -> dict:
     """把刚生成的 shape 转成 4 面实体。
 
@@ -172,7 +173,13 @@ def convert_shape(
     """
     started = time.perf_counter()
     key = model_key(operation, kind)
-    route = contracts.default_route(key)
+    default_route = contracts.default_route(key)
+    choice = str(entity_route or "").strip().lower()
+    explicit = ""
+    if choice in ("121", "selfref", "reference", "reference_121", "保形"):
+        explicit = "121"
+    elif choice in ("c1", "extrapolate", "外推"):
+        explicit = "c1"
     volume_before = None
     try:
         from core.common.solid_geometry import volume as shape_volume
@@ -198,7 +205,14 @@ def convert_shape(
             return src_step
 
         built = None
-        if route == "c1" and sections:
+        if explicit == "121":
+            try:
+                out_step = os.path.join(work_dir, "selfref.step")
+                built = _build_selfref(_ensure_source_step(), out_step, key, operation, log)
+                used = "121"
+            except Exception as exc:  # noqa: BLE001 - 保形失败退回 pipe
+                fallback_reason = f"121 保形失败：{exc}"
+        elif default_route == "c1" and sections:
             try:
                 built = _build_c1(sections, key, work_dir, log)
                 used = "c1"
@@ -240,8 +254,10 @@ def convert_shape(
         info.update(
             {
                 "applied": True,
+                "route": "121" if used == "121" else used,
                 "model_key": key,
-                "default_route": route,
+                "default_route": default_route,
+                "requested_route": explicit or "auto",
                 "volume_before": volume_before,
                 "fallback": fallback_reason,
                 "seconds": round(time.perf_counter() - started, 3),
