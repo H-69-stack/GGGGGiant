@@ -63,14 +63,12 @@ class StepUploadTests(unittest.TestCase):
                 # Latest upstream requires an explicit automatic/manual profile choice.
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid, 'profile_choice': 'auto'}).status_code, 200)
-                pp._pp_sessions[sid]['results']['analysis_quality']['review_station_count'] = 1
-                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
+                # PP optimization intentionally no longer blocks on review flags
+                # (quality warnings live on the analysis page); the TP/RFM gate is
+                # covered by tests/test_measurement_gate.py.
                 for endpoint in ('apply-to-tab3',):
                     allowed = client.post('/api/pp/' + endpoint, json={'session_id': sid, 'pp_method': 'Taper+TP抽+扩口'})
                     self.assertEqual(allowed.status_code, 200)
-                pp._pp_sessions[sid]['results']['analysis_quality']['review_station_count'] = 0
-                pp._pp_sessions[sid]['results']['analysis_quality']['rejected_sections'] = [{'reason': 'open_contour'}]
-                self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
                 preview = client.get('/api/pp/stl-file/' + sid)
                 self.assertEqual(preview.status_code, 200)
                 triangles = struct.unpack('<I', preview.data[80:84])[0]

@@ -7,6 +7,27 @@
         </div>
       </template>
 
+      <el-alert
+        v-if="qaBlock"
+        type="error"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+      >
+        <template #title>{{ qaBlock.message }}</template>
+        <div class="qa-block-body">
+          <span>
+            待复核 {{ qaBlock.review?.review_station_count || 0 }} 站<template
+              v-if="qaBlock.review?.max_normal_deviation_deg != null"
+            >，最大法向偏差 {{ Number(qaBlock.review.max_normal_deviation_deg).toFixed(2) }}°</template>。
+            若确认只是测量噪声，可人工放行后继续。
+          </span>
+          <el-button type="warning" size="small" :loading="qaAckLoading" @click="ackReview">
+            确认放行并继续
+          </el-button>
+        </div>
+      </el-alert>
+
       <el-form :model="form" label-width="120px" class="calc-form">
         <el-form-item label="数据来源">
           <el-radio-group v-model="form.loadMode">
@@ -164,7 +185,7 @@
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
 import { saveBlob, saveZipResponse, exportErrorMessage } from '@/utils/download'
@@ -199,6 +220,37 @@ const viz3dHtml = ref('')
 const loadingViz3d = ref(false)
 const moldPreviewUrl = ref('')
 const moldSessionId = ref('')
+const qaBlock = ref(null)
+const qaAckLoading = ref(false)
+
+async function ackReview() {
+  const info = qaBlock.value
+  if (!info?.tube_id) return
+  try {
+    await ElMessageBox.confirm(
+      '放行后该管件的待复核标记会被记录为“已人工确认”，TP/硬模等页面将允许继续使用这份测量数据。仅在确认偏差属于测量噪声时使用。',
+      '确认放行测量校核',
+      { type: 'warning', confirmButtonText: '确认放行', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  qaAckLoading.value = true
+  try {
+    const res = await axios.post(`/api/pp/tubes/${info.tube_id}/ack-review`, { note: 'TP 页面人工确认放行' })
+    if (res.data?.success) {
+      ElMessage.success('已放行，正在重新加载…')
+      qaBlock.value = null
+      await handleLoad()
+    } else {
+      ElMessage.error(res.data?.message || '放行失败')
+    }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || '放行失败')
+  } finally {
+    qaAckLoading.value = false
+  }
+}
 
 function applyProfileResponse(data) {
   if (data.profile_ready) {
@@ -364,6 +416,7 @@ async function handleLoad() {
     return
   }
   loadingLoad.value = true
+  qaBlock.value = null
   try {
     let res
     if (form.loadMode === 'dxf') {
@@ -394,7 +447,17 @@ async function handleLoad() {
       ElMessage.error(res.data.message || '加载失败')
     }
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || '加载失败')
+    const data = e.response?.data || {}
+    if (data.code === 'measurement_review') {
+      qaBlock.value = {
+        message: data.message,
+        tube_id: data.tube_id,
+        review: data.review || {},
+      }
+      ElMessage.warning('测量数据存在待复核截面，可在页面上人工确认放行')
+    } else {
+      ElMessage.error(data.message || '加载失败')
+    }
   } finally {
     loadingLoad.value = false
   }
@@ -425,7 +488,13 @@ async function handleCalculate() {
       ElMessage.error(res.data.message || '计算失败')
     }
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || '计算失败')
+    const data = e.response?.data || {}
+    if (data.code === 'measurement_review') {
+      qaBlock.value = { message: data.message, review: data.review, tube_id: data.tube_id }
+      ElMessage.error(data.message)
+    } else {
+      ElMessage.error(data.message || '计算失败')
+    }
   } finally {
     loadingCalc.value = false
   }

@@ -119,7 +119,13 @@ def load_design():
             try:
                 check_measurement_quality(source.get('results') or {})
             except ValueError as exc:
-                return jsonify(success=False, message=str(exc)), 400
+                return jsonify(
+                    success=False,
+                    message=str(exc),
+                    code='measurement_review',
+                    tube_id=int(design['source_tube_id']),
+                    review=getattr(exc, 'details', None),
+                ), 400
 
     params_table = _tp_params_from_design(design)
     params = {row['参数']: row['值'] for row in params_table}
@@ -552,7 +558,17 @@ def generate_mold():
         })
 
     except ValueError as e:
-        return jsonify({'success': False, 'message': str(e)}), 400
+        payload = {'success': False, 'message': str(e)}
+        details = getattr(e, 'details', None)
+        if details:
+            payload['code'] = 'measurement_review'
+            payload['review'] = details
+            design_id = data.get('design_id')
+            if design_id:
+                design_row = get_design(int(design_id))
+                if design_row and design_row.get('source_tube_id'):
+                    payload['tube_id'] = int(design_row['source_tube_id'])
+        return jsonify(payload), 400
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({'success': False, 'message': f'生成失败: {e}'}), 500

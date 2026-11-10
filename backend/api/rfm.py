@@ -283,12 +283,101 @@ def v1_cancel(task_id):
     return jsonify(success=True, **_v1_view(task))
 
 
-def check_measurement_quality(results):
+_QA_AUTO_PASS_MAX_STATIONS = 3
+_QA_AUTO_PASS_MAX_NORMAL_DEG = 3.0
+_QA_STRICT = os.environ.get('GTAPP_QA_STRICT', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def measurement_review_summary(results):
+    """Describe the review flags on a stored measurement (no exception raised)."""
     quality = results.get('analysis_quality') or {}
     sections = results.get('measured_sections_full') or results.get('sections_full') or []
-    if (quality.get('review_station_count', 0) or quality.get('rejected_sections')
-            or any(s.get('measurement_status') == 'needs_review' for s in sections)):
-        raise ValueError('管件测量未通过校核，存在待复核或缺失截面；请先修正读取结果')
+    flagged = [s for s in sections if s.get('measurement_status') == 'needs_review']
+    rejected = quality.get('rejected_sections') or []
+    try:
+        count = int(quality.get('review_station_count') or 0)
+    except (TypeError, ValueError):
+        count = 0
+    count = max(count, len(flagged))
+    max_normal = quality.get('max_normal_deviation_deg')
+    for section in flagged:
+        value = section.get('normal_deviation_deg')
+        if value is not None and (max_normal is None or float(value) > float(max_normal)):
+            max_normal = value
+    max_residual = quality.get('max_centroid_residual_mm')
+    for section in flagged:
+        value = section.get('centroid_residual_mm')
+        if value is not None and (max_residual is None or float(value) > float(max_residual)):
+            max_residual = value
+    wall_bad = any(
+        float(s.get('wall_thickness_min') or 0) < 0.1 * float(s.get('wall_thickness') or 0)
+        for s in flagged
+    )
+    try:
+        normal_value = float(max_normal) if max_normal is not None else None
+    except (TypeError, ValueError):
+        normal_value = None
+    try:
+        residual_value = float(max_residual) if max_residual is not None else None
+    except (TypeError, ValueError):
+        residual_value = None
+    blocked = bool(count or rejected or flagged)
+    auto_passable = bool(
+        blocked
+        and not rejected
+        and 0 < count <= _QA_AUTO_PASS_MAX_STATIONS
+        and normal_value is not None
+        and normal_value <= _QA_AUTO_PASS_MAX_NORMAL_DEG
+        and not wall_bad
+        and (residual_value is None or residual_value <= 0.2)
+    )
+    return {
+        'blocked': blocked,
+        'review_station_count': count,
+        'rejected_count': len(rejected),
+        'max_normal_deviation_deg': normal_value,
+        'max_centroid_residual_mm': residual_value,
+        'wall_thickness_abnormal': wall_bad,
+        'acknowledged': bool(quality.get('review_acknowledged')),
+        'auto_passable': auto_passable,
+        'auto_pass_max_stations': _QA_AUTO_PASS_MAX_STATIONS,
+        'auto_pass_max_normal_deg': _QA_AUTO_PASS_MAX_NORMAL_DEG,
+    }
+
+
+def check_measurement_quality(results, *, auto_pass=True):
+    """Block clearly unreliable measurements, warn through tiny ones.
+
+    A single station at 2.1° used to block the whole design with no way for the
+    operator to continue. Stations that only squeak past the 2° normal threshold
+    (<=3 stations, <=3°, no rejected/thin/centroid problems) now pass with a
+    warning; the UI can also persist an explicit operator acknowledgement.
+    """
+    info = measurement_review_summary(results)
+    if not info['blocked']:
+        return info
+    if info['acknowledged'] and not info['rejected_count']:
+        logger.info('管件测量待复核截面已由操作员确认放行：%s 站', info['review_station_count'])
+        return info
+    if auto_pass and not _QA_STRICT and info['auto_passable']:
+        logger.warning(
+            '管件测量存在 %s 个微小超差截面（最大法向偏差 %.3f°），按微小偏差自动放行',
+            info['review_station_count'],
+            info['max_normal_deviation_deg'] or 0.0,
+        )
+        info['auto_passed'] = True
+        return info
+    detail = ''
+    if info['review_station_count']:
+        detail = f'（{info["review_station_count"]} 个待复核截面'
+        if info['max_normal_deviation_deg'] is not None:
+            detail += f'，最大法向偏差 {info["max_normal_deviation_deg"]:.2f}°'
+        detail += '）'
+    elif info['rejected_count']:
+        detail = f'（{info["rejected_count"]} 个截面被剔除）'
+    error = ValueError('管件测量未通过校核，存在待复核或缺失截面；请先修正读取结果' + detail)
+    error.details = info
+    raise error
 
 
 def _sections_for_rfm(results):

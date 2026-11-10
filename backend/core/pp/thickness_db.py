@@ -493,6 +493,7 @@ def save_full_analysis(
 
         centerline_length = float(
             payload.get('centerline_length')
+            or payload.get('center_line_length')
             or (payload.get('center_line') or {}).get('total_length')
             or 0.0
         )
@@ -580,6 +581,41 @@ def get_full_analysis(tube_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | No
         return None
 
 
+def acknowledge_review(tube_id: int, *, note: str = "", db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Mark a stored measurement's minor review flags as human-acknowledged.
+
+    Only the ``analysis_quality`` block is touched; section records keep their
+    measured values and their ``needs_review`` status so the UI can still show
+    what was flagged. The TP/RFM gate treats ``review_acknowledged`` as an
+    explicit operator override.
+    """
+    try:
+        conn = init_database(db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT analysis_payload FROM tube_analysis WHERE id = ?", (tube_id,))
+        row = cursor.fetchone()
+        if not row or row[0] is None:
+            conn.close()
+            return False
+        payload = pickle.loads(row[0])
+        quality = dict(payload.get('analysis_quality') or {})
+        quality['review_acknowledged'] = True
+        quality['review_acknowledged_at'] = _now_local_sql()
+        if note:
+            quality['review_acknowledged_note'] = str(note)[:500]
+        payload['analysis_quality'] = quality
+        cursor.execute(
+            "UPDATE tube_analysis SET analysis_payload = ? WHERE id = ?",
+            (pickle.dumps(payload), tube_id),
+        )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception:
+        logger.exception("acknowledge_review 失败 tube_id=%s", tube_id)
+        return False
+
+
 def rename_tube(tube_id: int, new_display_name: str, db_path: str = DEFAULT_DB_PATH) -> bool:
     """Update the display_name column for a saved tube."""
     if not new_display_name:
@@ -597,6 +633,37 @@ def rename_tube(tube_id: int, new_display_name: str, db_path: str = DEFAULT_DB_P
         return ok
     except Exception as exc:
         logger.error("rename_tube 失败: %s", exc)
+        return False
+
+
+def update_centerline_length(
+    tube_id: int, length: float, db_path: str = DEFAULT_DB_PATH
+) -> bool:
+    """Backfill ``centerline_length`` when it was persisted as 0.
+
+    老的入库链路（一体化流水线上传）只写了 ``center_line_length``，列表页
+    因此显示「L 0.0 mm」。加载时算出了正确值就顺手写回，避免每次都要重算。
+    """
+    try:
+        value = float(length or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if value <= 0:
+        return False
+    try:
+        conn = init_database(db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE tube_analysis SET centerline_length = ? "
+            "WHERE id = ? AND (centerline_length IS NULL OR centerline_length <= 0)",
+            (value, tube_id),
+        )
+        ok = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return ok
+    except Exception as exc:
+        logger.error("update_centerline_length 失败: %s", exc)
         return False
 
 

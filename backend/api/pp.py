@@ -27,6 +27,7 @@ from core.pp.thickness_db import (
     init_database, list_database_tubes, get_tube_by_id,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
     save_full_analysis, get_full_analysis, rename_tube, get_source_file_path,
+    update_centerline_length, acknowledge_review,
 )
 from core.pp.design_db import (
     save_design as save_pp_design,
@@ -991,6 +992,23 @@ def tubes_load():
         results.setdefault('L4', 0)
         results.setdefault('segments', record.get('segments') or {})
 
+        # 一体化流水线上传入库的记录只有 sections_full（测量结束直接 pickle），
+        # 这里把逐站记录补出来：否则下面的 QA 拿到空的形线，页面就会显示
+        # QA_INVALID_INPUT「基础数据不合法（empty_profile）」。
+        try:
+            from core.pp.section_records import ensure_results_records
+            ensure_results_records(results)
+        except Exception as _rec_err:  # noqa: BLE001 - 补记录失败不阻塞加载
+            logger.warning("tubes_load: 逐站记录重建失败 (err=%s)", _rec_err)
+
+        # 顺手把列表页那一列（centerline_length）修好：老记录存的是 0。
+        try:
+            _length = float(results.get('centerline_length') or 0.0)
+            if _length > 0 and not float(record.get('centerline_length') or 0.0):
+                update_centerline_length(int(tube_id), _length, PP_TUBE_DB)
+        except Exception as _len_err:  # noqa: BLE001
+            logger.debug("tubes_load: centerline_length 回填跳过 (%s)", _len_err)
+
         # 迁移兼容：旧 DB 记录没有 centerline_endpoint_length 字段，且 actual_z_length
         # 是 mesh Z 跨度（对弯管会显著偏短）。如果能从保存的中心线点两端点重算
         # 端到端长度，就把旧字段同步为新语义，避免后续流程拿到错误值。
@@ -1090,6 +1108,22 @@ def tubes_delete():
     try:
         deleted = delete_multiple_tube_data(ids, PP_TUBE_DB)
         return jsonify({'success': True, 'deleted': deleted})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@pp_bp.route('/tubes/<int:tube_id>/ack-review', methods=['POST'])
+def tubes_ack_review(tube_id):
+    """Operator override for minor measurement-review flags on one tube."""
+    data = request.get_json(silent=True) or {}
+    note = str(data.get('note') or '').strip()
+    try:
+        if not acknowledge_review(int(tube_id), note=note, db_path=PP_TUBE_DB):
+            return jsonify({'success': False, 'message': '管件不存在或没有分析数据'}), 404
+        record = get_full_analysis(int(tube_id), db_path=PP_TUBE_DB)
+        from api.rfm import measurement_review_summary
+        summary = measurement_review_summary((record or {}).get('results') or {})
+        return jsonify({'success': True, 'tube_id': int(tube_id), 'review': summary})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 

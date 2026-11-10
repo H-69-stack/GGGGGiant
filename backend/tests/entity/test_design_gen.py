@@ -44,14 +44,31 @@ def test_build_analysis_input_numbers(analysis_input):
     assert set(row) == {"中心线长度(mm)", "壁厚(mm)", "外径周长(mm)"}
 
 
-def test_existing_design_readonly():
+@pytest.fixture()
+def registered_design(tmp_path, monkeypatch):
+    """自包含地造一条已登记设计，避免依赖本机数据库里的历史记录。"""
+    from core.pp import design_db as ddb
+
+    path = tmp_path / "pp_design.db"
+    conn = ddb.init_database(str(path))
+    conn.execute(
+        "insert into pp_design (id, display_name, pp_method, source_file_name)"
+        " values (3, 'test', '仅TP抽', '24TK_1324-1.stp')"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(design_gen, "design_db_path", lambda: path)
+    return path
+
+
+def test_existing_design_readonly(registered_design):
     design = design_gen.existing_design(PART)
     assert design is not None
     assert design["id"] == 3
     assert design["pp_method"] == "仅TP抽"
 
 
-def test_registered_short_circuit(monkeypatch):
+def test_registered_short_circuit(monkeypatch, registered_design):
     def boom(*_args, **_kwargs):
         raise AssertionError("已登记件不应调用优化器")
 
