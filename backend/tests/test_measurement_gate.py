@@ -33,6 +33,14 @@ class MeasurementGateTests(unittest.TestCase):
         info = check_measurement_quality(results(1, 2.1609, sections=flagged(2.1609)))
         self.assertTrue(info.get('auto_passed'))
 
+    def test_five_degree_station_auto_passes(self):
+        info = check_measurement_quality(results(1, 4.8, sections=flagged(4.8)))
+        self.assertTrue(info.get('auto_passed'))
+
+    def test_over_five_degrees_blocks(self):
+        with self.assertRaises(ValueError):
+            check_measurement_quality(results(1, 5.2, sections=flagged(5.2)))
+
     def test_several_or_large_deviations_block(self):
         with self.assertRaises(ValueError) as ctx:
             check_measurement_quality(results(5, 8.0, sections=flagged(8.0)))

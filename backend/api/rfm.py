@@ -284,7 +284,7 @@ def v1_cancel(task_id):
 
 
 _QA_AUTO_PASS_MAX_STATIONS = 3
-_QA_AUTO_PASS_MAX_NORMAL_DEG = 3.0
+_QA_AUTO_PASS_MAX_NORMAL_DEG = 5.0
 _QA_STRICT = os.environ.get('GTAPP_QA_STRICT', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
