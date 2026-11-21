@@ -232,6 +232,25 @@
         </div>
       </section>
 
+      <!-- 素材长度加工余量：全部优化模式共用 -->
+      <section class="param-block">
+        <h3 class="block-title">加工余量</h3>
+        <div class="block-desc">
+          用于计算素材长度。默认 1.3，确认后才会传给本次及之后的优化和重算。
+          当前已确认：{{ confirmedAllowance }}
+        </div>
+        <div class="param-row">
+          <div class="param-item">
+            <div class="param-label">加工余量</div>
+            <el-input-number v-model="allowanceDraft" :min="0.01" :max="10" :step="0.1" :precision="2" />
+          </div>
+          <div class="param-item">
+            <div class="param-label">&nbsp;</div>
+            <el-button type="primary" @click="confirmAllowance">确认</el-button>
+          </div>
+        </div>
+      </section>
+
       <!-- 素材长度控制 -->
       <section v-if="methodMeta.useAdd1Add2 || methodMeta.useAdd3" class="param-block">
         <h3 class="block-title">素材长度控制</h3>
@@ -332,9 +351,9 @@
         <div v-for="(sec, sIdx) in previewSections" :key="sIdx" class="seg-section">
           <div class="seg-title">{{ sec.title }}</div>
           <el-row :gutter="12">
-            <el-col v-for="(item, iIdx) in sec.items" :key="iIdx" :span="8">
+            <el-col v-for="(item, iIdx) in sectionItems(sec)" :key="item.key || iIdx" :span="8">
               <div class="seg-item">
-                <div class="seg-label">{{ item.label }}</div>
+                <div class="seg-label">{{ sectionItemLabel(item) }}</div>
                 <el-input-number
                   v-if="editing && item.editable"
                   v-model="editModel[item.key]"
@@ -365,7 +384,7 @@
         </div>
 
         <!-- 壁厚数据表 (含修改后壁厚) -->
-        <h3 class="block-title" style="margin-top: 16px">壁厚数据表格</h3>
+        <h3 class="block-title" style="margin-top: 16px">普通抽预留壁厚数据修改表</h3>
         <div class="wt-hint">"修改后壁厚"是按当前工艺方案重新计算的目标壁厚曲线；可在表格内直接编辑。</div>
         <el-table
           :data="modifiedWtView"
@@ -388,7 +407,12 @@
               />
             </template>
           </el-table-column>
-          <el-table-column prop="外径周长(mm)" label="外径周长(mm)" />
+          <el-table-column label="普通抽外径Dn">
+            <template #default>
+              {{ normalDrawDn }}
+            </template>
+          </el-table-column>
+          <el-table-column prop="外径周长(mm)" label="成品外径周长" />
         </el-table>
         <div class="wt-pagination" v-if="modifiedWtData.length > wtPageSize">
           <el-pagination
@@ -729,6 +753,18 @@ const configForm = reactive({
   add2: 10,
   add3: 0,
 })
+const allowanceDraft = ref(1.3)
+const confirmedAllowance = ref(1.3)
+
+function confirmAllowance() {
+  const value = Number(allowanceDraft.value)
+  if (!Number.isFinite(value) || value <= 0) {
+    ElMessage.warning('加工余量必须为大于 0 的数值')
+    return
+  }
+  confirmedAllowance.value = value
+  ElMessage.success(`加工余量已确认为 ${value}`)
+}
 
 // ─────────────────── 优化目标权重 ───────────────────
 // 每条工艺路线的子目标 schema（key 与后端一致，default 为 0~1 小数，
@@ -902,6 +938,13 @@ const saveForm = reactive({
 })
 const recommendInfo = ref(null)
 const recommendedMethod = ref('')
+
+const normalDrawDn = computed(() => {
+  const fromAll = allDataNum('Dn', NaN)
+  if (Number.isFinite(fromAll)) return fromAll
+  const fromSol = Number(selectedSolution.value?.Dn)
+  return Number.isFinite(fromSol) ? fromSol : '-'
+})
 
 const modifiedWtView = computed(() => {
   const start = (wtPage.value - 1) * wtPageSize.value
@@ -1366,6 +1409,19 @@ function formatExt(v) {
   return Object.entries(v).map(([k, x]) => `${k}:${Number(x).toFixed(2)}%`).join(' / ')
 }
 
+function sectionItemLabel(item) {
+  if (item?.key === 'Ln') return '裁剪前长度Ln(mm)'
+  return item?.label || ''
+}
+
+function sectionItems(sec) {
+  const items = sec?.items || []
+  if (sec?.key !== 'normal') return items
+  const row = allDataRows.value.find(r => r['参数'] === 'LL')
+  const value = row && row['值'] !== '' && row['值'] != null ? row['值'] : '-'
+  return [...items, { key: 'LL', label: '裁剪后长度LL', value, editable: false }]
+}
+
 function syncEditModel() {
   Object.keys(editModel).forEach(k => delete editModel[k])
   if (!selectedSolution.value) return
@@ -1425,6 +1481,7 @@ async function startOptimization(forceMethod = '') {
       add1: Number(configForm.add1),
       add2: Number(configForm.add2),
       add3: Number(configForm.add3),
+      material_allowance: Number(confirmedAllowance.value),
       weights: buildWeightsPayload(),
     })
     if (!res.data.success) {
@@ -1516,6 +1573,7 @@ async function applyRecalc() {
       add1: Number(configForm.add1),
       add2: Number(configForm.add2),
       add3: Number(configForm.add3),
+      material_allowance: Number(confirmedAllowance.value),
       weights: buildWeightsPayload(),
     })
     if (!res.data.success) {

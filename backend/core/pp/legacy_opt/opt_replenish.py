@@ -21,9 +21,10 @@ class OPT_Replenish:
     }
 
     def __init__(self, analysis_results: Dict[str, Any],d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
 
         self.analysis_results = analysis_results
+        self.material_allowance = float(material_allowance)
         self.weights = dict(self.DEFAULT_WEIGHTS)
         if isinstance(weights, dict):
             for k, v in weights.items():
@@ -115,8 +116,8 @@ class OPT_Replenish:
         """计算管件总长度：修正后的中心线/图纸长度，不用 actual_z_length。"""
         self.L = require_process_length(self.analysis_results)
         
-        # 直线段长度（可以根据实际情况调整）
-        self.L4 = self.segments.get('TL4', 0)  # 假设第4段为直线段
+        # 直线段长度用工艺规划确认的 L4，不用壁厚段 TL4
+        self.L4 = float(self.analysis_results.get('L4') or 0)
 
 
 
@@ -161,7 +162,7 @@ class OPT_Replenish:
         # 3. 基于体积不变原则计算理论长度
         # 体积 = 截面积 × 长度
         taper_margin = np.pi * ((D3 / 2) ** 2 - ((D3 / 2) - T3) ** 2) * add2
-        material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  #30%加工余量
+        material_theoretical_length = self.tube_volume / material_cross_section_area * self.material_allowance  # 加工余量
         L0 = material_theoretical_length + taper_margin/material_cross_section_area + add1
 
         return float(L0)
@@ -825,7 +826,7 @@ class OPT_Replenish:
 def opt_replenish_parameters(analysis_results: Dict[str, Any], progress_callback=None,
                                 population_size=300, generations=200, repetitions=1,
                                 d_precision=1, t_precision=1, l_precision=0,add1=10,add2=10,
-                                weights=None) -> Dict[str, Any]:
+                                weights=None, material_allowance=1.3) -> Dict[str, Any]:
     """优化加工工艺参数
 
     参数:
@@ -843,7 +844,7 @@ def opt_replenish_parameters(analysis_results: Dict[str, Any], progress_callback
     """
     try:
         # 创建优化器实例
-        optimizer = OPT_Replenish(analysis_results=analysis_results,d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10, weights=weights)
+        optimizer = OPT_Replenish(analysis_results=analysis_results,d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10, weights=weights, material_allowance=material_allowance)
 
         # 为了防止过高精度导致界面显示问题，限制精度范围
         d_precision = min(max(0, d_precision), 3)

@@ -353,7 +353,7 @@ class ProcessOptimizer:
 
     def __init__(self, analysis_results: Dict[str, Any],
                  d_precision=1, t_precision=1, l_precision=0, add1=10, add2=10,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
         self.analysis_results = analysis_results
         self.weights = dict(self.DEFAULT_WEIGHTS)
         if isinstance(weights, dict):
@@ -408,6 +408,7 @@ class ProcessOptimizer:
         self.l_precision = l_precision
         self.add1 = add1
         self.add2 = add2
+        self.material_allowance = float(material_allowance)
         self.tube_volume = analysis_results.get('volume', 0)
         self.area_change_ratio = 0.0
         self.outer_extension_ratio = 0.0
@@ -442,7 +443,7 @@ class ProcessOptimizer:
 
     def _calculate_total_length(self):
         self.L = require_process_length(self.analysis_results)
-        self.L4 = self.segments.get('TL4', 0)
+        self.L4 = float(self.analysis_results.get('L4') or 0)
 
     def _initialize_population(self, population_size=None):
         pop_size = population_size or self.population_size
@@ -460,7 +461,7 @@ class ProcessOptimizer:
         if self.tube_volume <= 0:
             raise ValueError(f"管件体积数据缺失: {self.tube_volume}")
         taper_margin = np.pi * ((D3 / 2) ** 2 - ((D3 / 2) - T3) ** 2) * add2
-        L0 = self.tube_volume / area * 1.3 + taper_margin / area + add1
+        L0 = self.tube_volume / area * self.material_allowance + taper_margin / area + add1
         return float(L0)
 
     def _calculate_fitness(self, individual):
@@ -685,11 +686,11 @@ def optimize_process_parameters(analysis_results: Dict[str, Any],
                                 repetitions=1,
                                 d_precision=1, t_precision=1, l_precision=0,
                                 add1=10, add2=10,
-                                weights=None) -> Dict[str, Any]:
+                                weights=None, material_allowance=1.3) -> Dict[str, Any]:
     try:
         optimizer = ProcessOptimizer(
             analysis_results, d_precision, t_precision, l_precision, add1, add2,
-            weights=weights,
+            weights=weights, material_allowance=material_allowance,
         )
         optimizer.precision_settings = {
             'd_precision': min(max(0, d_precision), 3),
@@ -776,49 +777,57 @@ def _run_bruteforce_method(
     l_precision: int,
     add3: float,
     weights: Dict[str, float] = None,
+    material_allowance: float = 1.3,
 ) -> Dict[str, Any]:
     L4 = float(analysis_results.get("L4") or 0)
 
     if pp_method == "仅TP抽":
         optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, L4=L4, weights=weights
+            l_precision=l_precision, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+TP抽":
         optimizer = opt_tp.OPT_TP(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, L4=L4, weights=weights
+            l_precision=l_precision, L4=L4, weights=weights,
+            material_allowance=material_allowance, add3=add3,
         )
         sols = optimizer.brute_force_optimize2()
     elif pp_method == "仅扩口":
         optimizer = opt_kuo.OPT_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+扩口":
         optimizer = opt_nor_kuo.OPT_Nor_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "TP抽+扩口":
         optimizer = opt_tp_kuo.OPT_TP_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper+扩口":
         optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     elif pp_method == "普通抽+Taper":
         optimizer = opt_nor_taper.OPT_Nor_Taper(
             analysis_results, d_precision=d_precision, t_precision=t_precision,
-            l_precision=l_precision, add3=add3, L4=L4, weights=weights
+            l_precision=l_precision, add3=add3, L4=L4, weights=weights,
+            material_allowance=material_allowance,
         )
         sols = optimizer.brute_force_optimize()
     else:
@@ -851,6 +860,7 @@ def _run_ga_method(
     add1=10,
     add2=10,
     weights: Dict[str, float] = None,
+    material_allowance: float = 1.3,
 ) -> Dict[str, Any]:
     if pp_method == "Taper+TP抽+扩口":
         return optimize_process_parameters(
@@ -865,6 +875,7 @@ def _run_ga_method(
             add1=add1,
             add2=add2,
             weights=weights,
+            material_allowance=material_allowance,
         )
     if pp_method == "普通抽+TP抽+Taper+扩口":
         return opt_normal_tp.opt_normal_parameters(
@@ -879,6 +890,7 @@ def _run_ga_method(
             add1=add1,
             add2=add2,
             weights=weights,
+            material_allowance=material_allowance,
         )
     if pp_method == "加长Taper+TP抽+扩口":
         return opt_replenish.opt_replenish_parameters(
@@ -893,6 +905,7 @@ def _run_ga_method(
             add1=add1,
             add2=add2,
             weights=weights,
+            material_allowance=material_allowance,
         )
     raise ValueError(f"未知GA模式: {pp_method}")
 
@@ -912,6 +925,7 @@ def optimize_process_parameters_by_method(
     add2=10,
     add3=0,
     weights: Dict[str, float] = None,
+    material_allowance: float = 1.3,
 ) -> Dict[str, Any]:
     if pp_method not in _PP_METHODS:
         return {
@@ -931,6 +945,7 @@ def optimize_process_parameters_by_method(
                 d_precision=d_precision, t_precision=t_precision,
                 l_precision=l_precision, add3=add3,
                 weights=weights,
+                material_allowance=material_allowance,
             )
         return _run_ga_method(
             pp_method, legacy_input,
@@ -944,6 +959,7 @@ def optimize_process_parameters_by_method(
             add1=add1,
             add2=add2,
             weights=weights,
+            material_allowance=material_allowance,
         )
     except Exception as e:
         import traceback
@@ -977,12 +993,13 @@ def recalc_solution_by_method(
     add2=10,
     add3=0,
     weights: Dict[str, float] = None,
+    material_allowance: float = 1.3,
 ) -> Dict[str, Any]:
     legacy_input = _prepare_analysis_results_for_legacy(analysis_results)
-    L4 = float((legacy_input.get("segments") or {}).get("TL4", 0) or 0)
+    L4 = float(legacy_input.get("L4") or 0)
     try:
         if pp_method == "Taper+TP抽+扩口":
-            optimizer = ProcessOptimizer(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
+            optimizer = ProcessOptimizer(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights, material_allowance=material_allowance)
 
             safe_params = params or {}
             if not isinstance(safe_params, dict):
@@ -1006,7 +1023,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "普通抽+TP抽+Taper+扩口":
-            optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
+            optimizer = opt_normal_tp.OPT_Normal_TP(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights, material_allowance=material_allowance)
             fit, T0, L1, L2, L3, L0, Ln, area1, area2, area3, area4, ext = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -1023,7 +1040,7 @@ def recalc_solution_by_method(
                 }, params),
             }
         if pp_method == "加长Taper+TP抽+扩口":
-            optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights)
+            optimizer = opt_replenish.OPT_Replenish(legacy_input, d_precision, t_precision, l_precision, add1, add2, weights=weights, material_allowance=material_allowance)
             safe_params = dict(params or {})
             if safe_params.get("D20") in (None, ""):
                 try:
@@ -1047,7 +1064,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method in ("仅TP抽", "普通抽+TP抽"):
-            optimizer = opt_tp.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4, weights=weights)
+            optimizer = opt_tp.OPT_TP(legacy_input, d_precision, t_precision, l_precision, L4=L4, weights=weights, material_allowance=material_allowance, add3=add3)
             if pp_method == "仅TP抽":
                 fit, L1, L2, L0, area = optimizer._calculate_fitness_change(params)
                 updates = {"L1": L1, "L2": L2, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}
@@ -1064,7 +1081,7 @@ def recalc_solution_by_method(
                 }, params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": updates}
         if pp_method == "仅扩口":
-            optimizer = opt_kuo.OPT_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            optimizer = opt_kuo.OPT_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights, material_allowance=material_allowance)
             fit, D0, T0, L1, L0 = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -1075,7 +1092,7 @@ def recalc_solution_by_method(
                 },
             }
         if pp_method == "普通抽+扩口":
-            optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            optimizer = opt_nor_kuo.OPT_Nor_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights, material_allowance=material_allowance)
             fit, T0, L1, Ln, L0, area1, area2, area3 = optimizer._calculate_fitness_change(params)
             return {
                 "success": True,
@@ -1090,11 +1107,11 @@ def recalc_solution_by_method(
                 }, params),
             }
         if pp_method == "TP抽+扩口":
-            optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            optimizer = opt_tp_kuo.OPT_TP_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights, material_allowance=material_allowance)
             fit, T0, L1, L2, L4v, L0, area = optimizer._calculate_fitness_change(params)
             return {"success": True, "fitness": round(float(fit), 4), "updates": {"T0": T0, "L1": L1, "L2": L2, "L4": L4v, "L0": L0, "area_change_rate": {"area_change": float(area) * 100}}}
         if pp_method == "普通抽+Taper+扩口":
-            optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            optimizer = opt_nor_taper_kuo.OPT_Nor_Taper_Kuo(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights, material_allowance=material_allowance)
             safe_params = dict(params or {})
             # 前端编辑项只有 D0/T0；Dn 是搜索变量，须沿用当前方案。缺 Dn 时 D2==Dn。
             if safe_params.get("Dn") in (None, ""):
@@ -1117,7 +1134,7 @@ def recalc_solution_by_method(
                 }, safe_params),
             }
         if pp_method == "普通抽+Taper":
-            optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights)
+            optimizer = opt_nor_taper.OPT_Nor_Taper(legacy_input, d_precision, t_precision, l_precision, add3=add3, L4=L4, weights=weights, material_allowance=material_allowance)
             # → T0, L3, Ln, L0, a1, a2, a3, outer_ext
             fit, T0, L3, Ln, L0, area1, area2, area3, ext = optimizer._calculate_fitness_change(params)
             return {

@@ -10,8 +10,9 @@ class OPT_Kuo:
     """仅扩口：D0 = 直线段小径 D3，扩口大径 = D1，T0 = 传入壁厚最大值。"""
 
     def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3=0, L4=0,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
         self.weights = dict(weights) if isinstance(weights, dict) else {}
+        self.material_allowance = float(material_allowance)
         self.analysis_results = analysis_results
         self.df = analysis_results['wall_thickness_data']
         self.segments = analysis_results.get('segments') or {}
@@ -114,7 +115,7 @@ class OPT_Kuo:
         if self.tube_volume <= 0:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
-        return float(self.tube_volume / material_cross_section_area * 1.3)
+        return float(self.tube_volume / material_cross_section_area * self.material_allowance)
 
     def _solution(self, index=0):
         return {

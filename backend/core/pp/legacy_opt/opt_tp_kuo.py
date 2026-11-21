@@ -10,8 +10,9 @@ class OPT_TP_Kuo:
     """【直管】管件成型工艺参数优化器，使用遗传算法求解最优工艺参数"""
 
     def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3 = 20,L4 = 0,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
         self.weights = dict(weights) if isinstance(weights, dict) else {}
+        self.material_allowance = float(material_allowance)
         self.analysis_results = analysis_results
         self.df = analysis_results['wall_thickness_data']
         self.segments = analysis_results['segments']
@@ -137,7 +138,7 @@ class OPT_TP_Kuo:
 
         # 3. 基于体积不变原则计算理论长度
         # 体积 = 截面积 × 长度
-        material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
+        material_theoretical_length = self.tube_volume / material_cross_section_area * self.material_allowance  # 加工余量
         L0 = material_theoretical_length
 
         # 4. 增加30%的加工余量

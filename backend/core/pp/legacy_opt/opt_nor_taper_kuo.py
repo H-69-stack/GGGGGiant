@@ -14,8 +14,9 @@ class OPT_Nor_Taper_Kuo:
     """【锥度管】管件成型工艺参数优化器，求解最优工艺参数"""
 
     def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0, add3=20, L4=0,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
         self.weights = dict(weights) if isinstance(weights, dict) else {}
+        self.material_allowance = float(material_allowance)
         """
         初始化工艺参数优化器
         参数:
@@ -144,7 +145,7 @@ class OPT_Nor_Taper_Kuo:
 
         # 3. 基于体积不变原则计算理论长度
         # 体积 = 截面积 × 长度
-        material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
+        material_theoretical_length = self.tube_volume / material_cross_section_area * self.material_allowance  # 加工余量
         L0 = material_theoretical_length
 
         return float(L0)
@@ -156,8 +157,9 @@ class OPT_Nor_Taper_Kuo:
             raise ValueError(
                 f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
         Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2) # pt抽段截面积
-        V_kuo = (L1+self.add3) * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
-        Ln = round((L0 * material_cross_section_area-V_kuo)/Ln_cross_section_area, self.l_precision) #加上L1
+        flare_length = L1 + self.add3
+        V_kuo = flare_length * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
+        Ln = round((L0 * material_cross_section_area - V_kuo) / Ln_cross_section_area + flare_length, self.l_precision)
         return float(Ln)
 
     def _calculate_fitness(self, individual: Dict[str, float]) -> float:

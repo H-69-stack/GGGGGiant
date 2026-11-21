@@ -30,9 +30,10 @@ class OPT_Normal_TP:
     }
 
     def __init__(self, analysis_results: Dict[str, Any],d_precision=0,t_precision=1,l_precision=0,add1=10,add2=10,
-                 weights=None):
+                 weights=None, material_allowance=1.3):
 
         self.analysis_results = analysis_results
+        self.material_allowance = float(material_allowance)
         self.weights = dict(self.DEFAULT_WEIGHTS)
         if isinstance(weights, dict):
             for k, v in weights.items():
@@ -120,7 +121,7 @@ class OPT_Normal_TP:
     def _calculate_total_length(self):
         """计算管件总长度：修正后的中心线/图纸长度，不用 actual_z_length。"""
         self.L = require_process_length(self.analysis_results)
-        self.L4 = self.segments.get('TL4', 0)  # 假设第4段为直线段
+        self.L4 = float(self.analysis_results.get('L4') or 0)
 
     def _calculate_Ln_length(self, D0, T0, L0, T2, Dn,T1,L1) -> float:
         """计算pt抽段长度,减去扩口段长度后使用T2估算最大长度"""
@@ -129,8 +130,9 @@ class OPT_Normal_TP:
             raise ValueError(
                 f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
         Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2) # pt抽段截面积
-        V_kuo = (L1+self.add3) * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
-        Ln = round((L0 * material_cross_section_area-V_kuo)/Ln_cross_section_area, self.l_precision) #加上L1
+        flare_length = L1 + self.add3
+        V_kuo = flare_length * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
+        Ln = round((L0 * material_cross_section_area - V_kuo) / Ln_cross_section_area + flare_length, self.l_precision)
         return float(Ln)
 
 
@@ -174,7 +176,7 @@ class OPT_Normal_TP:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
         taper_margin = np.pi * ((D3 / 2) ** 2 - ((D3 / 2) - T3) ** 2) * add2
-        material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  #30%加工余量
+        material_theoretical_length = self.tube_volume / material_cross_section_area * self.material_allowance  # 加工余量
         L0 = material_theoretical_length + taper_margin/material_cross_section_area +add1
         return float(L0)
 
@@ -755,7 +757,7 @@ class OPT_Normal_TP:
 def opt_normal_parameters(analysis_results: Dict[str, Any], progress_callback=None,
                                 population_size=300, generations=200, repetitions=1,
                                 d_precision=1, t_precision=1, l_precision=0,add1=10,add2=10,
-                                weights=None) -> Dict[str, Any]:
+                                weights=None, material_allowance=1.3) -> Dict[str, Any]:
     """优化加工工艺参数
 
     参数:
@@ -773,7 +775,7 @@ def opt_normal_parameters(analysis_results: Dict[str, Any], progress_callback=No
     """
     try:
         # 创建优化器实例
-        optimizer = OPT_Normal_TP(analysis_results=analysis_results,d_precision=1,t_precision=1,l_precision=0, add1=10,add2=10, weights=weights)
+        optimizer = OPT_Normal_TP(analysis_results=analysis_results,d_precision=1,t_precision=1,l_precision=0, add1=10,add2=10, weights=weights, material_allowance=material_allowance)
 
         # 为了防止过高精度导致界面显示问题，限制精度范围
         d_precision = min(max(0, d_precision), 3)

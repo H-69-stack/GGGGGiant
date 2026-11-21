@@ -1606,6 +1606,7 @@ def run_optimize():
     add1 = data.get('add1', 10)
     add2 = data.get('add2', 10)
     add3 = data.get('add3', 0)
+    material_allowance = data.get('material_allowance', 1.3)
     pp_method = data.get('pp_method', 'Taper+TP抽+扩口')
     d_precision = data.get('d_precision', 0)
     t_precision = data.get('t_precision', 1)
@@ -1639,6 +1640,12 @@ def run_optimize():
     add1 = _num(add1, 10)
     add2 = _num(add2, 10)
     add3 = _num(add3, 0)
+    try:
+        material_allowance = float(material_allowance)
+        if material_allowance <= 0:
+            material_allowance = 1.3
+    except (TypeError, ValueError):
+        material_allowance = 1.3
     d_precision = _num(d_precision, 1)   # default 1 (小数点后1位)
     t_precision = _num(t_precision, 1)
     l_precision = _num(l_precision, 0)
@@ -1707,6 +1714,7 @@ def run_optimize():
                 add2=add2,
                 add3=add3,
                 weights=weights,
+                material_allowance=material_allowance,
             )
 
             with _opt_task_lock:
@@ -1819,6 +1827,7 @@ def optimize_recalc():
         'segments': derived_segments,
         'centerline_length': process_length(results),
         'volume': volume,
+        'L4': float(results.get('L4') or 0),
     }
     def _n(val, default):
         if isinstance(val, (int, float)):
@@ -1834,6 +1843,12 @@ def optimize_recalc():
     add1_val = _n(data.get('add1'), 10)
     add2_val = _n(data.get('add2'), 10)
     add3_val = _n(data.get('add3'), 0)
+    try:
+        material_allowance = float(data.get('material_allowance', 1.3))
+        if material_allowance <= 0:
+            material_allowance = 1.3
+    except (TypeError, ValueError):
+        material_allowance = 1.3
 
     raw_weights = data.get('weights')
     weights = None
@@ -1858,6 +1873,7 @@ def optimize_recalc():
         add2=float(add2_val),
         add3=float(add3_val),
         weights=weights,
+        material_allowance=material_allowance,
     )
     if not recalc.get('success'):
         return jsonify({'success': False, 'message': recalc.get('error', '重算失败')}), 400
@@ -2152,7 +2168,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'normal', 'title': '4. 普通抽段',
             'items': [
                 {'label': '外径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
-                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+                {'label': '裁剪前长度Ln(mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
                 prefer_keys=('area_change1', 'area_change2', 'area_change3'),
@@ -2187,7 +2203,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '直径 Dn (mm)', 'value': round2(get('Dn')), 'key': 'Dn', 'editable': False},
-                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+                {'label': '裁剪前长度Ln(mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
                 prefer_keys=('area_change1', 'area_change2', 'area_change3'),
@@ -2232,7 +2248,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '直径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
-                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+                {'label': '裁剪前长度Ln(mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(
                 prefer_keys=('area_change1', 'area_change2', 'area_change3'),
@@ -2293,7 +2309,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             'key': 'normal', 'title': '2. 普通抽段',
             'items': [
                 {'label': '直径 Dn (mm)', 'value': round2(Dn), 'key': 'Dn', 'editable': False},
-                {'label': '长度 Ln (mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
+                {'label': '裁剪前长度Ln(mm)', 'value': round2(Ln), 'key': 'Ln', 'editable': False},
             ],
             'evals': area_warns_from_acr(),
         })

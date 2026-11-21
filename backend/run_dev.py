@@ -55,6 +55,10 @@ if __name__ == "__main__":
         port=5060,
         debug=True,
         use_reloader=True,
+        # watchdog 在 Windows 上会把“读取/导入 .py”也报成文件变化，
+        # 开发服务因此反复重启，内存中的登录令牌被清空，上传随即 401 并跳回登录页。
+        # stat 只看修改时间，保存源码仍会热重载。
+        reloader_options={"reloader_type": "stat"},
         exclude_patterns=_RELOADER_EXCLUDE,
         allow_unsafe_werkzeug=True,
     )

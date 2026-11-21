@@ -13,8 +13,10 @@ from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
 class OPT_TP:
 
     def __init__(self, analysis_results: Dict[str, Any], d_precision=0, t_precision=1, l_precision=0,L4 = 500,
-                 weights=None):
+                 weights=None, material_allowance=1.3, add3=0):
         self.weights = dict(weights) if isinstance(weights, dict) else {}
+        self.material_allowance = float(material_allowance)
+        self.add3 = add3
         """
         初始化工艺参数优化器
         参数:
@@ -135,10 +137,22 @@ class OPT_TP:
         if self.tube_volume <= 0:
             raise ValueError(
                 f"成品管件体积数据缺失或为零: {self.tube_volume}，无法计算素材长度。请确保成品管件分析完成且体积计算正确。")
-        material_theoretical_length = self.tube_volume / material_cross_section_area * 1.3  # 30%加工余量
+        material_theoretical_length = self.tube_volume / material_cross_section_area * self.material_allowance  # 加工余量
         L0 = material_theoretical_length
 
         return float(L0)
+
+    def _calculate_Ln_length(self, D0, T0, L0, T2, Dn, T1, L1) -> float:
+        """裁剪前普通抽长度：素材体积减去扩口体积后，除以普通抽截面积，再加回扩口段长度。"""
+        material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)
+        if material_cross_section_area <= 0:
+            raise ValueError(
+                f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
+        Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2)
+        flare_length = L1 + self.add3
+        V_kuo = flare_length * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2)
+        Ln = round((L0 * material_cross_section_area - V_kuo) / Ln_cross_section_area + flare_length, self.l_precision)
+        return float(Ln)
 
     def calculate_new_length(
             self,
@@ -281,7 +295,7 @@ class OPT_TP:
             D0 = round(2 * T0 + 1, self.d_precision)
         # 计算L0（素材长度）
         L0 = round(self._calculate_material_length(D0, T0), self.l_precision)
-        self.Ln = self.calculate_new_length(D0,T0,L0,self.Dn,self.T3)
+        self.Ln = self._calculate_Ln_length(D0, T0, L0, self.T2, self.Dn, self.T1, L1)
         self.L0 = L0
 
         # 适应度分数初始化为0
