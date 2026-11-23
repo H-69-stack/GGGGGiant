@@ -371,6 +371,7 @@
                   按分配修正形线
                 </button>
               </div>
+              <p v-if="profileLengthCorrected" class="profile-corrected-flag">形线已修正</p>
             </div>
             <el-alert
               v-if="lengthAlertText"
@@ -849,6 +850,11 @@ const lengthAlertText = computed(() => lengthValidation.value?.message || '')
 const lengthNeedsCorrection = computed(() => {
   const s = lengthValidation.value?.status
   return s === 'trimmed' || s === 'extended'
+})
+const profileLengthCorrected = computed(() => {
+  const lv = lengthValidation.value
+  return lv?.correction_split_source === 'engineer_small_end'
+    && (lv.status === 'trimmed' || lv.status === 'extended')
 })
 const smallEndLabel = computed(() => {
   const side = lengthValidation.value?.small_end?.side || lengthValidation.value?.correction_side
@@ -2955,6 +2961,13 @@ watch(
   margin: -8px 0 0;
   font-size: 13px;
   color: #606266;
+  line-height: 1.5;
+}
+.profile-corrected-flag {
+  margin: 10px 0 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #67c23a;
   line-height: 1.5;
 }
 .manual-row {

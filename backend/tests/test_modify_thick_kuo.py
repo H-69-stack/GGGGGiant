@@ -98,10 +98,28 @@ def test_taper_thick_writes_l3_as_tlm_nor_taper_kuo():
         "D0": 46, "Dn": 45, "D1": 47.67, "D3": 32.88, "D2": 45,
         "L1": 20, "L2": 0, "L3": 59,
     }
-    _, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+Taper+扩口", Taper_thick=True)
+    df, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+Taper+扩口", Taper_thick=True)
+    t_kuo = round(1.7 * 47.67 / 45, 3)
+    assert abs(float(df.iloc[20]["壁厚(mm)"]) - t_kuo) < 1e-6
+    assert float(df.iloc[21]["壁厚(mm)"]) < t_kuo
     assert float(seg.get("TL1") or 0) == 20
     assert float(seg.get("TLM1") or 0) == 59
     assert float(seg.get("TL2") or 0) == 0
+    assert float(seg.get("T2") or 0) == 1.2
+    assert float(seg.get("TL1") or 0) + float(seg.get("TLM1") or 0) <= 79
+
+
+def test_flare_gap_keeps_original_l3_start():
+    """L1 与 L3 之间仍是原壁厚时，斜线起点不改用扩口壁厚。"""
+    sol = {
+        "D0": 46, "Dn": 45, "D1": 47.67, "D3": 32.88, "D2": 45,
+        "L1": 10, "L2": 0, "L3": 20,
+    }
+    df, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+Taper+扩口", Taper_thick=True)
+    assert abs(float(df.iloc[50]["壁厚(mm)"]) - 1.7) < 1e-6
+    assert float(seg.get("T3") or 0) == 1.2
+    assert float(seg.get("TLM2") or 0) == 20
+    assert float(seg.get("TL3") or 0) == 0
 
 
 def test_taper_unchecked_keeps_50mm_blend_tlm():
@@ -128,9 +146,12 @@ def test_ga_taper_thick_writes_l3_as_tlm():
         "D0": 50, "Dn": 40, "D1": 48, "D3": 32, "D2": 36,
         "L1": 20, "L2": 30, "L3": 29,
     }
-    _, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+TP抽+Taper+扩口", Taper_thick=True)
-    assert float(seg.get("TLM1") or 0) == 29
-    assert float(seg.get("TLM2") or 0) == 0
+    df, seg = apply_modify_thick(_wt(n=80), sol, "普通抽+TP抽+Taper+扩口", Taper_thick=True)
+    assert float(seg.get("TLM1") or 0) == 59
+    assert float(seg.get("TL2") or 0) == 0
+    assert float(seg.get("T2") or 0) == 1.5
+    assert float(df.iloc[50]["壁厚(mm)"]) < float(df.iloc[20]["壁厚(mm)"])
+    assert float(df.iloc[50]["壁厚(mm)"]) > float(df.iloc[-1]["壁厚(mm)"])
 
 
 def test_tp_only_keeps_confirmed_single_segment_tl1():

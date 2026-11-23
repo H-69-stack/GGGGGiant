@@ -2652,9 +2652,13 @@ def design_preview():
             except Exception as exc:
                 logger.error("design_preview 按新素材外径重算壁厚失败: %s", exc, exc_info=True)
 
-    # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值
+    # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值。
+    # 勾选 Taper 过渡后，总表 TL 是扣掉 L3 之后的均匀段，与上传页分段无关，不回填。
     segments2 = segments2 or {}
+    skip_upload_lengths = taper_thick and float(solution.get('L3') or 0) > 0
     for key in ('T1', 'T2', 'T3', 'T4', 'TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4'):
+        if skip_upload_lengths and key.startswith('TL'):
+            continue
         try:
             modified = float(segments2.get(key) or 0)
         except (TypeError, ValueError):

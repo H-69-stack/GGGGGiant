@@ -518,7 +518,10 @@
             </div>
             <div class="meta-item">
               <div class="meta-label">是否将 Taper 段壁厚处理成过渡段</div>
-              <el-switch v-model="taperThick" @change="refreshPreview" />
+              <div class="taper-thick-switch">
+                <el-switch v-model="taperThick" @change="refreshPreview" />
+                <span v-if="taperThick" class="taper-thick-yes">是</span>
+              </div>
             </div>
           </div>
         </div>
@@ -2229,6 +2232,17 @@ watch(() => props.sessionId, (sid) => {
 .meta-label {
   font-size: 13px;
   color: #606266;
+}
+.taper-thick-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.taper-thick-yes {
+  font-size: 14px;
+  font-weight: 600;
+  color: #67c23a;
 }
 
 /* 壁厚/总参数表 */
