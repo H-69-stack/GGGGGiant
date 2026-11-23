@@ -56,6 +56,14 @@ def _load_session(session_id: Optional[str]):
 
 def _sized_records(sess: dict) -> list:
     results = sess.setdefault("results", {})
+    if not (results.get("wall_thickness_data") or results.get("centerline_perimeter_data")):
+        # 只有 sections_full 的会话（一体化流水线上传入库）在这里补齐，
+        # 否则 records 为空 → QA_INVALID_INPUT / empty_profile。
+        try:
+            from core.pp.section_records import ensure_results_records
+            ensure_results_records(results)
+        except Exception:  # noqa: BLE001 - 补记录失败按空形线处理
+            logger.debug("section records fallback failed", exc_info=True)
     records = records_with_section_sizes(
         results.get("wall_thickness_data") or results.get("centerline_perimeter_data") or [],
         results.get("sections_full"),

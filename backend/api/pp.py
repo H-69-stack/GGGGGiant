@@ -409,24 +409,13 @@ def upload():
             session_results['final_bending_decision'] = 'program'
             session_results['from_database'] = False
 
-            # Build wall_thickness_data for optimization compatibility
-            from core.pp.profile_qa.key_section import xy_from_section_row
+            # Build wall_thickness_data for optimization compatibility.
+            # 归档网格（GTAPP_STATION_GRID）可以粗于 1 mm，但计算层必须仍是 1 mm：
+            # 分析结果里带 sections_dense 时用它，否则走 records_from_sections 的自动铺密。
+            from core.pp.section_records import records_from_sections
             sections_full = session_results.get('sections_full', [])
-            wt_data = []
-            for sf in sections_full:
-                entry = {
-                    '中心线长度(mm)': sf.get('cumulative_length', 0),
-                    '外径周长(mm)': sf.get('perimeter', 0),
-                    '壁厚(mm)': sf.get('wall_thickness'),
-                    'measurement_status': sf.get('measurement_status', 'measured'),
-                }
-                size = xy_from_section_row(sf)
-                if size:
-                    entry['x_length'] = round(float(size[0]), 4)
-                    entry['y_length'] = round(float(size[1]), 4)
-                if sf.get('position') is not None:
-                    entry.update(zip(('x', 'y', 'z'), sf['position']))
-                wt_data.append(entry)
+            dense_sections = analysis.get('sections_dense') or sections_full
+            wt_data = records_from_sections(dense_sections)
             session_results['wall_thickness_data'] = wt_data
             session_results['centerline_perimeter_data'] = wt_data
 
@@ -932,10 +921,17 @@ def clear_mesh_cache():
 
 @pp_bp.route('/tubes', methods=['GET'])
 def tubes_list():
-    """List all saved tube analyses (with enriched metadata)."""
+    """List all saved tube analyses (with enriched metadata).
+
+    查询参数 ``origin``：
+      - ``pp``（工艺优化页用）：只列「管件模型分析」页保存的分析；
+      - ``entity``：只列一体化流水线「导入主流程」写进来的；
+      - 省略：全部（「管件模型分析」的历史列表就是全部）。
+    """
     search = request.args.get('search', '')
+    origin = (request.args.get('origin') or '').strip() or None
     try:
-        df = list_database_tubes(PP_TUBE_DB)
+        df = list_database_tubes(PP_TUBE_DB, origin=origin)
         if search:
             mask = df['显示名称'].str.contains(search, case=False, na=False) | \
                 df['文件名'].str.contains(search, case=False, na=False)
@@ -944,6 +940,7 @@ def tubes_list():
             'success': True,
             'tubes': df.to_dict(orient='records'),
             'total': len(df),
+            'origin': origin or 'all',
         })
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500

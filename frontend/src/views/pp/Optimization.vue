@@ -159,7 +159,7 @@ function restoreLoadedTubeFromSession() {
 
 async function loadTubes() {
   try {
-    const res = await ppApi.listTubes(dbSearch.value)
+    const res = await ppApi.listTubes(dbSearch.value, 'pp')
     if (res.data.success) dbTubes.value = res.data.tubes || []
   } catch (e) {
     ElMessage.error('读取数据库列表失败')

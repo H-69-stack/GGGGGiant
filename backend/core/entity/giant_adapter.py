@@ -244,6 +244,62 @@ def _write_cache(cache_path: str, analysis: dict) -> None:
     os.replace(tmp, cache_path)  # 半截 JSON 永不会被当成缓存命中
 
 
+def derive_analysis(analysis: dict, end_treatment: str, log: Any = None) -> dict:
+    """用已有测量结果重算端部，得到另一种口径（不重新解析 STEP）。
+
+    ``c1`` 与 ``v1`` 共用同一批实测截面与同一条站点网格，唯一差别在
+    :func:`core.pp.tube.end_treatment.complete_ends` 的 ``shape_extrapolation``
+    分支：c1 用实测形状梯度外推端部轮廓，v1 用最近可靠截面按周长/壁厚线性缩放。
+    因此拿另一口径的 ``sections_full`` 直接重跑 ``complete_ends`` 即可，代价约
+    10 s（实测 633 站位 12 s），而不是重新测一遍（同件 15–58 min）。
+
+    ``sections_full`` 里两端的外推站位会被重新计算；中间实测站位原样保留。
+    端面平面直接取首/末站位的 position + normal —— 它们本来就落在端面上。
+    """
+    treatment = str(end_treatment or "").lower()
+    if treatment not in contracts.END_TREATMENTS:
+        raise ValueError(
+            f"未知端部口径：{end_treatment}（可选：{', '.join(contracts.END_TREATMENTS)}）"
+        )
+    sections = analysis.get("sections_full") or []
+    if len(sections) < 6:
+        raise ValueError(f"截面不足（{len(sections)} 站），无法重算端部")
+
+    quality = dict(analysis.get("analysis_quality") or {})
+    source_meta = dict(quality.get("end_treatment") or {})
+    options = dict(source_meta.get("options") or {})
+    source_treatment = str(options.get("shape_extrapolation") or contracts.DEFAULT_END_TREATMENT)
+    options["shape_extrapolation"] = treatment  # 只换端部外推方式，其余（舍弃/窗口）沿用
+
+    # 延迟 import：契约层不碰 OCP/几何依赖
+    from core.pp.tube.end_treatment import complete_ends, end_options
+
+    planes = [
+        {"point": sections[0]["position"], "normal": sections[0]["normal"]},
+        {"point": sections[-1]["position"], "normal": sections[-1]["normal"]},
+    ]
+    rows, meta = complete_ends(sections, planes, end_options(options))
+    if len(rows) != len(sections):
+        raise ValueError(f"端部重算改变了站点数（{len(sections)} → {len(rows)}），拒绝写入")
+    stations = [float(row["cumulative_length"]) for row in rows]
+    if any(b <= a for a, b in zip(stations, stations[1:])):
+        raise ValueError("端部重算后站点坐标不单调，拒绝写入")
+
+    meta["derived_from"] = source_treatment  # 记录来源口径（c1 / v1）
+    derived = dict(analysis)
+    derived["sections_full"] = rows
+    quality["end_treatment"] = contracts.json_safe(meta)
+    quality["extrapolated_station_count"] = int(meta.get("extrapolated_station_count") or 0)
+    derived["analysis_quality"] = quality
+    derived["center_line_length"] = float(stations[-1])
+    _emit(
+        log,
+        f"端部重算：{len(rows)} 站位，外推 {meta.get('extrapolated_station_count')} 站"
+        f"（{meta.get('contour_policy')}）",
+    )
+    return derived
+
+
 def measure(
     step_path: Optional[str] = None,
     *legacy: Any,
@@ -327,6 +383,38 @@ def measure(
             cached=True,
             seconds=round(seconds, 3),
         )
+
+    # --- 另一口径已有缓存：只重算端部，不重新解析 STEP（15–58 min → 约 20 s）
+    # ``force`` 只用来作废「目标口径已有的缓存」；目标缓存本来就不存在时，
+    # 用户点「重新测量 v1」要的正是这份结果，派生比真测快两个数量级。
+    other = "c1" if end_treatment == "v1" else "v1"
+    other_path = os.path.abspath(os.fspath(settings.measured_path(part, other)))
+    derive_allowed = not force or not os.path.isfile(cache_path)
+    if derive_allowed and os.path.isfile(other_path):
+        try:
+            derived = derive_analysis(_read_cache(other_path), end_treatment, log=log)
+            _write_cache(cache_path, derived)
+            seconds = time.monotonic() - started
+            meta = _meta_from_analysis(derived, end_treatment)
+            _emit(
+                log,
+                f"[{part}] 复用 {other} 测量缓存重算端部 → {end_treatment}"
+                f"（{meta['stations']} 个站位，{seconds:.1f} s，未重新测量）",
+            )
+            return MeasureResult(
+                analysis=derived,
+                meta=meta,
+                part=part,
+                path=cache_path,
+                end_treatment=end_treatment,
+                cached=False,
+                seconds=round(seconds, 3),
+            )
+        except Exception as exc:  # noqa: BLE001 - 重算失败就退回去真测量
+            _emit(
+                log,
+                f"[{part}] 端部重算失败（{type(exc).__name__}: {exc}），改为重新测量 {end_treatment}",
+            )
 
     # --- 真测量：OCP 只在函数内部 import（OCP/FreeCAD 非线程安全，调用方必须串行）
     from core.pp.tube import analyze_tube

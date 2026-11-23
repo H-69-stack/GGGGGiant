@@ -37,6 +37,12 @@ _register_native_dll_dirs()
 
 
 def _load_dotenv() -> None:
+    """把安装根目录的 ``.env`` 载入环境变量（既有环境变量优先）。
+
+    这里刻意用 ``setdefault``：命令行/父进程显式给的环境变量应当赢过
+    ``.env``，否则同一台机器上想同时跑「1 mm 主实例 + 3 mm 对比实例」
+    就会因为 ``.env`` 里的 ``APP_PORT`` 把两个进程都压到同一端口。
+    """
     env_file = INSTALL_ROOT / '.env'
     if not env_file.is_file():
         return
@@ -49,7 +55,7 @@ def _load_dotenv() -> None:
             key = key.strip()
             val = val.strip().strip('"').strip("'")
             if key:
-                os.environ[key] = val
+                os.environ.setdefault(key, val)
     except OSError:
         pass
 

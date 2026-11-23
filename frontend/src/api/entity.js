@@ -78,6 +78,16 @@ export function getUpload(taskId) {
   return api.get(`/api/entity/uploads/${encodeURIComponent(taskId)}`).then((res) => res.data)
 }
 
+/** 停止一个上传测量任务（排队中或测量中都行）；后端会杀掉测量子进程树。 */
+export function cancelUpload(taskId) {
+  return api.post(`/api/entity/uploads/${encodeURIComponent(taskId)}/cancel`).then((res) => res.data)
+}
+
+/** 清空上传任务记录（只清内存表；keepActive=false 时连进行中的任务也一起清）。 */
+export function clearUploads(payload = {}) {
+  return api.post('/api/entity/uploads/clear', payload).then((res) => res.data)
+}
+
 /** 补算该件的上游工艺设计（幂等：已登记直接返回；不可行时返回 infeasible + 原因）。 */
 export function createDesign(part, payload = {}) {
   return api
@@ -150,6 +160,19 @@ export async function downloadFile(relPath, name = '') {
   return filename
 }
 
+/** 已导入主流程的队列（README: entity_out/_config/import_queue.json）。 */
+export function getImportQueue() {
+  return api.get('/api/entity/import').then((res) => res.data)
+}
+
+/**
+ * 把并行测量完的上传件一键导入主流程队列（只登记，不启动任务）。
+ * payload: { tasks: [taskId] } | { parts: [名] } | { source: 'upload' }，可带 replace。
+ */
+export function importToPipeline(payload = {}) {
+  return api.post('/api/entity/import', payload).then((res) => res.data)
+}
+
 export default {
   getStatus,
   getParts,
@@ -162,6 +185,10 @@ export default {
   uploadParts,
   getUploads,
   getUpload,
+  cancelUpload,
+  clearUploads,
+  getImportQueue,
+  importToPipeline,
   getPlan,
   runPipeline,
   stopPipeline,

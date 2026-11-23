@@ -4,24 +4,38 @@
       <div>
         <div class="page-title">一体化流水线</div>
         <p class="page-desc">
-          选一个管件，从头到尾看一遍默认流程：实测型线 → 工艺路线 → 派生物 → 4 面实体。
-          运行只补缺失的格子（已有产物按缓存复核，不强制重算）。
+          选一个或多个管件，从头到尾看一遍默认流程：实测型线 → 工艺路线 → 派生物 → 4 面实体。
+          多件会排进同一个批量任务逐件跑；运行只补缺失的格子（已有产物按缓存复核，不强制重算）。
         </p>
       </div>
       <div class="head-actions">
         <el-select
-          v-model="currentPart"
-          placeholder="选择管件"
+          v-model="selectedParts"
+          placeholder="选择管件（可多选，一次批量跑）"
           filterable
-          style="width: 220px"
+          multiple
+          collapse-tags
+          collapse-tags-tooltip
+          clearable
+          style="width: 300px"
           :disabled="running"
-          @change="onPartChange"
+          @change="onPartsChange"
         >
-          <el-option v-for="p in parts" :key="p.name" :label="p.name" :value="p.name" />
+          <el-option
+            v-for="p in parts"
+            :key="p.name"
+            :label="partOptionLabel(p)"
+            :value="p.name"
+          />
         </el-select>
         <el-button :loading="loading" :disabled="running" @click="loadFlow">刷新</el-button>
-        <el-button type="primary" :loading="starting" :disabled="!currentPart || running" @click="startRun">
-          运行（保留缓存，只补缺）
+        <el-button
+          type="primary"
+          :loading="starting"
+          :disabled="!runParts.length || running"
+          @click="startRun"
+        >
+          {{ runParts.length > 1 ? `运行（${runParts.length} 件批量）` : '运行（保留缓存，只补缺）' }}
         </el-button>
         <el-button
           v-if="running"
@@ -51,7 +65,7 @@
     <el-card shadow="never" class="page-card upload-card">
       <template #header>
         <span class="panel-title">新增管件</span>
-        <span class="hint">（可一次选多个 .stp/.step；后台子进程测量入库，默认最多 {{ uploadParallel }} 路并行）</span>
+        <span class="hint">（可一次选多个 .stp/.step；同名文件覆盖旧件、件名保持一致；后台子进程测量，按本机核数自动分配、当前 {{ uploadParallel }} 路并行）</span>
       </template>
       <div class="upload-row">
         <el-upload
@@ -75,10 +89,28 @@
         >
           上传并测量{{ pickedFiles.length ? `（${pickedFiles.length}）` : '' }}
         </el-button>
+        <el-button
+          :loading="importing"
+          :disabled="!doneUploadParts.length || running"
+          @click="doImport"
+        >
+          导入主流程{{ doneUploadParts.length ? `（${doneUploadParts.length}）` : '' }}
+        </el-button>
+        <el-button
+          :disabled="!clearableUploadCount"
+          @click="clearUploadRecords"
+        >
+          清空记录
+        </el-button>
         <span v-if="uploading" class="hint">上传中 {{ uploadPercent }}%</span>
       </div>
       <div class="hint upload-parallel-hint">
-        最多并行 {{ uploadParallel }} 个（可用环境变量 GTAPP_UPLOAD_PARALLEL 配置）
+        当前并行 {{ uploadParallel }} 个（按本机核数自动分配：物理核数 ÷ 单件进程数；
+        可用环境变量 GTAPP_UPLOAD_PARALLEL 覆盖，单件进程数见 GTAPP_MEASURE_WORKERS）；
+        测量完点「导入主流程」写入「管件模型分析」的数据库（origin=entity）并登记主流程队列，
+        运行时会直接复用缓存（「工艺优化」的加载列表不显示这一类）
+        <span v-if="measurement.station_step_mm !== undefined"> · 本实例测量口径：实测 {{ measurementLabel }}</span>
+        <span v-if="importedParts.length"> · 队列已有 {{ importedParts.length }} 件</span>
       </div>
       <el-table
         v-if="uploadTasks.length"
@@ -126,10 +158,20 @@
         <el-table-column label="时间" width="150">
           <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="80" align="center">
+        <el-table-column label="操作" width="150" align="center">
           <template #default="{ row }">
             <el-button size="small" text type="primary" :disabled="!row.part" @click="selectPart(row.part)">
               查看
+            </el-button>
+            <el-button
+              v-if="row.cancellable || isUploadActive(row.status)"
+              size="small"
+              text
+              type="danger"
+              :loading="cancellingTasks.has(row.task_id)"
+              @click="cancelUploadTask(row)"
+            >
+              {{ row.status === 'cancelling' ? '停止中' : '取消' }}
             </el-button>
           </template>
         </el-table-column>
@@ -833,6 +875,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   downloadFile,
+  getImportQueue,
   getJob,
   getPartFlow,
   getPartProfile,
@@ -840,6 +883,9 @@ import {
   getRoutePref,
   getStatus,
   getUploads,
+  cancelUpload,
+  clearUploads,
+  importToPipeline,
   runPipeline,
   setRoutePref,
   stopPipeline,
@@ -849,9 +895,14 @@ import {
 const loading = ref(false)
 const starting = ref(false)
 const stopping = ref(false)
+const importing = ref(false)
 const loadError = ref('')
 const parts = ref([])
 const currentPart = ref('')
+/** 批量运行的目标件；空则回落 currentPart（兼容只看不选的情况）。 */
+const selectedParts = ref([])
+/** 已导入主流程队列的件名，仅用于提示。 */
+const importedParts = ref([])
 const flow = ref(null)
 const profile = ref(null)
 const job = ref(null)
@@ -863,7 +914,18 @@ const uploaderRef = ref(null)
 const uploading = ref(false)
 const uploadPercent = ref(0)
 const uploadTasks = ref([])
-const uploadParallel = ref(2)
+/** 上传并行路数：默认 1，页面加载后由 /api/entity/status 的 upload_parallel 覆盖。 */
+const uploadParallel = ref(1)
+/** 当前实例的测量口径（来自 /api/entity/status 的 measurement 字段，只读展示）。 */
+const measurement = reactive({ station_step_mm: undefined, station_grid_mm: undefined })
+const measurementLabel = computed(() => {
+  const step = Number(measurement.station_step_mm)
+  const grid = Number(measurement.station_grid_mm)
+  if (!Number.isFinite(step)) return ''
+  const parts = [`${step} mm 布点`]
+  if (Number.isFinite(grid) && grid > step + 1e-9) parts.push(`归档 ${grid} mm`)
+  return parts.join(' / ')
+})
 const routePref = reactive({
   impl: 'c1',
   direction: 'auto',
@@ -934,6 +996,30 @@ const uploadPickText = computed(() => {
   if (files.length === 1) return files[0].name
   return `${files.length} 个文件：${files.map((file) => file.name).join('、')}`
 })
+/** 上传区里已经测量完成、可以导入主流程的任务。 */
+const doneUploadParts = computed(() =>
+  uploadTasks.value.filter((task) => {
+    const state = String(task?.status || '').toLowerCase()
+    return ['done', 'completed', 'finished'].includes(state) && Boolean(task?.part)
+  }),
+)
+/** 可以清掉的上传记录条数（进行中的任务不算）。 */
+const clearableUploadCount = computed(() =>
+  uploadTasks.value.filter((task) => {
+    const state = String(task?.status || '').toLowerCase()
+    return !['queued', 'measuring', 'saving'].includes(state)
+  }).length,
+)
+/** 「运行」实际要跑的件：优先多选，其次当前查看件。 */
+const runParts = computed(() => {
+  const picked = selectedParts.value.filter(Boolean)
+  if (picked.length) return picked
+  return currentPart.value ? [currentPart.value] : []
+})
+function partOptionLabel(p) {
+  if (!p) return ''
+  return p.measured ? `${p.name}（已测量）` : p.name
+}
 const centerlinePoints = computed(() => {
   const list = summary.value?.centerline?.points || []
   return list
@@ -1211,10 +1297,27 @@ function primaryOutput(row) {
 async function loadStatus() {
   try {
     status.value = await getStatus()
+    if (Number(status.value?.upload_parallel) > 0) {
+      uploadParallel.value = Number(status.value.upload_parallel)
+    }
+    if (status.value?.measurement) Object.assign(measurement, status.value.measurement)
     parts.value = (await getParts()).parts || []
+    if (!selectedParts.value.length && parts.value.length) {
+      selectedParts.value = [parts.value[0].name]
+    }
     if (!currentPart.value && parts.value.length) currentPart.value = parts.value[0].name
   } catch (err) {
     loadError.value = err?.response?.data?.message || err?.message || '读取状态失败'
+  }
+}
+
+/** 已导入主流程队列的件名（只用于提示，失败不影响页面）。 */
+async function loadImportQueue() {
+  try {
+    const data = await getImportQueue()
+    importedParts.value = (data?.parts || []).map((item) => item.part).filter(Boolean)
+  } catch (err) {
+    importedParts.value = []
   }
 }
 
@@ -1239,6 +1342,8 @@ async function loadFlow() {
 // 每个管件在本次页面会话里只自动触发一次，避免失败后无限重试；
 // 手动「运行」或上传完成后走同一套 loadFlow 逻辑，因此也会自动接上。
 const autoGenerated = new Set()
+/** 导入主流程后的一小段时间内不自动补跑单件（时间窗比布尔量稳，能挡住轮询竞态）。 */
+let suppressAutoUntil = 0
 
 function hasModelOutput() {
   return modelRows.value.some((row) => {
@@ -1248,6 +1353,8 @@ function hasModelOutput() {
 }
 
 async function maybeAutoGenerate() {
+  if (Date.now() < suppressAutoUntil) return
+  if (runParts.value.length > 1) return   // 批量任务由用户点「运行」触发
   const part = currentPart.value
   if (!part || autoGenerated.has(part)) return
   if (running.value || starting.value) return
@@ -1274,11 +1381,12 @@ async function downloadEntry(entry) {
 }
 
 async function startRun() {
-  if (!currentPart.value) return false
+  const targets = runParts.value
+  if (!targets.length) return false
   starting.value = true
   try {
     const data = await runPipeline({
-      parts: [currentPart.value],
+      parts: targets,
       models: [],
       routes: null,
       force: false,
@@ -1288,7 +1396,19 @@ async function startRun() {
       ElMessage.error(data.message || '启动失败')
       return false
     }
-    ElMessage.success('已启动：不补算设计，只输出推荐工艺路线（保留缓存只补缺）')
+    if (targets.length > 1) {
+      ElMessage.success(`已启动 ${targets.length} 件批量运行：逐件复用测量缓存，只补缺的格子`)
+    } else {
+      ElMessage.success('已启动：不补算设计，只输出推荐工艺路线（保留缓存只补缺）')
+    }
+    const missing = Array.isArray(data?.missing_measured) ? data.missing_measured : []
+    if (missing.length) {
+      ElMessage.warning(
+        `${missing.length} 件没有测量缓存，会在本任务里串行测量（想并行请先上传并点「导入主流程」）：` +
+          missing.slice(0, 5).join('、') +
+          (missing.length > 5 ? ' …' : ''),
+      )
+    }
     job.value = data.job ? { ...data.job, status: data.job.status || 'running' } : null
     startPolling()
     return true
@@ -1398,7 +1518,7 @@ async function refreshParts() {
 }
 
 function isUploadActive(state) {
-  return ['measuring', 'queued', 'pending', 'running', 'processing'].includes(
+  return ['measuring', 'queued', 'pending', 'running', 'processing', 'cancelling'].includes(
     String(state || '').toLowerCase(),
   )
 }
@@ -1414,6 +1534,8 @@ function uploadStatusText(state) {
     pending: '排队中',
     running: '测量中',
     processing: '测量中',
+    cancelling: '停止中',
+    cancelled: '已取消',
     done: '完成',
     completed: '完成',
     finished: '完成',
@@ -1427,12 +1549,15 @@ function uploadTagType(state) {
   const key = String(state || '').toLowerCase()
   if (['done', 'completed', 'finished'].includes(key)) return 'success'
   if (isUploadFailed(key)) return 'danger'
-  if (['measuring', 'running', 'processing'].includes(key)) return 'primary'
+  if (key === 'cancelled') return 'warning'
+  if (['measuring', 'running', 'processing', 'cancelling'].includes(key)) return 'primary'
   return 'info'
 }
 
 function uploadStatusHint(state) {
   const key = String(state || '').toLowerCase()
+  if (key === 'cancelling') return '正在停止测量子进程，通常 1 s 内结束'
+  if (key === 'cancelled') return '已取消；重新上传会从头测量'
   if (isUploadActive(key)) return '正在测量并入库，完成后自动刷新'
   if (isUploadFailed(key)) return '测量失败，请查看错误信息'
   if (['done', 'completed', 'finished'].includes(key)) return '已完成，可选中该件查看'
@@ -1504,7 +1629,17 @@ async function doUpload() {
     const count = Number(data?.count) || submitted.length || pickedFiles.value.length
     const parallel = Number(data?.parallel) || uploadParallel.value
     uploadParallel.value = parallel
-    ElMessage.success(`已提交 ${count} 个测量任务（最多 ${parallel} 路并行）`)
+    if (count === 1 && data?.unchanged) {
+      ElMessage.success('文件内容未变，已复用原件的测量缓存')
+    } else if (count === 1 && data?.overwritten) {
+      ElMessage.success('同名件已覆盖更新（件名不变），正在重新测量')
+    } else {
+      ElMessage.success(`已提交 ${count} 个测量任务（最多 ${parallel} 路并行）`)
+    }
+    const cleared = (Array.isArray(data?.cache_cleared) ? data.cache_cleared : []).length
+    if (cleared) {
+      ElMessage.info(`同名覆盖已清掉 ${cleared} 份旧测量缓存，将重新测量`)
+    }
     if (Array.isArray(data?.errors) && data.errors.length) {
       const detail = data.errors
         .map((item) => `${item.file || '文件'}: ${item.error || '未接收'}`)
@@ -1526,16 +1661,116 @@ async function doUpload() {
   }
 }
 
+/** 清掉上传任务记录（只在内存里，重启本来就没了；这里给个手动清空入口）。 */
+async function clearUploadRecords() {
+  try {
+    const data = await clearUploads({ keep_active: true })
+    ElMessage.success(data?.message || '已清空上传任务记录')
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.message || '清空上传任务记录失败')
+    return
+  }
+  uploadHandled.clear()
+  uploadTasks.value = []
+  stopUploadPolling()
+  await loadUploads()
+}
+
+/** 停止一个上传测量任务（排队中=移出队列，测量中=杀子进程树）。 */
+const cancellingTasks = reactive(new Set())
+
+async function cancelUploadTask(row) {
+  const taskId = row?.task_id
+  if (!taskId) return
+  cancellingTasks.add(taskId)
+  try {
+    const data = await cancelUpload(taskId)
+    ElMessage.success(data?.message || '已请求取消')
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.message || '取消失败')
+  } finally {
+    cancellingTasks.delete(taskId)
+    await loadUploads()
+  }
+}
+
+/**
+ * 把上传区已并行测量完的件写入「管件模型分析」数据库并登记进主流程队列。
+ *
+ * 后端写 tube_analysis 时盖 origin='entity'（「工艺优化」的加载列表按 origin=pp 过滤，
+ * 看不到这一类），同时登记队列；前端把登记成功的件选进多选框，
+ * 运行时会直接复用测量缓存。真正的几何计算仍走「运行」——5 类导出与
+ * c1/pipe 必须串行（OCP/FreeCAD 非线程安全）。
+ */
+async function doImport() {
+  const tasks = doneUploadParts.value.map((task) => task.task_id).filter(Boolean)
+  if (!tasks.length) {
+    ElMessage.warning('还没有测量完成的上传件')
+    return
+  }
+  importing.value = true
+  try {
+    const data = await importToPipeline({ tasks, replace: false })
+    const imported = (data?.imported || []).map((item) => item.part).filter(Boolean)
+    const existing = (data?.existing || []).map((item) => item.part).filter(Boolean)
+    const removed = data?.duplicates_removed || []
+    const names = [...new Set([...imported, ...existing])]
+    if (names.length) {
+      const merged = [...selectedParts.value]
+      names.forEach((name) => {
+        if (!merged.includes(name)) merged.push(name)
+      })
+      selectedParts.value = merged
+      currentPart.value = selectedParts.value[0] || ''
+      suppressAutoUntil = Date.now() + 6000   // 别让紧接着的 loadFlow 抢跑单件
+      await refreshParts()
+      await loadFlow()
+      await loadRoutePref()
+      const pieces = []
+      if (imported.length) pieces.push(`已写入分析库并登记 ${imported.length} 件`)
+      if (existing.length) pieces.push(`分析库已有 ${existing.length} 件`)
+      if (removed.length) pieces.push(`清理重复记录 ${removed.length} 条`)
+      ElMessage.success(
+        pieces.length
+          ? `${pieces.join('，')}${imported.length > 1 ? `；点「运行（${imported.length} 件批量）」开始` : ''}`
+          : data?.message || '已导入',
+      )
+    } else {
+      ElMessage.warning(data?.message || '没有可导入的件')
+    }
+    const skipped = data?.skipped || []
+    if (skipped.length) {
+      ElMessage.warning(
+        `跳过 ${skipped.length} 件：${skipped
+          .map((item) => `${item.part}（${item.reason || '未就绪'}）`)
+          .join('；')}`,
+      )
+    }
+    importedParts.value = data?.queue?.parts || importedParts.value
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.message || err?.message || '导入失败')
+  } finally {
+    importing.value = false
+  }
+}
+
 function selectPart(part) {
   if (!part) return
   currentPart.value = part
+  selectedParts.value = [part]
+  loadFlow()
+  loadRoutePref()
+}
+
+function onPartsChange(value) {
+  const picked = Array.isArray(value) ? value.filter(Boolean) : []
+  if (picked.length) currentPart.value = picked[0]
   loadFlow()
   loadRoutePref()
 }
 
 function onPartChange() {
-  loadFlow()
-  loadRoutePref()
+  onPartsChange(selectedParts.value)
 }
 
 function applyRoutePref(data) {
@@ -1616,6 +1851,7 @@ onMounted(async () => {
   await loadFlow()
   await loadRoutePref()
   await loadUploads()
+  await loadImportQueue()
   if (uploadTasks.value.some((task) => isUploadActive(task?.status))) {
     startUploadPolling()
   }

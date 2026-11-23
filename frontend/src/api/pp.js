@@ -120,8 +120,12 @@ export const ppApi = {
     return api.post('/api/pp/clear-mesh-cache')
   },
   // DB
-  listTubes(search = '') {
-    return api.get(`/api/pp/tubes?search=${encodeURIComponent(search)}`)
+  listTubes(search = '', origin = '') {
+    const params = new URLSearchParams()
+    if (search) params.set('search', search)
+    if (origin) params.set('origin', origin)
+    const qs = params.toString()
+    return api.get(`/api/pp/tubes${qs ? `?${qs}` : ''}`)
   },
   loadTube(id) {
     return api.post('/api/pp/tubes/load', { tube_id: id })

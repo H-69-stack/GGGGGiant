@@ -445,6 +445,9 @@ convert_shape(shape, operation, *, sections=None, kind='', keep_dir=None, log=No
 | POST | `/api/entity/upload` | 上传 `.stp/.step`，后台串行测量入库 |
 | GET | `/api/entity/uploads` | 上传任务列表 |
 | GET | `/api/entity/uploads/<task_id>` | 单条上传任务（含末尾 50 行日志、缓存路径） |
+| POST | `/api/entity/uploads/clear` | 清空已结束的上传任务记录（仅内存表；`{"keep_active": false}` 连进行中一起清） |
+| GET | `/api/entity/import` | 主流程待跑队列 + 每件缓存是否就绪（见 §13.2.1） |
+| POST | `/api/entity/import` | 把并行测量完的上传件一次登记进主流程队列（不跑几何） |
 | GET | `/api/entity/jobs`、`/api/entity/jobs/<id>`、`/api/entity/jobs/<id>/files` | 流水线任务（原有） |
 
 ### 13.1 停止：graceful / force
@@ -493,6 +496,70 @@ POST /api/entity/upload        # multipart 字段名固定为 file
   `task_id / part / file / status / phase / progress / message / created_at / updated_at /
   error / warning / tube_id / end_treatment / seconds`。`GET /uploads/<task_id>` 额外带
   `logs`（末尾 50 行）与 `cache_path`；不存在 → 404 `上传任务不存在：...`。
+- **上传任务表只存在内存里**（`_UPLOAD_TASKS`，上限 50 条，超出按 `created_at` 淘汰已结束的）：
+  进程重启即清空，不写数据库、也不落盘，所以它只是进度/历史显示，不是数据资产。
+  要手动清：`POST /api/entity/uploads/clear`（默认保留 queued/measuring/saving 的任务）→
+  `{success, removed, removed_ids, remaining, active, message}`；页面「新增管件」卡片的
+  「清空记录」按钮走这个接口。清理只动内存表，`uploads/` 的 STEP、测量缓存、导入队列与
+  `tube_analysis` 一律不动。
+- **入库时要补齐逐站记录**：测量只产出 `sections_full`，而管件分析页、关键截面校验、
+  Tab2/Tab3 读的是老字段 `wall_thickness_data` / `centerline_perimeter_data`。
+  `_upload_db_payload` 因此调 `core.pp.section_records.ensure_results_records` 把它们
+  从 `sections_full` 重建，并补 `centerline_length`（`center_line_length` 那一列名字不同，
+  漏了会让列表显示 `L 0.0 mm`）。缺这一步，这条记录在「数据库加载」后会直接判
+  `QA_INVALID_INPUT（empty_profile）`；`/api/pp/tubes/load` 与 `pp_qa._sized_records`
+  也做了同样的兜底，历史记录不需要重新测量。
+
+### 13.2.1 导入主流程：写「管件模型分析」数据库（origin=entity）+ 登记队列
+
+上传区的测量是并行的（`GTAPP_UPLOAD_PARALLEL`，缺省按核数自动分配，见 §19），但流水线是**单任务串行**的：
+一个 `POST /run` 只认一个 `parts` 数组，跑起来之后上传区反而要等它结束。所以「上传 5 件」
+过去只能自动跑第 1 件，其余要逐件切换、逐次起任务。新增的导入接口把这一步省掉：
+
+```
+POST /api/entity/import
+{"tasks": ["up_ab12cd34", ...]}     # 按上传任务 id
+{"parts": ["24TK_1324-1", ...]}     # 按件名
+{"source": "upload"}                # 所有 upload 来源的件
+{"replace": true}                   # 可选：覆盖原队列（默认按件名合并）
+{"write_db": false}                 # 可选：本次不写 tube_analysis（默认写）
+```
+
+- **两件事**（2026-11-21 与用户确认）：①把这些件写进「管件模型分析」的 `tube_analysis`
+  （`_db_save_measured` → `save_full_analysis(..., origin='entity')`，入库前补老字段，见 §13.2）
+  ——流水线测完的件要能在「管件模型分析 → 数据库加载」里直接打开；②登记主流程队列
+  `entity_out/_config/import_queue.json`（原子写，结构 `{version, updated_at,
+  parts:[{part, step, source, end_treatment, cache_path, cache_mb, tube_id, imported_at}]}`）。
+  不启动任务、不碰几何。
+- **「工艺优化」列表看不到这一类**：`tube_analysis` 新增 `origin` 列（`'pp'` = 在「管件模型分析」
+  页自己保存的分析、`'entity'` = 流水线导入）；`GET /api/pp/tubes?origin=pp|entity` 过滤，
+  「工艺优化 → 从数据库加载分析结果」固定带 `origin=pp`，「管件模型分析」的历史列表不带
+  参数（全部），导入的行在列表里带一个「流水线」小标签。旧库由 `check_and_upgrade_database`
+  自动 `ALTER TABLE` 补列，历史行默认 `'pp'`。
+- **按件号（display_name）幂等**：库里已有同名记录 → `db_status="exists"`、不插入、返回已有
+  `tube_id`；历史重复行顺手删掉、只留最新一条（`duplicates_removed` 报出删掉的 id）。
+- **上游不上传即入库**：`_upload_worker` 只测量+体检缓存，`tube_id` 恒为 `None`，写库只发生在导入时。
+- **就绪判定**：文件存在 + 大小 > 0 + 头部 64KB 内含 `"sections_full"`。只读头部，
+  不解析 60–154MB 的 JSON —— 逐件解析会把页面卡死。没测量完的件不入库，进 `skipped`
+  并给中文 `reason`（`尚未测量…` / `测量缓存不完整…` / `未知管件…`）。
+- 响应 `{success, write_db, imported[], created[], existing[], duplicates_removed[],
+  skipped[], imported_parts[], queue:{count, parts, file}, message}`；`imported[]` 每条带
+  `db_status`（`imported` / `exists` / `queue_only`）。`GET /import` 回读队列并**重新体检**
+  （`exists` / `ready` / `in_db` / `tube_id` / `cache_mb` / `reason`）。
+- 页面行为（`EntityPipeline.vue`）：上传卡片有「导入主流程（N）」按钮，导入后这些件被
+  自动勾进头部多选框，按钮变成「运行（N 件批量）」，一次 `POST /run` 把 N 件排进同一任务。
+  因为 `force=false`，每件直接命中测量缓存（约 1.5 s/件），**不再串行重测**。
+- **同名上传 = 覆盖**（同一轮确认）：`POST /upload` 落盘前先比对既有 `{件名}.stp/.step` 的
+  sha256——内容相同 → `unchanged=true`、复用原文件与缓存（`_upload_worker` 直接 done）；
+  内容不同 → 覆盖同名文件（件名保持不变）、删另一后缀旧件、`_clear_measured_cache` 清掉
+  c1/v1/profile 缓存后重测。不再产生 `_2…_999` 副本；上传件与内置件同名时**上传件优先**
+  （`_scan_parts` 按件名去重）。
+- 边界：并行只对**测量**有效。5 类导出与 c1/pipe 仍必须串行（OCP/FreeCAD 非线程安全），
+  所以 N 件批量是「同一任务里逐件跑」，不是同时起 N 个进程。上传仍占用 OCP 时
+  `POST /run` 照旧 409（§13.2）。
+- 清理历史副本：`tools/clean_duplicate_uploads.py`（同目录 `--root <安装目录> --apply`）
+  把 `_N` 副本移进 `uploads/_removed_duplicates/<时间戳>/`、删对应缓存、清队列条目，
+  分析数据库一条不动；`--dedupe-builtin-copies` 额外清掉与内置件逐字节相同的上传副本。
 
 ### 13.3 路线偏好：c1 / 121 与分型方向
 
@@ -548,6 +615,16 @@ build_process_summary(*, part, measured_path, design=None, route_plan=None,
 它**绝不抛异常**：任何一步失败都写进 `summary["error"]`，其余字段给保守空值，调用方不用 try。
 实测缓存按 `<out>/_cache/<件>_measured.json` → `_measured_v1.json`（端部口径非 c1 时）取；
 都读不到时 `error` 形如 `测量缓存不存在或不可读：<候选1>、<候选2>、<候选3>`。
+
+**端部口径互换不必重测。** c1 与 v1 共用同一批实测截面、同一条站点网格，差异只在
+`end_treatment.complete_ends` 的 `shape_extrapolation` 分支。`giant_adapter.measure()`
+在目标口径缓存缺失、而另一口径缓存存在时，会先调 `derive_analysis()` 只重算两端（约 10–20 s），
+写出的 `_measured_v1.json` 与独立测出的缓存**逐站一致**：H0A3Z2-DT 633 站（608 measured /
+24 extrapolated / 1 needs_review）对拍，`s`、周长、壁厚、轮廓、坐标全部 0 差异，
+`contour_policy` 与 `reference_length_mm` 也一致；24TK_1324-1 派生 761 站耗时 22.3 s，
+同件真测 324 s 起。派生结果在 `analysis_quality.end_treatment.derived_from` 记来源口径，
+下游据此可分辨「派生」与「首测」。`force` 只作废**目标口径已有**的缓存：目标文件本来不存在时，
+即使点「重新测量 v1」也走派生（要真正独立复测，先删掉对应缓存文件）。
 
 输出字段：
 
@@ -608,6 +685,8 @@ prepared`，报告与流程页直接引用。三种来源：
 
 本轮改造后，流水线默认**不再自动补算工艺设计/道次**（/run 的 ensure_design 默认 false），只输出推荐工艺路线；人工判断参数后再导入数据库即可生成正式路线。上传接口支持一次多文件（iles 字段）并默认 2 路并行测量（GTAPP_UPLOAD_PARALLEL，1..8），单文件失败不拖累其它。接口字段、状态机与 measure_only 细节见 docs/ENTITY_PIPELINE_补充_2026-11-06.md。
 
+> 注：2026-11-11 起「2 路」不再是硬默认——站内并行上线后改为按核数自动分配（见 §19），本节的「默认 2」仅保留为历史记录。
+
 ## 17. 2026-11-08：页面状态保留、隐藏 CMD、分析后自动生成
 
 - 前端 `AppLayout.vue` 用 `<keep-alive :max="12">` 包住 `<router-view>`：切换菜单不再销毁页面，上传/分析/优化的进度、结果与轮询得以保留（最多缓存 12 个页面）。
@@ -623,3 +702,33 @@ prepared`，报告与流程页直接引用。三种来源：
 - 生成：`POST /api/rfm/generate {entity_route:"121"}` 在成型工序走 `_v1_121_shape()`：`giant_adapter.export_models(part, cache, tmp, models=["成型_外径形腔"], naming="key")` → `rfm_bridge._build_selfref()`（自动弯曲平面法向）→ `checks.read_step()` 替换预览/下载；`entity.caliber="v1"`、`measured_path` 写进返回。
 - 前端 `RfmShell.vue`：选 121 时 `handleGenerate()` 先 `ensureV1(sid)`；缺缓存则进度条 + 取消，测完自动继续生成；有缓存提示复用。路线行另有「重新测量 v1」按钮（`force=true`，需已有一次生成的 session）。扩口/压扁/压弯的 121 仍按当前工序外形，不触发 v1 测量。
 - 实测（H0A3Z2-DT，design 1）：v1 测量 101,315,016 B / 约 17 min；页面 121 产出 4 面 / 1 实体 / 2 分型边 / 0 自由边 / valid，体积 1,024,836.221 mm³，分型方向 (0.8918, −0.4525, 0)，与流水线 v1+121 完全一致；约 58 s（含 c1 预处理）。取消路径实测 `cancelling → cancelled`，无残留 worker。
+
+## 19. 2026-11-11：测量提速（站位并行 + 粗段偏转 + OCCT 并行布尔）
+
+测量是整条流水线最贵的一步（单件 1–58 min），但它的成本结构是「约 1391 次截面调用占 98%」：读 STEP、拟合、端部处理、统计、写缓存合计只有几秒。把站位切面并行起来，总时长几乎线性下降。
+
+- **站位并行**（新增 `backend/core/pp/tube/section_pool.py`）：每个站位只依赖 `(shape, origin, normal)`，不读写共享状态，结果按索引回填，所以并行不改变任何读数。`analyze_brep_tube()` 在整次测量期间复用**同一个** `ProcessPoolExecutor`（Windows 无 fork：每 worker 重 import OCP 约 3.7 s + 读一次 STEP，用 `initializer` 只付一次）。进程数 `GTAPP_MEASURE_WORKERS`，默认 = **min(物理核数, 8, 可用提交内存允许数)**：物理核用 `GetLogicalProcessorInformationEx` 探测（上限 32），内存按每进程 `WORKER_MEMORY_MB=900`、预留 `MEMORY_RESERVE_MB=2560` 估算（`GlobalMemoryStatusEx().ullAvailPageFile`）。本机 8C16T / 13 GB 可用 → 8；16 GB 笔记本可用 4–6 GB 时会自动压到 1–4，避免子进程在 import OCP + 读 GEOM 阶段整批死掉（否则「成功 0 站 / 失败 3 次」判池坏、退回串行）。不用逻辑核是因为超线程的两个线程抢同一浮点/内存端口——实测 16 进程 69.4 ms/站反而慢于 8 进程 55.7 ms/站，这也是 8 这个上限的来历；要更多得显式设 `GTAPP_MEASURE_WORKERS`。`GTAPP_MEASURE_PARALLEL=0` 整体回退串行（排查用）。每个 worker 各持一份 shape（约几百 MB），工作站上先看余量再决定是否手动压一档。单站失败（子进程崩溃 / OCC 异常）在父进程内串行补算，连续 3 次 0 成功则整批回退串行——不会让某站静默变空。
+- **五个可并行阶段**：S1 种子 151、S2–S4 校正各 151、S5 精测 750，共 1354 次调用；阶段之间的 `_fit` 是 barrier。端部探测（0.25 mm 步进、「第一个无效就停」）改成**投机并行**：每次按 64 个候选一次发出，逐个判 `valid`，遇无效即停，语义不变（原 37 次串行 → 1–2 批）。
+- **粗段偏转**：`details=False` 的定位/校正阶段偏转从 0.003 放宽到 `GTAPP_COARSE_DEFLECTION`（默认 **0.01**）；这些读数只用来算形心，不进最终结果。**精测偏转固定 0.003 不动**——实测 3 µm→8 µm 会让壁厚中位数从 2.0707 掉到 1.9886（−4%），属于读数级错误。
+- **OCCT 并行布尔**：`brep_sections._RUN_PARALLEL`（环境变量 `GTAPP_OCCT_PARALLEL`，默认开）打开 `BRepAlgoAPI_Section.SetRunParallel`，布尔阶段 228 ms → 107 ms；逐站面积/周长/点数/壁厚与关闭时逐位一致。
+
+实测（`24TK_1324-1.stp`，761 站，A 算法，c1 口径，16 逻辑核）：
+
+| 配置 | 耗时 | 相对 |
+| --- | --- | --- |
+| 串行 + BOP 关（历史口径，粗段 0.003） | 392.6 s | 1.00× |
+| 串行 + BOP 关（粗段 0.01） | 263.7 s | 1.49× |
+| 8 进程 × BOP 开（粗段 0.01） | **47.9 s** | **8.2×** |
+
+- **并行 vs 同代码串行**（逐站对拍）：站数 761 对 761、中心线 757.272662 对 757.272662、体积 260054.005 对 260054.005 mm³；`cumulative_length / perimeter / wall_thickness / position` 最大偏差均为 **0.000000000**，状态不一致 0 站 → 并行是逐位等价，不是「近似」。
+- **相对历史串行基线（粗段 0.003）**：站数、体积完全相同；中心线 757.267961 → 757.272662（+0.0047 mm）；长度坐标原点平移 0.009 mm；按平移对齐后周长插值残差 max 0.020 mm（mean 0.0008 mm）、壁厚 max 0.00018 mm → 属于微米级口径漂移，被用户接受。
+- 回归：`ENTITY_SKIP_SLOW=1 pytest backend/tests/entity -q` → 93 passed / 10 skipped / 76 subtests，11.4 s。
+
+已知代价与坑：
+
+- 8 worker 各自持一份 OCCT shape，每个 worker 都要 import OCP + 读一次 STEP（4–5 s），所以池必须整次复用，别按阶段反复建。
+- 进程数 × OCCT 内部线程池会超订：8 进程开 BOP / 4 进程开 BOP / 8 进程关 BOP 实测 55.7 / 56.1 / 58.7 ms/站，12–16 进程反而变慢（61.8 / 69.4 ms/站）；默认 8 进程是拐点。
+- 上传区的并行度与站内并行是**两个旋钮**，两者相乘应约等于物理核数：`_upload_parallel()` 缺省取 `max(1, 物理核数 // min(8, 单件进程数))`（本机 8 核 → 1 件，16 核 → 2 件，32 核 → 4 件），也可以用 `GTAPP_UPLOAD_PARALLEL` 直接钉死（夹在 1..8）。`GET /api/entity/status` 会回 `upload_parallel`，页面就显示这个生效值。
+- spawn 子进程会重新 import 入口模块：`prepare_worker.py` / `run_entity.py` 模块级是干净的；`.tmp/serve_repo.py` 已把 `create_app()` 移进 `__main__`，否则每个 worker 都会重建一次 Flask app（含 SQLite 迁移）。
+- 进度回调：并行时按「完成数/n」推进，S1 5–25%、S2–S4 25–55%、端部 55%、S5 56–98%，与串行文案一致（页面上看到的仍是 `精确截面测量 a/b`）。
+

@@ -1,2 +1,0 @@
-# Keep generated PDF bytes unchanged across Windows and Linux checkouts.
-*.pdf binary

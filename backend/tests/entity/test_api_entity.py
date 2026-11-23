@@ -30,7 +30,20 @@ def _wait_until(predicate, timeout=5.0, interval=0.02):
 # ---------------------------------------------------------------- GET /parts
 
 
-def test_parts_lists_all_builtin_parts(client, auth_headers):
+def test_parts_lists_all_builtin_parts(client, auth_headers, tmp_src):
+    """内置件扫描：源目录顶层的 STEP 全部列出，且标成 builtin。
+
+    这里用临时源目录（不读真实 gnt管件/），避免开发机上 ``uploads/`` 里
+    同名上传件把内置件遮住（上传件优先是预期行为）。
+    """
+    builtin_names = [
+        PART, RUN_PART, '24TK_1324-2', '24TK_1324-31',
+        '24TK_1442-1', '24TK_2052-2', 'H0A2Z3-DT',
+    ]
+    for index, name in enumerate(builtin_names):
+        (tmp_src / f'{name}.stp').write_text(
+            f'ISO-10303-21;\n/* {index} */\n', encoding='utf-8')
+
     response = client.get('/api/entity/parts', headers=auth_headers)
     assert response.status_code == 200, response.get_data(as_text=True)
     payload = response.get_json()
@@ -402,16 +415,12 @@ def test_upload_uppercase_step_measures_in_background(
     import api.entity as entity
     from core.entity import prepare_proc
 
-    calls = {}
-    saved = {}
+    # 缺省并行度按核数自动分配（本机可能是 1），这里显式钉成 2 以便断言线程池口径。
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '2')
 
-    def fake_save(task, analysis):
-        saved['task'] = task
-        saved['analysis'] = analysis
-        return 7, None
+    calls = {}
 
     monkeypatch.setattr(prepare_proc, 'run_prepare', _fake_prepare(calls))
-    monkeypatch.setattr(entity, '_upload_save_to_library', fake_save)
 
     content = b'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n'
     response = client.post(
@@ -435,7 +444,9 @@ def test_upload_uppercase_step_measures_in_background(
     task = entity._UPLOAD_TASKS[task_id]
     task['_future'].result(timeout=15)
     assert task['status'] == 'done', task.get('error')
-    assert task['tube_id'] == 7
+    # 2026-11-11 起上传只测量、不写分析数据库：入库由「导入主流程」负责。
+    assert task['tube_id'] is None
+    assert '导入主流程' in (task['message'] or '')
     assert task['warning'] is None
     assert task['error'] is None
 
@@ -448,9 +459,6 @@ def test_upload_uppercase_step_measures_in_background(
     assert run['end_treatment'] == 'c1'
     assert run['measure_only'] is True
     assert run['out_root'] == tmp_out
-    assert saved['task']['task_id'] == task_id
-    assert isinstance(saved['analysis'], dict)
-    assert saved['analysis']['center_line_length'] == 12.5
 
     listing = client.get('/api/entity/uploads', headers=auth_headers)
     assert listing.status_code == 200
@@ -467,7 +475,7 @@ def test_upload_uppercase_step_measures_in_background(
     detail_body = detail.get_json()
     assert detail_body['status'] == 'done'
     assert detail_body['part'] == 'DemoPart'
-    assert detail_body['tube_id'] == 7
+    assert detail_body['tube_id'] is None
     assert detail_body['cache_path'] == str(tmp_out / '_cache' / 'DemoPart_measured.json')
     assert isinstance(detail_body['logs'], list)
     assert detail_body['task']['task_id'] == task_id
@@ -489,15 +497,11 @@ def test_upload_multiple_files_creates_parallel_tasks(
     import api.entity as entity
     from core.entity import prepare_proc
 
-    calls = {}
-    saved_parts = []
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '2')
 
-    def fake_save(task, analysis):
-        saved_parts.append(task['part'])
-        return len(saved_parts), None
+    calls = {}
 
     monkeypatch.setattr(prepare_proc, 'run_prepare', _fake_prepare(calls))
-    monkeypatch.setattr(entity, '_upload_save_to_library', fake_save)
 
     content = b'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n'
     response = client.post(
@@ -524,8 +528,7 @@ def test_upload_multiple_files_creates_parallel_tasks(
         task['_future'].result(timeout=15)
         assert task['status'] == 'done', task.get('error')
 
-    assert sorted(saved_parts) == ['MultiA', 'MultiB']
-    assert {run['part'] for run in calls['runs']} == {'MultiA', 'MultiB'}
+    assert sorted(run['part'] for run in calls['runs']) == ['MultiA', 'MultiB']
     assert all(run['measure_only'] is True for run in calls['runs'])
     assert (tmp_src / 'uploads' / 'MultiA.stp').is_file()
     assert (tmp_src / 'uploads' / 'MultiB.step').is_file()
@@ -534,7 +537,7 @@ def test_upload_multiple_files_creates_parallel_tasks(
     names = {item['name'] for item in parts['parts'] if item.get('uploaded')}
     assert {'MultiA', 'MultiB'} <= names
 
-    # 同名文件再传一次：不覆盖，自动加 _2。
+    # 同名、同内容再传一次：覆盖同一件名（不再产生 _2），并直接复用已有测量缓存。
     again = client.post(
         '/api/entity/upload',
         data={'files': [(io.BytesIO(content), 'MultiA.stp')]},
@@ -542,12 +545,78 @@ def test_upload_multiple_files_creates_parallel_tasks(
         content_type='multipart/form-data',
     )
     assert again.status_code == 200
-    again_task_id = again.get_json()['task_id']
+    again_body = again.get_json()
+    assert again_body['part'] == 'MultiA'
+    assert again_body['unchanged'] is True
+    again_task_id = again_body['task_id']
     entity._UPLOAD_TASKS[again_task_id]['_future'].result(timeout=15)
-    assert (tmp_src / 'uploads' / 'MultiA_2.stp').is_file()
+    again_task = entity._UPLOAD_TASKS[again_task_id]
+    assert again_task['status'] == 'done', again_task.get('error')
+    assert again_task['unchanged'] is True
+    assert '复用' in (again_task['message'] or '')
+    assert not (tmp_src / 'uploads' / 'MultiA_2.stp').exists()
+    assert len(calls['runs']) == 2  # 未内容变化 → 不重测
 
     for task_id in task_ids + [again_task_id]:
         entity._UPLOAD_TASKS.pop(task_id, None)
+
+
+def test_upload_cancel_stops_measuring_task(
+        client, auth_headers, tmp_src, tmp_out, clean_entity_state, monkeypatch):
+    import time as _time
+
+    import api.entity as entity
+    from core.entity import prepare_proc
+
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '1')
+    entered = {}
+
+    def blocking_prepare(*, part, step, end_treatment, out_root, models=None,
+                         force=False, measure_only=False, log=None,
+                         stop_event=None, timeout=7200.0, command=None):
+        entered['event'] = stop_event
+        assert stop_event is not None, '取消必须把 stop_event 交给测量子进程'
+        if callable(log):
+            log(f'[{part}] 截面测量 30%')
+        for _ in range(600):
+            if stop_event.is_set():
+                raise prepare_proc.PrepareCancelled('测试取消')
+            _time.sleep(0.01)
+        raise AssertionError('取消信号没有传到测量子进程')
+
+    monkeypatch.setattr(prepare_proc, 'run_prepare', blocking_prepare)
+
+    content = b'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n'
+    response = client.post(
+        '/api/entity/upload',
+        data={'file': (io.BytesIO(content), 'CancelMe.stp')},
+        headers=auth_headers,
+        content_type='multipart/form-data',
+    )
+    assert response.status_code == 200, response.get_data(as_text=True)
+    task_id = response.get_json()['task_id']
+    task = entity._UPLOAD_TASKS[task_id]
+
+    deadline = _time.time() + 10
+    while not entered.get('event') and _time.time() < deadline:
+        _time.sleep(0.02)
+    assert entered.get('event') is not None, '测量线程没有启动'
+
+    cancel = client.post(f'/api/entity/uploads/{task_id}/cancel', headers=auth_headers)
+    assert cancel.status_code == 200, cancel.get_data(as_text=True)
+    assert cancel.get_json()['success'] is True
+    assert cancel.get_json()['status'] == 'cancelling'
+    assert entered['event'].is_set() is True
+
+    task['_future'].result(timeout=15)
+    assert task['status'] == 'cancelled', task.get('error')
+    assert task['error'] is None
+    assert '已取消' in (task['message'] or '')
+
+    # 已经结束的任务再取消 → 409，避免误以为撤回了
+    again = client.post(f'/api/entity/uploads/{task_id}/cancel', headers=auth_headers)
+    assert again.status_code == 409
+    entity._UPLOAD_TASKS.pop(task_id, None)
 
 
 def test_unknown_upload_task_404(client, auth_headers, clean_entity_state):
@@ -576,3 +645,226 @@ def test_jobs_list_and_unknown_job_404(client, auth_headers, clean_entity_state)
     files = client.get(f'/api/entity/jobs/{missing}/files', headers=auth_headers)
     assert files.status_code == 404
     assert '任务不存在' in files.get_json()['message']
+
+
+# ---------------------------------------------------------------- 上传并行度
+
+
+def test_upload_parallel_defaults_to_core_budget(monkeypatch):
+    """缺省并行度 = 物理核数 // 单件测量进程数（夹在 1..8）；环境变量优先。"""
+    import api.entity as entity
+    from core.pp.tube import section_pool
+
+    monkeypatch.delenv('GTAPP_UPLOAD_PARALLEL', raising=False)
+    cores = max(1, int(section_pool.physical_cores()))
+    per_measure = min(8, max(1, int(section_pool.measurement_workers())))
+    expected = max(1, min(8, cores // per_measure))
+
+    assert entity._auto_upload_parallel() == expected
+    assert entity._upload_parallel() == expected
+    assert 1 <= entity._upload_parallel() <= 8
+
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '3')
+    assert entity._upload_parallel() == 3
+
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '99')
+    assert entity._upload_parallel() == 8
+
+    for invalid in ('0', '-1', 'abc', ''):
+        monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', invalid)
+        assert entity._upload_parallel() == expected
+
+
+# ------------------------------------------------- 导入主流程（入库幂等）/ 同名覆盖
+
+
+def _write_measured_cache(out_root, part, *, length=5.0, sections=6):
+    """造一份最小可用的测量缓存（``sections_full`` + 中心线长度）。"""
+    cache = Path(out_root) / '_cache' / f'{part}_measured.json'
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{
+        'cumulative_length': float(index),
+        'perimeter': 200.0 + index,
+        'wall_thickness': 2.0,
+        'position': [0.0, 0.0, float(index)],
+        'x_length': 60.0,
+        'y_length': 60.0,
+        'measurement_status': 'measured',
+    } for index in range(sections)]
+    cache.write_text(json.dumps({
+        'sections_full': rows,
+        'center_line_length': length,
+        'algorithm': 'A',
+        'volume': 1234.5,
+    }), encoding='utf-8')
+    return cache
+
+
+def _point_db_at_tmp(monkeypatch, tmp_path):
+    import config
+
+    db_path = tmp_path / 'tube_analysis.db'
+    monkeypatch.setattr(config, 'PP_TUBE_DB', str(db_path))
+    monkeypatch.setattr(config, 'PP_TUBE_SAVED_DIR', str(tmp_path / 'saved_sources'))
+    return db_path
+
+
+def test_import_writes_db_once_and_restores_after_delete(
+        client, auth_headers, tmp_src, tmp_out, clean_entity_state, monkeypatch, tmp_path):
+    """导入=写分析数据库；重复导入不重复；删了记录再导入能补回一份。"""
+    from core.pp import thickness_db
+
+    db_path = _point_db_at_tmp(monkeypatch, tmp_path)
+    uploads = tmp_src / 'uploads'
+    uploads.mkdir(parents=True, exist_ok=True)
+    (uploads / 'DupImport.stp').write_text('ISO-10303-21;\n', encoding='utf-8')
+    _write_measured_cache(tmp_out, 'DupImport')
+
+    first = client.post('/api/entity/import', json={'parts': ['DupImport']},
+                        headers=auth_headers)
+    assert first.status_code == 200, first.get_data(as_text=True)
+    body = first.get_json()
+    assert body['success'] is True
+    assert [item['db_status'] for item in body['imported']] == ['imported']
+    tube_id = body['imported'][0]['tube_id']
+    assert tube_id > 0
+    assert body['queue']['count'] == 1
+    rows = thickness_db.find_tubes_by_display_name('DupImport', db_path=str(db_path))
+    assert [row['id'] for row in rows] == [tube_id]
+
+    second = client.post('/api/entity/import', json={'parts': ['DupImport']},
+                         headers=auth_headers)
+    second_body = second.get_json()
+    assert [item['db_status'] for item in second_body['imported']] == ['exists']
+    assert second_body['imported'][0]['tube_id'] == tube_id
+    assert '数据库已存在' in second_body['message']
+    assert len(thickness_db.find_tubes_by_display_name('DupImport', db_path=str(db_path))) == 1
+
+    assert thickness_db.delete_tube_data(tube_id, db_path=str(db_path)) is True
+    third = client.post('/api/entity/import', json={'parts': ['DupImport']},
+                        headers=auth_headers)
+    third_body = third.get_json()
+    assert [item['db_status'] for item in third_body['imported']] == ['imported']
+    new_id = third_body['imported'][0]['tube_id']
+    assert new_id != tube_id
+    rows = thickness_db.find_tubes_by_display_name('DupImport', db_path=str(db_path))
+    assert len(rows) == 1 and rows[0]['id'] == new_id
+
+
+def test_import_cleans_duplicate_rows_keeping_latest(
+        client, auth_headers, tmp_src, tmp_out, clean_entity_state, monkeypatch, tmp_path):
+    """库里已有同名多条时，导入只保留最新一条，并在响应里报出来。"""
+    from core.pp import thickness_db
+
+    db_path = _point_db_at_tmp(monkeypatch, tmp_path)
+    uploads = tmp_src / 'uploads'
+    uploads.mkdir(parents=True, exist_ok=True)
+    (uploads / 'DupClean.stp').write_text('ISO-10303-21;\n', encoding='utf-8')
+    _write_measured_cache(tmp_out, 'DupClean')
+
+    payload = {'sections_full': [], 'centerline_length': 3.0, 'algorithm': 'A'}
+    first_id, err1 = thickness_db.save_full_analysis(
+        'a.stp', 'DupClean', 'a.stp', 'stp', 'h1', payload, db_path=str(db_path))
+    second_id, err2 = thickness_db.save_full_analysis(
+        'b.stp', 'DupClean', 'b.stp', 'stp', 'h2', payload, db_path=str(db_path))
+    assert err1 is None and err2 is None and second_id > first_id
+
+    body = client.post('/api/entity/import', json={'parts': ['DupClean']},
+                       headers=auth_headers).get_json()
+    assert [item['db_status'] for item in body['imported']] == ['exists']
+    assert body['imported'][0]['tube_id'] == second_id
+    assert body['duplicates_removed'] == [first_id]
+    rows = thickness_db.find_tubes_by_display_name('DupClean', db_path=str(db_path))
+    assert [row['id'] for row in rows] == [second_id]
+
+
+def test_upload_overwrites_same_name_when_content_changes(
+        client, auth_headers, tmp_src, tmp_out, clean_entity_state, monkeypatch):
+    """同名但内容不同 → 覆盖同一件名、清缓存后重测，不产生 _2。"""
+    import api.entity as entity
+    from core.entity import prepare_proc
+
+    monkeypatch.setenv('GTAPP_UPLOAD_PARALLEL', '1')
+    calls = {}
+    monkeypatch.setattr(prepare_proc, 'run_prepare', _fake_prepare(calls))
+
+    first_content = b'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nA;\nENDSEC;\nEND-ISO-10303-21;\n'
+    second_content = b'ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nB;\nENDSEC;\nEND-ISO-10303-21;\n'
+
+    first = client.post(
+        '/api/entity/upload',
+        data={'file': (io.BytesIO(first_content), 'Over.stp')},
+        headers=auth_headers,
+        content_type='multipart/form-data',
+    ).get_json()
+    entity._UPLOAD_TASKS[first['task_id']]['_future'].result(timeout=15)
+    cache = tmp_out / '_cache' / 'Over_measured.json'
+    assert cache.is_file()
+
+    second = client.post(
+        '/api/entity/upload',
+        data={'file': (io.BytesIO(second_content), 'Over.stp')},
+        headers=auth_headers,
+        content_type='multipart/form-data',
+    ).get_json()
+    assert second['part'] == 'Over'
+    assert second['unchanged'] is False
+    assert second['overwritten'] is True
+    assert second['cache_cleared']
+    task = entity._UPLOAD_TASKS[second['task_id']]
+    task['_future'].result(timeout=15)
+    assert task['status'] == 'done', task.get('error')
+    assert len(calls['runs']) == 2
+
+    target = tmp_src / 'uploads' / 'Over.stp'
+    assert target.read_bytes() == second_content
+    assert not (tmp_src / 'uploads' / 'Over_2.stp').exists()
+    for task_id in (first['task_id'], second['task_id']):
+        entity._UPLOAD_TASKS.pop(task_id, None)
+
+
+def test_upload_part_shadows_builtin_part(client, auth_headers, tmp_src, clean_entity_state):
+    """上传件与内置件同名时，件表只留上传件（上传优先）。"""
+    uploads = tmp_src / 'uploads'
+    uploads.mkdir(parents=True, exist_ok=True)
+    (tmp_src / 'Shadow.stp').write_text('ISO-10303-21;\n', encoding='utf-8')
+    (uploads / 'Shadow.stp').write_text('ISO-10303-21;\n', encoding='utf-8')
+
+    payload = client.get('/api/entity/parts', headers=auth_headers).get_json()
+    matches = [item for item in payload['parts'] if item['name'] == 'Shadow']
+    assert len(matches) == 1
+    assert matches[0]['source'] == 'upload'
+    assert matches[0]['uploaded'] is True
+    assert matches[0]['builtin'] is False
+
+
+def test_uploads_clear_only_removes_finished(client, auth_headers, clean_entity_state):
+    """上传任务表只在内存里；clear 清掉已结束的，默认保留进行中的。"""
+    import api.entity as entity
+
+    with entity._UPLOAD_TASKS_LOCK:
+        entity._UPLOAD_TASKS['up_done'] = {
+            'task_id': 'up_done', 'part': 'Alpha', 'status': 'done',
+            'created_at': '2026-01-01T00:00:00', 'updated_at': '2026-01-01T00:00:00',
+        }
+        entity._UPLOAD_TASKS['up_live'] = {
+            'task_id': 'up_live', 'part': 'Beta', 'status': 'measuring',
+            'created_at': '2026-01-01T00:00:01', 'updated_at': '2026-01-01T00:00:01',
+        }
+    try:
+        payload = client.post('/api/entity/uploads/clear', json={}, headers=auth_headers).get_json()
+        assert payload['success'] is True
+        assert payload['removed'] == 1
+        assert payload['active'] == 1
+        assert 'up_done' not in entity._UPLOAD_TASKS
+        assert 'up_live' in entity._UPLOAD_TASKS
+
+        again = client.post(
+            '/api/entity/uploads/clear', json={'keep_active': False}, headers=auth_headers).get_json()
+        assert again['removed'] == 1
+        assert not entity._UPLOAD_TASKS
+    finally:
+        with entity._UPLOAD_TASKS_LOCK:
+            entity._UPLOAD_TASKS.pop('up_done', None)
+            entity._UPLOAD_TASKS.pop('up_live', None)
+

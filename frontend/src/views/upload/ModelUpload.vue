@@ -91,6 +91,7 @@
               >
                 <div class="db-row-main">
                   <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
+                  <span v-if="tube['来源'] === 'entity'" class="db-row-tag" title="一体化流水线「导入主流程」写入的记录">流水线</span>
                   <span class="db-row-meta">
                     <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
                     <span>{{ tube.截面数 || 0 }} 截面</span>
@@ -126,7 +127,8 @@
         <div class="stats-card">
           <h3>中心线</h3>
           <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}</span></div>
+          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}）</template></span></div>
+          <div class="metric-row" v-if="analysisQuality?.stage_timings?.total_seconds"><span class="metric-label">分析耗时</span><span class="metric-value">{{ Number(analysisQuality.stage_timings.total_seconds).toFixed(1) }} s<template v-if="analysisQuality?.measurement_station_step_mm">（步距 {{ analysisQuality.measurement_station_step_mm }} mm / {{ cutCount }} 次切面）</template></span></div>
         </div>
         <div class="stats-card">
           <h3>截面周长</h3>
@@ -169,7 +171,10 @@
                 <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
                 <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
                 <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
-                <td :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : '' }">{{ sec.measurement_status === 'extrapolated' ? '外推' : sec.measurement_status === 'needs_review' ? '待复核' : '测量' }}</td>
+                <td
+                  :title="sectionSourceHint(sec)"
+                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
+                >{{ sectionSourceLabel(sec) }}</td>
               </tr>
             </tbody>
           </table>
@@ -679,6 +684,32 @@ const perimMax = computed(() => {
   if (!sectionsFull.value.length) return '--'
   return Math.max(...sectionsFull.value.map(s => s.perimeter || 0)).toFixed(1)
 })
+
+// 站位来源：实测 / 过渡段加密实测 / 1 mm 插值 / 端部外推
+const interpolatedCount = computed(() => sectionsFull.value.filter(
+  s => s.measurement_status === 'interpolated' || s.station_source === 'interpolated',
+).length)
+const measuredCount = computed(() => sectionsFull.value.length - interpolatedCount.value)
+// 切面总数（种子 + 3 轮校正 + 精测 + 过渡段加密），看速度时比站数直观
+const cutCount = computed(() => Object.values(analysisQuality.value?.cuts || {})
+  .reduce((sum, v) => sum + (Number(v) || 0), 0))
+
+function sectionSourceLabel(sec) {
+  if (sec.measurement_status === 'extrapolated') return '外推'
+  if (sec.measurement_status === 'needs_review') return '待复核'
+  if (sec.measurement_status === 'interpolated' || sec.station_source === 'interpolated') return '插值'
+  if (sec.station_source === 'refined') return '加密实测'
+  return '实测'
+}
+
+function sectionSourceHint(sec) {
+  if (sec.measurement_status === 'extrapolated') return '端部按实测形状梯度 C1 外推，长度坐标完整但数值非实测'
+  if (sec.measurement_status === 'needs_review') return '截面法向偏差 >2°、最薄壁 <10% 平均壁厚或形心残差 >0.2 mm，需人工复核'
+  if (sec.contour_inherited_from_mm != null) {
+    return `周长/壁厚由 PCHIP 插值；截面轮廓沿用 ${Number(sec.contour_inherited_from_mm).toFixed(1)} mm 处实测站`
+  }
+  return 'CAD 原生截面实测'
+}
 
 const perimeterChartSubtitle = computed(() => {
   const status = qaState.value?.status
@@ -2747,6 +2778,17 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.db-row-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: #ecf5ff;
+  border: 1px solid #b3d8ff;
+  color: #409eff;
+  font-size: 11px;
+  line-height: 16px;
+  margin-left: 6px;
 }
 .db-row-meta {
   display: flex;

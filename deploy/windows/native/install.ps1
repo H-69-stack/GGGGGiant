@@ -35,6 +35,9 @@ $lines | Set-Content -Path $envPath -Encoding UTF8
 
 @(
   "license",
+  "entity_out",
+  "freecad_user",
+  "gnt管件\uploads",
   "backend\data", "backend\data\uploads", "backend\data\exports", "backend\data\cache",
   "backend\data\pp_saved_sources", "backend\data\rfm_sessions", "backend\data\logs",
   "backend\database", "backend\database\pp",
@@ -50,6 +53,9 @@ $lines | Set-Content -Path $envPath -Encoding UTF8
 #    /T = 递归；/C = 忽略个别文件错误；/Q = 静默。
 $writableDirs = @(
   "license",
+  "entity_out",
+  "freecad_user",
+  "gnt管件\uploads",
   "backend\data",
   "backend\logs",   # 兼容旧路径：如果曾经存在 logs 也一并放开
   "backend\database"

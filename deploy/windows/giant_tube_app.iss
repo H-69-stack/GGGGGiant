@@ -1,4 +1,4 @@
-; 巨管软件 - Inno Setup 客户安装包（原生 Windows，无需 Docker）
+﻿; 巨管软件 - Inno Setup 客户安装包（原生 Windows，无需 Docker）
 
 #ifndef AppVersion
   #define AppVersion "2.0.0.8"
@@ -32,8 +32,8 @@ UninstallDisplayIcon={app}\{#AppIcon}
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
 WizardStyle=modern
 DiskSpanning=no
 
@@ -52,6 +52,9 @@ Source: "{#NativePkgRoot}\*"; DestDir: "{app}"; Flags: recursesubdirs createalls
 ;    install.ps1 里还会用 icacls /T 递归一次，双保险覆盖已存在的 mold 模板 .db。
 [Dirs]
 Name: "{app}\license"; Permissions: users-modify
+Name: "{app}\entity_out"; Permissions: users-modify
+Name: "{app}\freecad_user"; Permissions: users-modify
+Name: "{app}\gnt管件\uploads"; Permissions: users-modify
 Name: "{app}\backend\data"; Permissions: users-modify
 Name: "{app}\backend\data\logs"; Permissions: users-modify
 Name: "{app}\backend\database"; Permissions: users-modify

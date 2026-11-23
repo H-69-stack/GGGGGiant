@@ -83,6 +83,9 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
                 ('analysis_payload', 'BLOB'),
                 ('sections_count', 'INTEGER'),
                 ('algorithm', 'TEXT'),
+                # 来源：'pp' = 「管件模型分析」页保存的分析；'entity' = 一体化流水线
+                # 「导入主流程」写进来的测量结果（工艺优化页不展示这一类）。
+                ('origin', "TEXT DEFAULT 'pp'"),
             ]
             for column_name, column_type in required_columns:
                 if column_name not in column_names:
@@ -133,6 +136,7 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
                             analysis_payload BLOB,
                             sections_count INTEGER,
                             algorithm TEXT,
+                            origin TEXT DEFAULT 'pp',
                             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                         );
                         INSERT INTO tube_analysis (
@@ -141,7 +145,7 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
                             wall_thickness_data, centerline_perimeter_data, segments,
                             volume, processed_mesh, display_name, source_file_path,
                             source_file_type, analysis_payload, sections_count,
-                            algorithm, created_at
+                            algorithm, origin, created_at
                         )
                         SELECT
                             id, file_name, file_hash, centerline_points,
@@ -149,7 +153,7 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
                             wall_thickness_data, centerline_perimeter_data, segments,
                             volume, processed_mesh, display_name, source_file_path,
                             source_file_type, analysis_payload, sections_count,
-                            algorithm, created_at
+                            algorithm, 'pp', created_at
                         FROM _tube_analysis_old;
                         DROP TABLE _tube_analysis_old;
                         COMMIT;
@@ -196,6 +200,7 @@ def init_database(db_path=DEFAULT_DB_PATH):
             analysis_payload BLOB,
             sections_count INTEGER,
             algorithm TEXT,
+            origin TEXT DEFAULT 'pp',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         ''')
@@ -424,20 +429,30 @@ def get_tube_by_id(tube_id, db_path=DEFAULT_DB_PATH):
         return None
 
 
-def list_database_tubes(db_path=DEFAULT_DB_PATH):
+def list_database_tubes(db_path=DEFAULT_DB_PATH, origin=None):
     """List saved tube analyses with display-friendly columns.
 
     Returns a DataFrame with columns: ID, 文件名, 显示名称,
-    中心线长度(mm), 截面数, 算法, 文件类型, 创建时间.
+    中心线长度(mm), 截面数, 算法, 文件类型, 来源, 创建时间.
+
+    ``origin`` 过滤来源：``'pp'`` = 只在「管件模型分析」页保存的（工艺优化页要的就是这一类），
+    ``'entity'`` = 一体化流水线「导入主流程」写进来的，``None`` = 全部（管件模型分析的历史列表）。
     """
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
+        where = ''
+        params: tuple = ()
+        if origin:
+            where = "WHERE COALESCE(origin, 'pp') = ? "
+            params = (str(origin),)
         cursor.execute(
             "SELECT id, file_name, COALESCE(display_name, file_name), "
             "COALESCE(centerline_length, 0), COALESCE(sections_count, 0), "
-            "COALESCE(algorithm, ''), COALESCE(source_file_type, ''), created_at "
-            "FROM tube_analysis ORDER BY created_at DESC"
+            "COALESCE(algorithm, ''), COALESCE(source_file_type, ''), "
+            "COALESCE(origin, 'pp'), created_at "
+            "FROM tube_analysis " + where + "ORDER BY created_at DESC",
+            params,
         )
         rows = cursor.fetchall()
         import pandas as pd
@@ -445,7 +460,7 @@ def list_database_tubes(db_path=DEFAULT_DB_PATH):
             rows,
             columns=[
                 'ID', '文件名', '显示名称',
-                '中心线长度(mm)', '截面数', '算法', '文件类型', '创建时间',
+                '中心线长度(mm)', '截面数', '算法', '文件类型', '来源', '创建时间',
             ],
         )
         if not df.empty:
@@ -460,6 +475,44 @@ def list_database_tubes(db_path=DEFAULT_DB_PATH):
         return pd.DataFrame()
 
 
+def find_tubes_by_display_name(display_name, db_path=DEFAULT_DB_PATH):
+    """按显示名称（件号）查记录，最新在前。
+
+    一体化流水线「导入主流程」用它做幂等判定：数据库里已有同名记录就不再插入，
+    历史遗留的重复行也能顺手清理。返回 ``[{'id', 'file_name', 'created_at',
+    'centerline_length', 'sections_count'}, ...]``；出错返回空列表。
+    """
+    name = str(display_name or '').strip()
+    if not name:
+        return []
+    try:
+        conn = init_database(db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, file_name, created_at, "
+            "COALESCE(centerline_length, 0), COALESCE(sections_count, 0) "
+            "FROM tube_analysis "
+            "WHERE COALESCE(display_name, file_name) = ? "
+            "ORDER BY id DESC",
+            (name,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [
+            {
+                'id': int(row[0]),
+                'file_name': row[1],
+                'created_at': row[2],
+                'centerline_length': float(row[3] or 0.0),
+                'sections_count': int(row[4] or 0),
+            }
+            for row in rows
+        ]
+    except Exception as exc:  # noqa: BLE001
+        logger.error("按显示名称查询管件失败: %s", exc)
+        return []
+
+
 def save_full_analysis(
     file_name: str,
     display_name: str,
@@ -468,6 +521,7 @@ def save_full_analysis(
     file_hash: str,
     payload: dict,
     db_path: str = DEFAULT_DB_PATH,
+    origin: str = 'pp',
 ):
     """Persist a full analysis session payload.
 
@@ -509,14 +563,15 @@ def save_full_analysis(
                 (file_name, file_hash, centerline_length, actual_z_length,
                  segments, volume, display_name, source_file_path,
                  source_file_type, analysis_payload, sections_count, algorithm,
-                 created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 file_name, file_hash, centerline_length, actual_z_length,
                 json.dumps(segments, ensure_ascii=False) if segments else None,
                 volume, display_name, source_file_path, source_file_type,
-                blob, sections_count, algorithm, _now_local_sql(),
+                blob, sections_count, algorithm,
+                str(origin or 'pp'), _now_local_sql(),
             ),
         )
         conn.commit()

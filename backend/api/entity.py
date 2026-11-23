@@ -15,6 +15,9 @@
 * ``POST /upload``            上传 1..N 个 .stp/.step → 子进程并行测量 + 入库
 * ``GET  /uploads``           上传任务列表（含并行度 / 活跃数）
 * ``GET  /uploads/<id>``      单个上传任务
+* ``POST /uploads/clear``     清空已结束的上传任务记录（仅内存表，不动缓存/数据库）
+* ``GET  /import``            已导入主流程的管件队列（``_config/import_queue.json``）
+* ``POST /import``            把并行测量完的上传件一键导入主流程（只登记队列，不动几何）
 * ``GET|POST /parts/<part>/route-pref``  外径形腔 c1 / 121 与分型方向偏好
 * ``GET  /download?path=``    下载 ``out_root`` 白名单内的 STEP / 报告
 
@@ -75,10 +78,14 @@ _JOBS_LOCK = threading.RLock()
 #: 上传任务（内存）：{task_id: task}
 _UPLOAD_TASKS: dict[str, dict] = {}
 _UPLOAD_TASKS_LOCK = threading.RLock()
-#: 上传测量并行数：环境变量 ``GTAPP_UPLOAD_PARALLEL``，默认 2（OCP 重，别开太高）
+#: 上传测量并行数：环境变量 ``GTAPP_UPLOAD_PARALLEL`` 优先，缺省按核数自动分配
+#: （``max(1, 物理核数 // 单件测量进程数)``，见 :func:`_auto_upload_parallel`）。
 _UPLOAD_PARALLEL_ENV = 'GTAPP_UPLOAD_PARALLEL'
-_UPLOAD_PARALLEL_DEFAULT = 2
+#: 自动分配不可用时的兜底值（1 表示一次只测一件）。
+_UPLOAD_PARALLEL_FALLBACK = 1
 _UPLOAD_PARALLEL_MAX = 8
+#: 单件测量的建议进程数上限（站内并行实测拐点：8 个进程最快，12/16 反而更慢）。
+_UPLOAD_PER_MEASURE_CAP = 8
 #: 每个并行度一个线程池（测量跑子进程，线程只做等待/解析/入库）
 _UPLOAD_EXECUTORS: dict[int, ThreadPoolExecutor] = {}
 _UPLOAD_EXECUTOR_LOCK = threading.Lock()
@@ -573,6 +580,25 @@ def _prefs_payload(part, prefs=None) -> dict:
 # ---------------------------------------------------------------- 契约数据
 
 
+def _measured_cache_info(part: str, end_treatment: str = 'c1'):
+    """测量缓存是否就绪：返回 ``(ready, size_mb, path)``。
+
+    只 ``stat`` 文件大小，不解析 60–154MB 的 JSON —— 管件列表逐件解析会把页面
+    卡住（一屏 20 件就是几个 GB 的读盘）。
+    """
+    try:
+        cache_path = Path(_settings().measured_path(part, end_treatment))
+    except Exception:  # noqa: BLE001 - 配置异常不该让列表整页挂掉
+        return False, None, None
+    try:
+        size = cache_path.stat().st_size
+    except OSError:
+        return False, None, cache_path
+    if size <= 0:
+        return False, None, cache_path
+    return True, round(size / 1048576.0, 1), cache_path
+
+
 def _part_source_files(src: Path):
     """源目录里的 STEP：先顶层（builtin），再 ``uploads/`` 递归（upload）。
 
@@ -621,7 +647,8 @@ def _part_source_files(src: Path):
 def _scan_parts():
     """扫 SRC_PARTS_DIR（含 ``uploads/``），返回 (parts, src_dir)。
 
-    同件号只留一份：顶层（builtin）优先于上传件；``.stp`` / ``.step`` 同 stem 也只留一个。
+    同件号只留一份：**上传件优先于内置件**（用户重新传了同名 STEP，就该量新的）；
+    ``.stp`` / ``.step`` 同 stem 也只留一个。
     """
     settings = _settings()
     src = Path(settings.SRC_PARTS_DIR)
@@ -630,25 +657,31 @@ def _scan_parts():
         return [], src_str
 
     contracts = _contracts()
-    parts = []
-    seen = set()
+    by_name = {}
     for file_path, source in _part_source_files(src):
         name = file_path.stem
-        if not name or name in seen:
+        if not name:
             continue
-        seen.add(name)
-        parts.append({
+        earlier = by_name.get(name)
+        if earlier is not None and (earlier['source'] == 'upload' or source != 'upload'):
+            continue
+        end_treatment = _end_treatment_for(name, ROUTE_PREF_MODEL)
+        measured, cache_mb, _cache_path = _measured_cache_info(name, end_treatment)
+        by_name[name] = {
             'name': name,
             'file': file_path.name,
             'path': str(file_path),
             'size': _size_of(file_path),
             'mtime': _mtime_of(file_path),
-            'end_treatment': _end_treatment_for(name, ROUTE_PREF_MODEL),
+            'end_treatment': end_treatment,
             'reference': name in contracts.REFERENCE_PARTS,
             'source': source,
             'builtin': source == 'builtin',
             'uploaded': source == 'upload',
-        })
+            'measured': measured,
+            'cache_mb': cache_mb,
+        }
+    parts = [by_name[name] for name in sorted(by_name, key=str.lower)]
     return parts, src_str
 
 
@@ -1981,6 +2014,8 @@ def entity_status():
         'orchestrator_ready': _orchestrator_path().is_file(),
         'route_labels': dict(contracts.ROUTE_LABELS),
         'reference_parts': list(contracts.REFERENCE_PARTS),
+        'upload_parallel': _upload_parallel(),
+        'measurement': _measurement_settings_payload(),
     })
 
 
@@ -2121,17 +2156,69 @@ def entity_part_route_pref_set(part):
 
 # ---------------------------------------------------------------- 路由：上传
 
-_UPLOAD_ACTIVE_STATUSES = ('queued', 'measuring', 'saving')
+_UPLOAD_ACTIVE_STATUSES = ('queued', 'measuring', 'saving', 'cancelling')
+
+
+def _auto_upload_parallel() -> int:
+    """按核数自动分配上传并行度：``物理核数 // 单件建议进程数``（至少 1）。
+
+    单件建议进程数取 ``min(8, measurement_workers())``：
+    站内并行的实测拐点是 8 个进程（12/16 进程反而更慢），所以核多的机器
+    应该「多开几件」，而不是让单件无限吃核。于是本机（8 物理核）→ 1 件，
+    16 核 → 2 件，32 核 → 4 件。
+    """
+    try:
+        from core.pp.tube.section_pool import measurement_workers, physical_cores
+        per_measure = min(_UPLOAD_PER_MEASURE_CAP, max(1, int(measurement_workers())))
+        cores = max(1, int(physical_cores()))
+    except Exception:  # noqa: BLE001 - 测不到核数就退回兜底
+        return _UPLOAD_PARALLEL_FALLBACK
+    return max(1, cores // per_measure)
 
 
 def _upload_parallel() -> int:
-    """上传测量并行数（``GTAPP_UPLOAD_PARALLEL``，默认 2，夹在 1..8）。"""
+    """上传测量并行数（同时测几件）。
+
+    ``GTAPP_UPLOAD_PARALLEL`` 给了正整数就照它（夹在 1..8）；否则自动分配，
+    见 :func:`_auto_upload_parallel`。注意这与「单件内切几个站位进程」
+    （``GTAPP_MEASURE_WORKERS``）是两个旋钮，两者相乘应约等于物理核数。
+    """
     raw = os.environ.get(_UPLOAD_PARALLEL_ENV, '').strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return max(1, min(value, _UPLOAD_PARALLEL_MAX))
+    return max(1, min(_auto_upload_parallel(), _UPLOAD_PARALLEL_MAX))
+
+
+def _measurement_settings_payload() -> dict:
+    """当前测量口径（实测布点 / 归档抽稀），供页面与接口对比不同实例。
+
+    ``GTAPP_STATION_MM`` 是实测布点间距（1 mm 为历史口径），
+    ``GTAPP_STATION_GRID`` 是 1 mm 计算网格之上再抽稀的归档间距。
+    两者都在进程启动时读取，改了要重启服务并重新测量。
+    """
     try:
-        value = int(raw) if raw else _UPLOAD_PARALLEL_DEFAULT
-    except ValueError:
-        value = _UPLOAD_PARALLEL_DEFAULT
-    return max(1, min(value, _UPLOAD_PARALLEL_MAX))
+        from core.pp.tube.station_plan import (
+            station_grid_mm, station_step_mm, coarse_step_mm, correction_rounds,
+        )
+    except Exception:  # noqa: BLE001 - 旧包没有该模块时不影响 /status
+        return {}
+    try:
+        step = float(station_step_mm())
+        grid = float(station_grid_mm())
+        return {
+            'station_step_mm': step,
+            'station_grid_mm': grid,
+            'coarse_step_mm': float(coarse_step_mm(step)),
+            'correction_rounds': int(correction_rounds(step)),
+            'signature': f's{step:g}g{grid:g}',
+        }
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _upload_executor() -> ThreadPoolExecutor:
@@ -2182,11 +2269,13 @@ def _unique_upload_path(directory: Path, filename: str) -> Path:
 
 
 def _upload_task_summary(task) -> dict:
+    status = task.get('status')
     return {
         'task_id': task.get('task_id'),
         'part': task.get('part'),
         'file': task.get('file'),
-        'status': task.get('status'),
+        'status': status,
+        'cancellable': status in ('queued', 'measuring', 'saving'),
         'phase': task.get('phase'),
         'progress': task.get('progress') or 0.0,
         'message': task.get('message') or '',
@@ -2249,22 +2338,33 @@ def _upload_db_payload(analysis: dict) -> dict:
     data['segments'] = segments if isinstance(segments, dict) else {}
     data['algorithm'] = str(data.get('algorithm') or 'A')
     data.setdefault('source_format', 'stp')
+    # 补齐「老字段」：工艺规划 / 关键截面校验 / 形线 QA 读的是
+    # wall_thickness_data 与 centerline_perimeter_data，而测量只产出
+    # sections_full。缺这一步的话，这条记录在管件模型分析页「数据库加载」
+    # 之后会因为形线为空直接判 QA_INVALID_INPUT（empty_profile）。
+    try:
+        from core.pp.section_records import ensure_results_records
+        ensure_results_records(data)
+    except Exception:  # noqa: BLE001 - 补字段失败不阻塞入库本身
+        pass
+    if not data.get('centerline_length'):
+        data['centerline_length'] = data.get('center_line_length') or 0.0
     return data
 
 
-def _upload_save_to_library(task, analysis):
-    """把测量结果写进 ``tube_analysis``（失败不致命 → ``(None, warning)``）。"""
-    try:
-        import hashlib
-        import shutil
-        from config import PP_TUBE_DB, PP_TUBE_SAVED_DIR
-        from core.pp.thickness_db import save_full_analysis
-    except Exception as exc:  # noqa: BLE001
-        return None, f'入库模块不可用：{type(exc).__name__}: {exc}'
+def _archive_source_step(step_path) -> tuple:
+    """把源 STEP 复制进 ``PP_TUBE_SAVED_DIR`` 并算 sha256。
 
-    source = Path(task['path'])
+    入库记录要指向一份「不会被下一次同名上传覆盖」的副本，所以入库时归档。
+    返回 ``(saved_path, file_hash)``；复制失败就直接指向上传件本身。
+    """
+    source = Path(step_path)
     saved_path = str(source)
     try:
+        import shutil
+
+        from config import PP_TUBE_SAVED_DIR
+
         saved_dir = Path(PP_TUBE_SAVED_DIR)
         saved_dir.mkdir(parents=True, exist_ok=True)
         target = saved_dir / f'{uuid.uuid4().hex[:8]}_{_safe_name(source.name)}'
@@ -2272,33 +2372,82 @@ def _upload_save_to_library(task, analysis):
         saved_path = str(target)
     except Exception:  # noqa: BLE001 - 复制失败就直接指向上传文件
         saved_path = str(source)
+    return saved_path, _file_sha256(saved_path)
 
-    file_hash = ''
+
+def _db_save_measured(part: str, meta: dict, cache_path=None) -> dict:
+    """把一件已测量的缓存写进 ``tube_analysis``，按件号幂等。
+
+    规则（2026-11-11 与用户确认）：
+      * 数据库里已有同名记录 → 不插入，状态 ``exists``；历史重复行顺手删掉旧的，
+        只保留 id 最大（最新）那条；
+      * 没有记录 → 读测量缓存重建老字段后插入，状态 ``imported``，返回新 ``tube_id``；
+      * 缓存不可用 / 入库失败 → 状态 ``skipped`` 并带中文原因。
+    """
+    result = {'part': part, 'status': 'skipped', 'tube_id': None,
+              'removed': [], 'reason': None}
     try:
-        digest = hashlib.sha256()
-        with open(saved_path, 'rb') as stream:
-            for chunk in iter(lambda: stream.read(1 << 16), b''):
-                digest.update(chunk)
-        file_hash = digest.hexdigest()
-    except Exception:  # noqa: BLE001
-        file_hash = ''
+        from config import PP_TUBE_DB
+        from core.pp import thickness_db
+    except Exception as exc:  # noqa: BLE001
+        result['reason'] = f'入库模块不可用：{type(exc).__name__}: {exc}'
+        return result
+
+    existing = thickness_db.find_tubes_by_display_name(part, db_path=PP_TUBE_DB)
+    if existing:
+        keep = existing[0]
+        removed = []
+        for row in existing[1:]:
+            try:
+                if thickness_db.delete_tube_data(row['id'], db_path=PP_TUBE_DB):
+                    removed.append(int(row['id']))
+            except Exception:  # noqa: BLE001 - 清理历史重复失败不阻塞导入
+                pass
+        result.update({
+            'status': 'exists',
+            'tube_id': int(keep['id']),
+            'removed': removed,
+            'reason': f"数据库已存在（tube #{keep['id']}）",
+        })
+        return result
+
+    cache = Path(cache_path) if cache_path else None
+    if cache is None or not cache.is_file():
+        result['reason'] = '测量缓存不存在，无法入库'
+        return result
+    try:
+        analysis = json.loads(cache.read_text(encoding='utf-8'))
+    except Exception as exc:  # noqa: BLE001
+        result['reason'] = f'读取测量缓存失败：{type(exc).__name__}: {exc}'
+        return result
+    if not isinstance(analysis, dict):
+        result['reason'] = '测量缓存格式不对（不是 JSON 对象）'
+        return result
+    if analysis.get('error'):
+        result['reason'] = f"测量缓存里带错误：{analysis.get('error')}"
+        return result
 
     payload = _upload_db_payload(analysis)
+    saved_path, file_hash = _archive_source_step(meta.get('path'))
     try:
-        tube_id, error = save_full_analysis(
-            file_name=task.get('file') or source.name,
-            display_name=task['part'],
+        tube_id, error = thickness_db.save_full_analysis(
+            file_name=meta.get('file') or Path(str(meta.get('path') or '')).name,
+            display_name=part,
             source_file_path=saved_path,
-            source_file_type=(source.suffix.lstrip('.') or 'stp').lower(),
+            source_file_type=(Path(str(meta.get('path') or '')).suffix.lstrip('.') or 'stp').lower(),
             file_hash=file_hash,
             payload=payload,
             db_path=PP_TUBE_DB,
+            origin='entity',
         )
     except Exception as exc:  # noqa: BLE001
-        return None, f'入库异常：{type(exc).__name__}: {exc}'
+        result['reason'] = f'入库异常：{type(exc).__name__}: {exc}'
+        return result
     if tube_id is None or int(tube_id) < 0:
-        return None, f'入库失败：{error or "未知错误"}'
-    return int(tube_id), None
+        result['reason'] = f'入库失败：{error or "未知错误"}'
+        return result
+    result.update({'status': 'imported', 'tube_id': int(tube_id)})
+    return result
 
 
 def _upload_worker(task_id: str):
@@ -2336,6 +2485,8 @@ def _upload_worker(task_id: str):
         deadline = time.time() + _UPLOAD_WAIT_LIMIT
         announced = False
         while True:
+            if task.get('cancelled'):
+                raise RuntimeError('上传任务已取消')
             with _JOBS_LOCK:
                 active = _active_job_locked()
                 active_id = active['id'] if active else None
@@ -2353,6 +2504,18 @@ def _upload_worker(task_id: str):
         if task.get('cancelled'):
             raise RuntimeError('上传任务已取消')
 
+        # 1.5) 同名重现且缓存仍在 → 不重新测量
+        if task.get('unchanged'):
+            ready, _size_mb, _cache_path, _reason = _cache_ready(task['part'], end_treatment)
+            if ready:
+                seconds = round(time.time() - started, 1)
+                _upload_set(
+                    task, status='done', phase='done', progress=100.0, warning=None,
+                    seconds=seconds, cached=True,
+                    message=('完成：文件内容未变，复用已有测量缓存'
+                             f'（{seconds} s）；点「导入主流程」写入分析数据库'))
+                return
+
         # 2) 子进程测量（measure_only：只测量，不导出 5 类模型）
         _upload_set(task, status='measuring', phase='measuring', progress=5.0,
                     message=f'开始测量截面（端部口径 {end_treatment}）…')
@@ -2365,6 +2528,7 @@ def _upload_worker(task_id: str):
                 out_root=str(out_root),
                 measure_only=True,
                 log=log,
+                stop_event=task.get('stop_event'),
             )
         except prepare_proc.PrepareCancelled as exc:
             raise RuntimeError(f'测量已取消：{exc}') from None
@@ -2373,80 +2537,157 @@ def _upload_worker(task_id: str):
 
         measured_path = Path((result or {}).get('measured_path') or cache_path)
         task['cache_path'] = str(measured_path)
+        # 只做轻量体检：60–154MB 的 JSON 留到「导入主流程」时再读，别在测量线程里解析。
+        if not measured_path.is_file():
+            raise RuntimeError(f'测量结果不存在：{measured_path}')
         try:
-            analysis = json.loads(measured_path.read_text(encoding='utf-8'))
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f'测量结果读取失败：{type(exc).__name__}: {exc}') from exc
-        if not isinstance(analysis, dict):
-            raise RuntimeError('测量结果不是 JSON 对象')
-        if analysis.get('error'):
-            raise RuntimeError(f'测量失败：{analysis.get("error")}')
+            with open(measured_path, 'rb') as fh:
+                head = fh.read(_CACHE_HEAD_BYTES)
+            size_bytes = measured_path.stat().st_size
+        except OSError as exc:
+            raise RuntimeError(f'读取测量结果失败：{exc}') from exc
+        if not size_bytes:
+            raise RuntimeError('测量结果为空')
+        size_mb = round(size_bytes / 1048576, 1)
+        if _CACHE_MARKER not in head:
+            raise RuntimeError('测量结果不完整（缺少 sections_full，可能测量中断）')
         cached = bool((result or {}).get('cached'))
-        _upload_set(
-            task, status='saving', phase='saving', progress=88.0,
-            message=('测量缓存命中' if cached else '测量完成') + '，准备入库…')
-
-        # 3) 入库（失败不致命：任务仍算 done，带 warning）；SQLite 写入串行
-        try:
-            with _UPLOAD_DB_LOCK:
-                tube_id, warning = _upload_save_to_library(task, analysis)
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f'入库异常：{type(exc).__name__}: {exc}') from exc
         seconds = round(time.time() - started, 1)
-        if warning:
-            _upload_set(
-                task, status='done', phase='done', progress=100.0, tube_id=tube_id,
-                warning=warning, seconds=seconds, cached=cached,
-                message=('复用测量缓存' if cached else '测量完成') + f'，但入库失败：{warning}')
-        else:
-            _upload_set(
-                task, status='done', phase='done', progress=100.0, tube_id=tube_id,
-                warning=None, seconds=seconds, cached=cached,
-                message=f"完成：{'复用已有测量缓存' if cached else '已测量'}并入库（tube_id={tube_id}，{seconds} s）")
+        _upload_set(
+            task, status='done', phase='done', progress=100.0, tube_id=None,
+            warning=None, seconds=seconds, cached=cached,
+            message=(f"完成：{'复用已有测量缓存' if cached else '已测量'}"
+                     f'（{size_mb} MB，{seconds} s）；点「导入主流程」写入分析数据库'))
     except Exception as exc:  # noqa: BLE001 - 后台任务不能把异常抛给 Flask
         seconds = round(time.time() - started, 1)
+        if task.get('cancelled'):
+            _upload_set(
+                task, status='cancelled', phase='cancelled', seconds=seconds,
+                error=None, message='已取消：测量子进程已停止（重新测量会从头开始）')
+            return
         _upload_set(
             task, status='error', phase='error', seconds=seconds,
             error=f'{type(exc).__name__}: {exc}',
             message=f'失败：{type(exc).__name__}: {exc}')
 
 
+def _file_sha256(path) -> str:
+    """流式计算 sha256（上传件判重、入库记录都用到）。"""
+    try:
+        import hashlib
+        digest = hashlib.sha256()
+        with open(path, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 16), b''):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ''
+
+
+def _clear_measured_cache(part: str) -> list:
+    """删掉某件的测量缓存（c1 / v1 / 型线），返回被删路径。
+
+    上传同名但内容变了时调用：旧缓存对应的是旧几何，必须作废，否则会拿旧测量
+    结果去算新件的模型。
+    """
+    removed = []
+    try:
+        settings = _settings()
+        out_root = Path(settings.OUT_ROOT)
+        for treatment in ('c1', 'v1'):
+            try:
+                path = Path(settings.measured_path(part, treatment, out_root))
+            except Exception:  # noqa: BLE001
+                continue
+            if path.is_file():
+                try:
+                    path.unlink()
+                    removed.append(str(path))
+                except OSError:
+                    pass
+        profile = out_root / '_cache' / f'{part}_profile.json'
+        if profile.is_file():
+            try:
+                profile.unlink()
+                removed.append(str(profile))
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - 清缓存失败不影响上传本身
+        pass
+    return removed
+
+
 def _create_upload_task(file_storage, uploads: Path) -> dict:
     """保存单个上传文件并登记任务（不负责调度）。
 
-    返回 ``{"task": task, "size": int}``；后缀/空文件抛 ``ValueError``，
-    保存失败抛 ``RuntimeError``，文案可直接展示给用户。
+    同名规则（2026-11-11 起）：**件名保持 STEP 原文件名**，同名上传覆盖旧文件而不是
+    加 ``_2/_3``；内容与旧文件完全一致时复用原文件与测量缓存，内容变了则作废旧缓存。
+
+    返回 ``{"task", "size", "unchanged", "overwritten", "cache_cleared"}``；
+    后缀/空文件抛 ``ValueError``，保存失败抛 ``RuntimeError``，文案可直接展示给用户。
     """
     raw_name = Path(str(file_storage.filename or '').replace('\\', '/')).name
     suffix = Path(raw_name).suffix.lower()
     if suffix not in _SOURCE_SUFFIXES:
         raise ValueError(f'只支持 .stp / .step 文件（收到：{raw_name or "空文件名"}）')
 
-    safe_stem = _safe_name(Path(raw_name).stem) or 'upload'
+    part = _safe_name(Path(raw_name).stem) or 'upload'
     try:
         uploads.mkdir(parents=True, exist_ok=True)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f'无法创建上传目录：{type(exc).__name__}: {exc}') from exc
-    target = _unique_upload_path(uploads, f'{safe_stem}{suffix}')
+
+    target = uploads / f'{part}{suffix}'
+    staging = uploads / f'.{part}{suffix}.uploading'
     try:
-        file_storage.save(str(target))
+        file_storage.save(str(staging))
     except Exception as exc:  # noqa: BLE001
+        try:
+            staging.unlink()
+        except OSError:
+            pass
         raise RuntimeError(f'保存上传文件失败：{type(exc).__name__}: {exc}') from exc
     try:
-        size = target.stat().st_size
+        size = staging.stat().st_size
     except OSError:
         size = 0
     if not size:
         try:
-            target.unlink()
+            staging.unlink()
         except OSError:
             pass
         raise ValueError('上传文件为空或保存失败')
 
-    part = target.stem
+    # 同名旧件：同后缀且内容一致 → 完全复用；否则覆盖并把旧几何的缓存作废
+    previous = [p for p in (uploads / f'{part}.stp', uploads / f'{part}.step') if p.is_file()]
+    unchanged = False
+    overwritten = []
+    if len(previous) == 1 and previous[0] == target and _file_sha256(previous[0]) == _file_sha256(staging):
+        unchanged = True
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+    else:
+        for old in previous:
+            if old == target:
+                continue
+            try:
+                old.unlink()
+                overwritten.append(str(old))
+            except OSError:
+                pass
+        os.replace(staging, target)
+    cache_cleared = _clear_measured_cache(part) if not unchanged else []
+
     end_treatment = _end_treatment_for(part, ROUTE_PREF_MODEL)
     task_id = f'up_{uuid.uuid4().hex[:12]}'
+    if unchanged:
+        seed = '同名文件内容未变：复用原文件与测量缓存'
+    elif previous:
+        seed = '同名文件已覆盖，旧测量缓存已作废，重新测量…'
+    else:
+        seed = '排队中：等待测量线程…'
     task = {
         'task_id': task_id,
         'part': part,
@@ -2455,7 +2696,7 @@ def _create_upload_task(file_storage, uploads: Path) -> dict:
         'status': 'queued',
         'phase': 'queued',
         'progress': 2.0,
-        'message': '排队中：等待测量线程…',
+        'message': seed,
         'created_at': _now_iso(),
         'updated_at': _now_iso(),
         'error': None,
@@ -2464,6 +2705,11 @@ def _create_upload_task(file_storage, uploads: Path) -> dict:
         'end_treatment': end_treatment,
         'seconds': None,
         'cancelled': False,
+        # 停止开关：POST /uploads/<task_id>/cancel 会 set 它，测量子进程树立刻被杀
+        'stop_event': threading.Event(),
+        'unchanged': unchanged,
+        'overwritten': bool(overwritten or (previous and not unchanged)),
+        'cache_cleared': cache_cleared,
         'out_root': str(_settings().OUT_ROOT),
         'cache_path': str(_settings().measured_path(part, end_treatment)),
         'logs': [],
@@ -2471,7 +2717,13 @@ def _create_upload_task(file_storage, uploads: Path) -> dict:
     with _UPLOAD_TASKS_LOCK:
         _UPLOAD_TASKS[task_id] = task
         _prune_uploads_locked()
-    return {'task': task, 'size': size}
+    return {
+        'task': task,
+        'size': size,
+        'unchanged': unchanged,
+        'overwritten': task['overwritten'],
+        'cache_cleared': cache_cleared,
+    }
 
 
 @entity_bp.route('/upload', methods=['POST'])
@@ -2525,6 +2777,9 @@ def entity_upload():
         'file': first['file'],
         'size': entries[0]['size'],
         'end_treatment': first['end_treatment'],
+        'unchanged': bool(entries[0]['unchanged']),
+        'overwritten': bool(entries[0]['overwritten']),
+        'cache_cleared': entries[0]['cache_cleared'],
         'task': _upload_task_summary(first),
         'tasks': [_upload_task_summary(task) for task in tasks],
         'count': len(tasks),
@@ -2559,6 +2814,78 @@ def entity_uploads():
     })
 
 
+@entity_bp.route('/uploads/clear', methods=['POST'])
+def entity_uploads_clear():
+    """清空上传任务记录（只清内存表，不动磁盘缓存、队列与分析数据库）。
+
+    请求体可给 ``{"keep_active": false}`` 连进行中的任务也一起清掉（默认保留）。
+    """
+    data = request.get_json(silent=True) or {}
+    keep_active = data.get('keep_active', True)
+    if isinstance(keep_active, str):
+        keep_active = keep_active.strip().lower() not in ('0', 'false', 'no', 'off')
+    with _UPLOAD_TASKS_LOCK:
+        removed = []
+        for task_id, task in list(_UPLOAD_TASKS.items()):
+            if keep_active and task.get('status') in _UPLOAD_ACTIVE_STATUSES:
+                continue
+            removed.append(task_id)
+            _UPLOAD_TASKS.pop(task_id, None)
+        remaining = len(_UPLOAD_TASKS)
+        active = sum(
+            1 for task in _UPLOAD_TASKS.values()
+            if task.get('status') in _UPLOAD_ACTIVE_STATUSES)
+    message = f'已清空 {len(removed)} 条上传任务记录'
+    if active:
+        message += f'（保留 {active} 条进行中的任务）'
+    return jsonify({
+        'success': True,
+        'removed': len(removed),
+        'removed_ids': removed,
+        'remaining': remaining,
+        'active': active,
+        'message': message,
+    })
+
+
+@entity_bp.route('/uploads/<task_id>/cancel', methods=['POST'])
+def entity_upload_cancel(task_id):
+    """停止一个上传测量任务（排队中或测量中都行）。
+
+    测量跑在独立子进程树里（``core.entity.prepare_worker``），所以「停止」=
+    set ``stop_event`` → 子进程里主循环 0.2 s 内发现 → ``taskkill /T /F``。
+    排队中的任务只是把 ``cancelled`` 置位，轮到它时会直接跳过、不占进程。
+    已经完成/失败的任务返回 409，避免误以为撤回了。
+    """
+    tid = str(task_id or '').strip()
+    with _UPLOAD_TASKS_LOCK:
+        task = _UPLOAD_TASKS.get(tid)
+        if not task:
+            return _error(f'上传任务不存在：{task_id}', 404)
+        status = task.get('status')
+        if status in ('done', 'imported', 'error', 'cancelled'):
+            return _error(f'任务已结束（{status}），无需取消', 409)
+        task['cancelled'] = True
+        event = task.get('stop_event')
+        if event is not None:
+            try:
+                event.set()
+            except Exception:  # noqa: BLE001 - 事件已失效时只置标记
+                pass
+        future = task.get('_future')
+    if future is not None:
+        # 还在线程池排队、没开始跑：直接撤掉，状态立刻变成 cancelled
+        try:
+            future.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+    message = '已请求取消：正在停止测量子进程' if status in ('measuring', 'saving') else '已取消排队中的任务'
+    _upload_set(task, status='cancelling' if status in ('measuring', 'saving') else 'cancelled',
+                message=message, error=None)
+    return jsonify({'success': True, 'task_id': tid, 'status': task.get('status'),
+                    'message': message, 'task': _upload_task_summary(task)})
+
+
 @entity_bp.route('/uploads/<task_id>', methods=['GET'])
 def entity_upload_task(task_id):
     with _UPLOAD_TASKS_LOCK:
@@ -2569,6 +2896,313 @@ def entity_upload_task(task_id):
         payload['logs'] = list(task.get('logs') or [])[-50:]
         payload['cache_path'] = task.get('cache_path')
     return jsonify({'success': True, **payload, 'task': payload})
+
+
+# ------------------------------------------------------- 路由：导入主流程
+# 上传区已经把多件并行测量完、写进 ``_cache/<件>_measured*.json``。这里只把
+# 「已测量的件」登记成主流程的待跑队列，不碰几何、也不启动任务；之后点运行，
+# orchestrator 命中缓存约 1.5s/件，主流程就不用自己再串行测量一遍。
+#
+# 注意：并行的只有测量。5 类模型导出与 c1/pipe 必须串行（OCP/FreeCAD 非线程
+# 安全），所以队列里再多件也仍是一个任务逐件跑。
+
+_IMPORT_FILENAME = 'import_queue.json'
+_IMPORT_LOCK = threading.RLock()
+#: 判缓存完整的头部特征：只读前 64KB，不解析 60–154MB 的 JSON。
+_CACHE_HEAD_BYTES = 65536
+_CACHE_MARKER = b'"sections_full"'
+
+#: 导入主流程是否顺带写「管件模型分析」的 ``tube_analysis`` 库。
+#:
+#: 默认 ``True``（2026-11-21 与用户确认）：流水线测完的件要能在
+#: 「管件模型分析 → 数据库加载」里打开，所以导入时写库；但行上盖 ``origin='entity'``，
+#: 「工艺优化 → 从数据库加载分析结果」查询时带 ``origin=pp`` 把这一类过滤掉。
+#: 不想写库时在 POST /import 的 body 里给 ``{"write_db": false}``。
+_IMPORT_WRITE_DB = True
+
+
+def _import_file() -> Path:
+    try:
+        out_root = Path(_settings().OUT_ROOT)
+    except Exception:  # noqa: BLE001 - 配置坏了也要能读到空队列
+        out_root = Path('.')
+    return out_root / '_config' / _IMPORT_FILENAME
+
+
+def _import_read() -> dict:
+    try:
+        data = json.loads(_import_file().read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {'version': 1, 'parts': []}
+    if not isinstance(data, dict) or not isinstance(data.get('parts'), list):
+        return {'version': 1, 'parts': []}
+    data.setdefault('version', 1)
+    return data
+
+
+def _import_write(payload: dict) -> None:
+    path = _import_file()
+    payload = dict(payload)
+    payload['version'] = 1
+    payload['updated_at'] = _now_iso()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _cache_ready(part: str, end_treatment: str = 'c1'):
+    """测量缓存是否真的可用：``(ready, size_mb, path, reason)``。
+
+    只看大小 + 头部标记 —— 解析整份 JSON 要么几十秒，要么直接把内存打满。
+    """
+    ready, size_mb, cache_path = _measured_cache_info(part, end_treatment)
+    if not ready:
+        return False, size_mb, cache_path, '尚未测量（没有测量缓存，先上传并测量）'
+    try:
+        with open(cache_path, 'rb') as fh:
+            head = fh.read(_CACHE_HEAD_BYTES)
+    except OSError as exc:
+        return False, size_mb, cache_path, f'读取测量缓存失败：{exc}'
+    if _CACHE_MARKER not in head:
+        return False, size_mb, cache_path, '测量缓存不完整（缺少 sections_full，可能测量中断）'
+    return True, size_mb, cache_path, None
+
+
+def _db_records_by_name() -> dict:
+    """分析数据库现有记录：``{显示名称: {"id": int, "file_name": str}}``。
+
+    同名多条时取最新（id 最大）那条，和 ``_db_save_measured`` 的保留口径一致。
+    """
+    try:
+        from config import PP_TUBE_DB
+        from core.pp import thickness_db
+
+        frame = thickness_db.list_database_tubes(db_path=PP_TUBE_DB)
+    except Exception:  # noqa: BLE001 - 数据库读失败就当没有记录
+        return {}
+    out = {}
+    try:
+        if frame is None or getattr(frame, 'empty', True):
+            return {}
+        for _, row in frame.iterrows():
+            name = str(row.get('显示名称') or '').strip()
+            if name and name not in out:
+                out[name] = {'id': int(row.get('ID') or 0), 'file_name': row.get('文件名')}
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+@entity_bp.route('/import', methods=['GET'])
+def entity_import_get():
+    """已导入主流程的队列 + 就绪状态 + 是否已在分析数据库里。"""
+    try:
+        parts, _src = _scan_parts()
+    except Exception as exc:  # noqa: BLE001
+        return _error(f'扫描管件失败：{exc}', 500)
+    known = {item['name']: item for item in parts}
+    db_by_name = _db_records_by_name()
+    with _IMPORT_LOCK:
+        queue = _import_read()
+    items = []
+    for entry in queue.get('parts') or []:
+        if not isinstance(entry, dict):
+            continue
+        part = str(entry.get('part') or '').strip()
+        if not part:
+            continue
+        item = dict(entry)
+        meta = known.get(part) or {}
+        end_treatment = str(item.get('end_treatment') or meta.get('end_treatment') or 'c1')
+        ready, size_mb, cache_path, reason = _cache_ready(part, end_treatment)
+        db_row = db_by_name.get(part)
+        item['exists'] = bool(meta)
+        item['step'] = meta.get('path') or item.get('step')
+        item['ready'] = bool(ready and meta)
+        item['cache_mb'] = size_mb if ready else item.get('cache_mb')
+        item['cache_path'] = str(cache_path) if cache_path else item.get('cache_path')
+        item['in_db'] = db_row is not None
+        item['tube_id'] = int(db_row['id']) if db_row else None
+        if not item['ready']:
+            item['reason'] = reason or '源 STEP 已不在件库（可能被删除或改名）'
+        elif item['in_db']:
+            item['reason'] = f"分析数据库已有记录（tube #{item['tube_id']}）"
+        else:
+            item['reason'] = None
+        items.append(item)
+    return jsonify({
+        'success': True,
+        'parts': items,
+        'count': len(items),
+        'ready': [item['part'] for item in items if item['ready']],
+        'in_db': [item['part'] for item in items if item.get('in_db')],
+        'queue_file': str(_import_file()),
+    })
+
+
+@entity_bp.route('/import', methods=['POST'])
+def entity_import_post():
+    """把并行测量完的上传件登记成主流程的待跑队列，并写入「管件模型分析」数据库。
+
+    body 三选一：``{"tasks": [task_id...]}``、``{"parts": [名...]}``、
+    ``{"source": "upload"}``（件库里所有 upload 来源的件）。规则（2026-11-21 与用户确认）：
+
+      * **写 ``tube_analysis``（``origin='entity'``）**：测完的件要能在
+        「管件模型分析 → 数据库加载」里打开；按件号幂等（已有记录跳过、删了能补）；
+      * **同时登记队列** ``import_queue.json``，点「运行」时批量复用测量缓存；
+      * **「工艺优化」列表不显示**：那个页面查询带 ``origin=pp``，只列在「管件模型分析」
+        页自己保存的分析（见 ``/api/pp/tubes``）；
+      * 不想写库时在 body 里给 ``{"write_db": false}``；
+      * 没测量完的件不会进队列，进 ``skipped``（带中文原因）。
+
+    本接口不启动几何任务；5 类导出与 c1/pipe 仍由 ``/run`` 单任务串行执行。
+    """
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return _error('请求体必须是 JSON 对象')
+    raw_write_db = data.get('write_db')
+    write_db = bool(raw_write_db) if isinstance(raw_write_db, bool) else bool(_IMPORT_WRITE_DB)
+    try:
+        parts, _src = _scan_parts()
+    except Exception as exc:  # noqa: BLE001
+        return _error(f'扫描管件失败：{exc}', 500)
+    known = {item['name']: item for item in parts}
+
+    wanted = []
+    seen = set()
+
+    def _want(name: str) -> None:
+        name = str(name or '').strip()
+        if name and name not in seen:
+            seen.add(name)
+            wanted.append(name)
+
+    raw_parts = data.get('parts')
+    if isinstance(raw_parts, (list, tuple)):
+        for item in raw_parts:
+            _want(item)
+
+    raw_tasks = data.get('tasks')
+    task_ids = [str(item or '').strip() for item in raw_tasks] if isinstance(raw_tasks, (list, tuple)) else []
+    source = str(data.get('source') or '').strip().lower()
+    if source == 'upload' or task_ids:
+        for name, meta in known.items():
+            if source == 'upload' and meta.get('source') == 'upload':
+                _want(name)
+        if task_ids:
+            with _UPLOAD_TASKS_LOCK:
+                for task_id in task_ids:
+                    task = _UPLOAD_TASKS.get(task_id)
+                    if task and task.get('part'):
+                        _want(task['part'])
+
+    if not wanted:
+        return _error('没有可导入的件：请给出 tasks / parts，或 source="upload"', 400)
+
+    replace = bool(data.get('replace'))
+    now = _now_iso()
+    imported = []
+    skipped = []
+    with _IMPORT_LOCK:
+        queue = _import_read()
+        existing = queue.get('parts') if isinstance(queue.get('parts'), list) else []
+        by_part = {}
+        if not replace:
+            for entry in existing:
+                if isinstance(entry, dict) and entry.get('part'):
+                    by_part[str(entry['part'])] = entry
+        for name in wanted:
+            meta = known.get(name)
+            if not meta:
+                skipped.append({'part': name, 'reason': '未知管件（件库里没有这个 STEP）'})
+                continue
+            end_treatment = meta.get('end_treatment') or 'c1'
+            ready, size_mb, cache_path, reason = _cache_ready(name, end_treatment)
+            if not ready:
+                skipped.append({'part': name, 'reason': reason})
+                continue
+            if write_db:
+                try:
+                    with _UPLOAD_DB_LOCK:
+                        outcome = _db_save_measured(name, meta, cache_path)
+                except Exception as exc:  # noqa: BLE001
+                    skipped.append({
+                        'part': name,
+                        'reason': f'入库异常：{type(exc).__name__}: {exc}',
+                    })
+                    continue
+                if outcome.get('status') == 'skipped':
+                    skipped.append({'part': name, 'reason': outcome.get('reason')})
+                    continue
+            else:
+                # 只登记队列：不碰 tube_analysis，流水线的测量不进「工艺优化」数据源。
+                outcome = {'status': 'queue_only'}
+            entry = dict(by_part.get(name) or {})
+            entry.update({
+                'part': name,
+                'step': meta.get('path'),
+                'source': meta.get('source'),
+                'end_treatment': end_treatment,
+                'cache_path': str(cache_path),
+                'cache_mb': size_mb,
+                'tube_id': outcome.get('tube_id'),
+                'db_status': outcome.get('status'),
+                'imported_at': now,
+            })
+            by_part[name] = entry
+            imported.append({
+                'part': name,
+                'step': entry.get('step'),
+                'source': entry.get('source'),
+                'end_treatment': end_treatment,
+                'cache_path': entry.get('cache_path'),
+                'cache_mb': size_mb,
+                'tube_id': outcome.get('tube_id'),
+                'db_status': outcome.get('status'),
+                'duplicates_removed': outcome.get('removed') or [],
+            })
+            if outcome.get('status') == 'exists':
+                skipped.append({
+                    'part': name,
+                    'reason': outcome.get('reason') or '数据库已存在',
+                    'tube_id': outcome.get('tube_id'),
+                })
+        merged = list(by_part.values())
+        _import_write({'version': 1, 'parts': merged})
+    created = [item for item in imported if item.get('db_status') == 'imported']
+    existing_items = [item for item in imported if item.get('db_status') == 'exists']
+    existing_names = {item['part'] for item in existing_items}
+    removed_ids = [tid for item in imported for tid in (item.get('duplicates_removed') or [])]
+    other_skips = [item for item in skipped if item.get('part') not in existing_names]
+    if write_db:
+        message = f'已导入 {len(imported)} 件：新入库 {len(created)} 件（可在「管件模型分析」数据库加载）'
+        if existing_items:
+            message += f'，数据库已存在 {len(existing_items)} 件（未重复导入）'
+        if removed_ids:
+            message += f'，清理重复记录 {len(removed_ids)} 条'
+    else:
+        message = f'已导入 {len(imported)} 件到主流程队列（未写分析数据库）'
+    if other_skips:
+        message += f'，跳过 {len(other_skips)} 件'
+    return jsonify({
+        'success': True,
+        'write_db': write_db,
+        'imported': imported,
+        'created': created,
+        'existing': existing_items,
+        'skipped': skipped,
+        'imported_parts': [item['part'] for item in imported],
+        'duplicates_removed': removed_ids,
+        'queue': {
+            'count': len(merged),
+            'parts': [entry.get('part') for entry in merged],
+            'file': str(_import_file()),
+        },
+        'message': message,
+    })
 
 
 @entity_bp.route('/parts/<part>/profile', methods=['GET'])
@@ -2789,9 +3423,29 @@ def entity_run():
             _append_log(job, '[prefs] 无 121 保形覆盖（全部按默认 c1 / pipe）')
     if raw_prefs_error:
         _append_log(job, f'[prefs] 读取磁盘偏好失败，已只用请求体：{raw_prefs_error}')
+    # 测量缓存体检：命中缓存约 1.5s/件；没命中的件会在本任务里串行测量（最慢 1–58min/件）。
+    # 上传区的并行测量就是为了把这一步提前做掉，这里只如实告知，不擅自改 force。
+    missing_measured = [
+        item['name'] for item in scanned
+        if item['name'] in selected_parts and not item.get('measured')
+    ]
+    if missing_measured:
+        preview = '、'.join(missing_measured[:8])
+        if len(missing_measured) > 8:
+            preview += f' 等 {len(missing_measured)} 件'
+        _append_log(job, f'测量缓存：{len(missing_measured)} 件没有缓存，将在本任务里串行测量（{preview}）；'
+                         f'想并行测量请先在上传区上传并点「导入主流程」')
+    else:
+        _append_log(job, f'测量缓存：{len(selected_parts)} 件全部命中，直接导出（不再测量）')
     with _JOBS_LOCK:
         payload = _job_summary(job)
-    return jsonify({'success': True, 'job_id': job['id'], 'job': payload})
+    return jsonify({
+        'success': True,
+        'job_id': job['id'],
+        'job': payload,
+        'missing_measured': missing_measured,
+        'cached': len(selected_parts) - len(missing_measured),
+    })
 
 
 def _terminate_all_procs():

@@ -855,3 +855,67 @@ algorithm_version
 | 人工形线生成（独立） | `backend/core/pp/manual_profile/` |
 | 容差 | `backend/core/pp/profile_qa/config.py` |
 | 旧形线分析（调用但未采用） | `backend/core/pp/formline_conclude.py` |
+
+## 14. 实测站距（`GTAPP_STATION_MM`，2.0.1.5.1119 起）
+
+- 默认 1 mm，与历史逐位一致。设 `GTAPP_STATION_MM=3`（允许 1–10）改走「粗测 + 过渡段加密 +
+  插值回填」链路；`=1` 立即回退。
+- 站位来源（`station_source`）：`measured`（定点精测）/ `refined`（曲率加密，1 mm 实测）/
+  `interpolated`（PCHIP 回填，标量是插值、轮廓沿用最近实测站）/ `extrapolated`（端部外推）。
+  `measurement_status` 仍是 `measured|needs_review|extrapolated`，`interpolated` 行记作
+  `measurement_status='interpolated'`、`thickness_sample_count=0`。
+- 判曲率：在粗测站距上算二阶差分，`|Δ²P| > 0.05 mm` 或 `|Δ²T| > 0.02 mm` 的两站之间补
+  1 mm；两端各 15 mm 恒补 1 mm（端部形状梯度最陡）。粗测样点判曲率会别名化，所以不允许
+  「只粗测 + 全场插值」。
+- 网格：`station_plan.expand_rows()` 用实测站的「中位小数相位」铺 1 mm 网格（端部处理会把
+  s 轴整体平移，实测站常落在 10.2439 这种非整毫米上），每个网格点吸附最近的真实行，同一
+  网格点只留一行（优先级 measured > needs_review > extrapolated）；偏离超过 0.45 mm 的异常
+  补测原样保留、作为额外站位追加，不丢读数。
+- 精度（离线用 1 mm 真值验证）：3 mm + 加密的周长误差 ≤0.005 mm、壁厚 ≤0.0006 mm（1324-1），
+  体积偏差 0.0000%；1 mm 基线的体积/拓扑不变。
+- 限制：插值站没有独立轮廓（`outer_2d/inner_2d` 为空，`x_length/y_length` 缺失），关键截面
+  ±1 mm 抽查对插值站不适用；过渡段加密是独立一批切面，批量很小时批次开销会偏高。
+
+### 14.1 归档网格（`GTAPP_STATION_GRID`，2.0.1.5.1123 起）
+
+- 与 `GTAPP_STATION_MM` 正交：前者决定「结果表 / 入库 payload 有多密」，后者决定「真的在哪些
+  位置切截面」。默认 `1`（逐毫米归档，与 1122 及以前逐位一致），允许 `1`–`10`。
+- 设 `3` 的效果（实测）：24TK_1324-1 `sections_full` 759→254 行、24TK_2052-2 493→165 行，
+  前端「截面数」与截面表行数同比例下降，测量耗时不变（切面次数与实测步距没变）。
+- 实现是**抽稀不是重采样**：先用 `station_plan.expand_rows(..., grid_step=1.0)` 把实测站铺满
+  1 mm 计算网格，再由 `station_plan.decimate_rows()` 每 N 行取一行（目标行是插值行、而 1 mm
+  邻域内有真实截面时优先归档真实截面），归档点上的数值与 1 mm 基线逐点相同。
+- 计算层始终 1 mm：`analyze_tube` 额外返回 `sections_dense`，`api/pp.py` 用它（以及
+  `core/pp/section_records.py` 的自动铺密）生成 `wall_thickness_data`；形线质检、壁厚分段、
+  工艺优化、硬模成型读到的仍是 1 mm 记录。实测两件管的记录条数与 1 mm 基线一致、壁厚逐点
+  最大差 0.0000 mm、QA 状态和直管段数一致。
+- 质量字段：`analysis_quality.station_grid_step_mm`（归档步长）、
+  `analysis_quality.station_grid.archive_step_mm / archive_rows`；warning 首条会写明「归档抽稀、
+  计算层仍 1 mm」。
+- 入库后加载：`/api/pp/tubes/save` 存的是归档层 `sections_full` + 1 mm 的
+  `wall_thickness_data`，所以「数据库加载」不会因为归档变粗而改变下游结果；只有历史 payload
+  里缺 `wall_thickness_data` 时才会从 `sections_full` 现场铺密（此时误差 ≤0.05 mm）。
+
+### 14.2 逐阶段计时与定位旋钮（2.0.1.5.1124 起）
+
+`analysis_quality` 现在带三组计时数据，用来回答「每一步花了多少时间」：
+
+| 字段 | 内容 |
+|---|---|
+| `stage_timings` | `read` 读模型 / `seeds` 种子定位 / `corrections` 中心线校正（全部轮次合计）/ `probe` 端部探测 / `fine` 精测 / `refine` 过渡段加密 / `ends` 端部处理 / `grid` 网格重建（含归档抽稀）/ `assemble` 组装 / `total_seconds` |
+| `cuts` | 各阶段的切面次数：`seeds` / `corrections` / `fine` / `refine` |
+| `corrections[]` | 每轮：`round`、`grid_mm`、`sections`、`stations`、`seconds`、`max_shift_mm` |
+
+三个定位旋钮，默认值等于 1123 的固定行为：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `GTAPP_COARSE_STEP_MM` | `5` | 粗定位（找中心线）的轴向网格间距，夹 `[3, 30]` |
+| `GTAPP_CORRECTION_ROUNDS` | `3` | 校正轮数上限，夹 `[1, 5]` |
+| `GTAPP_CORRECTION_TOL_MM` | `0`（关闭） | 单轮最大位移小于它才跳过剩余轮；夹 `[0, 2]` |
+
+为什么默认是 3 轮全切：24TK_1324-1 相对 1 mm 基线的周长最大差为
+5 mm × 3 轮全切 **0.0052 mm**、5 mm × 2 轮 **4.39 mm**、只重切未收敛站 **1.36 mm**、
+10 mm 种子 + 2 轮 **0.3677 mm**。斜切椭圆的质心偏置沿管面方向，样条残差看不见它，
+所以「少切一轮」不是精度换时间的线性交易，而是直接丢掉收尾那一轮纠偏。
+只有明确接受精度下降时才调这些变量；日常不要动。

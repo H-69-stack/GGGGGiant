@@ -108,7 +108,32 @@ def part_paths(out_root: Path | str, part: str) -> dict:
     return paths
 
 
+def measurement_signature() -> str:
+    """测量参数签名（``GTAPP_STATION_MM`` / ``GTAPP_STATION_GRID``）。
+
+    默认 1 mm 实测 + 1 mm 归档时返回空串，历史缓存文件名保持不变；
+    其它组合加 ``s<步距>g<归档步距>`` 后缀。缓存文件名必须带上它，
+    否则把 ``GTAPP_STATION_MM=3`` 打开后会直接命中 1 mm 的旧缓存，
+    页面显示 0.0 s 且拿到的仍是 1 mm 读数。
+    """
+    def _value(name: str) -> float:
+        try:
+            raw = float(os.environ.get(name, "") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return raw if raw > 0 else 0.0
+
+    station = _value("GTAPP_STATION_MM") or 1.0
+    grid = _value("GTAPP_STATION_GRID") or 1.0
+    if abs(station - 1.0) < 1e-9 and abs(grid - 1.0) < 1e-9:
+        return ""
+    return f"s{station:g}g{grid:g}"
+
+
 def measured_path(part: str, end_treatment: str, out_root: Path | str | None = None) -> Path:
     out = Path(out_root or OUT_ROOT)
     suffix = "" if end_treatment == "c1" else f"_{end_treatment}"
+    signature = measurement_signature()
+    if signature:
+        suffix += f"_{signature}"
     return out / "_cache" / f"{part}_measured{suffix}.json"

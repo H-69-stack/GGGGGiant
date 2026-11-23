@@ -328,14 +328,20 @@ def complete_ends(sections, planes, options=None):
     raw_s = np.array([r['cumulative_length'] for r in rows], float)
     if len(rows) < 6 or not np.all(np.diff(raw_s)>0):
         raise ValueError('端部修正需要至少六个严格递增的有效截面')
+    spacing = float(np.median(np.diff(raw_s))) if len(raw_s) > 1 else 1.
+    # 粗站距（GTAPP_STATION_MM>1）下 10 mm 窗口只剩 3-4 个实测站，按「至少 4 站」放宽窗口；
+    # 1 mm 网格时 window 恒等于 options['fit_window_mm']，行为与历史逐位一致。
+    window = float(options['fit_window_mm'])
+    if spacing > 1.5:
+        window = max(window, 4. * spacing)
     good = [i for i,r in enumerate(rows) if r.get('measurement_status') == 'measured']
     if len(good) < 6:
         raise ValueError('可靠截面不足，无法推算端部')
-    stable_start,stable_end=_stable_candidates(rows,1,10.),_stable_candidates(rows,-1,10.)
+    stable_start,stable_end=_stable_candidates(rows,1,window),_stable_candidates(rows,-1,window)
     if not stable_start or not stable_end:
         raise ValueError('找不到连续可靠的端部拟合区间')
     first, last = stable_start[0], stable_end[-1]
-    fits = [_fit(rows, first, 1, 10.), _fit(rows, last, -1, 10.)]
+    fits = [_fit(rows, first, 1, window), _fit(rows, last, -1, window)]
     bounds = [_boundary_station(rows[i], fit['position'], plane) for i,fit,plane in zip((first,last), fits, planes)]
     bounds = [0. if abs(value) < 1e-9 else value for value in bounds]
     if bounds[0] >= raw_s[first] or bounds[1] <= raw_s[last]:
@@ -347,23 +353,22 @@ def complete_ends(sections, planes, options=None):
     positions = np.array([r['cumulative_length'] for r in rows])
     wanted_start = positions[first] if options['start_trim_mm'] is None else options['start_trim_mm']
     wanted_end = total-positions[last] if options['end_trim_mm'] is None else options['end_trim_mm']
-    start_candidates = [i for i in _stable_candidates(rows,1,options['fit_window_mm']) if positions[i] >= wanted_start-1e-8]
-    end_candidates = [i for i in _stable_candidates(rows,-1,options['fit_window_mm']) if positions[i] <= total-wanted_end+1e-8]
+    start_candidates = [i for i in _stable_candidates(rows,1,window) if positions[i] >= wanted_start-1e-8]
+    end_candidates = [i for i in _stable_candidates(rows,-1,window) if positions[i] <= total-wanted_end+1e-8]
     if not start_candidates or not end_candidates:
         raise ValueError('端部舍弃长度超出模型范围')
     first, last = start_candidates[0], end_candidates[-1]
-    if last-first < 5 or positions[last]-positions[first] < options['fit_window_mm']*2:
+    if last-first < 5 or positions[last]-positions[first] < window*2:
         raise ValueError('两端舍弃后可靠区间不足两个拟合窗口')
-    start_fit = _fit(rows[first:last+1], 0, 1, options['fit_window_mm'])
-    end_fit = _fit(rows[first:last+1], last-first, -1, options['fit_window_mm'])
+    start_fit = _fit(rows[first:last+1], 0, 1, window)
+    end_fit = _fit(rows[first:last+1], last-first, -1, window)
     shape_fits, shape_fallbacks = [], []
     for anchor_local, side in ((0, 1), (last-first, -1)):
         shape = None
         reason = None
         if options['shape_extrapolation'] == 'c1':
             try:
-                shape = _shape_fit(rows[first:last+1], anchor_local, side,
-                                   options['fit_window_mm'])
+                shape = _shape_fit(rows[first:last+1], anchor_local, side, window)
             except ValueError as exc:
                 reason = str(exc)
         shape_fits.append(shape)
@@ -414,6 +419,7 @@ def complete_ends(sections, planes, options=None):
     use_c1 = any(shape is not None for shape in shape_fits)
     metadata={'method':'c1_shape_extrapolation_v1' if use_c1 else 'linear_end_extrapolation_v1',
               'options':options,'reference_length_mm':float(total),
+              'fit_window_mm':float(window), 'station_spacing_mm':float(spacing),
               'length_policy':'station_axis_frozen_before_end_value_replacement','ends':details,
               'extrapolated_station_count':sum(r['measurement_status']=='extrapolated' for r in result),
               'shape_mode_count':[0 if s is None else int(len(s['slopes'])) for s in shape_fits],
