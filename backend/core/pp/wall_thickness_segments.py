@@ -299,6 +299,17 @@ def _normalise_to_seven(
     return merged
 
 
+def _analysis_rows(
+    sections_full: List[Dict[str, Any]],
+    *,
+    include_straight_fill: bool = False,
+) -> List[Dict[str, Any]]:
+    """壁厚分段默认只用实测行：等截面填充行是两端实测读数的混合值，不是独立读数。"""
+    if include_straight_fill:
+        return list(sections_full or [])
+    return [s for s in (sections_full or []) if not (s or {}).get("straight_fill")]
+
+
 def detect_wall_thickness_segments(
     sections_full: List[Dict[str, Any]],
     *,
@@ -306,8 +317,15 @@ def detect_wall_thickness_segments(
     slope_threshold: Optional[float] = None,
     min_flat_mm: float = 20.0,
     min_trans_mm: float = 5.0,
+    include_straight_fill: bool = False,
 ) -> Dict[str, Any]:
     """Detect wall-thickness segmentation from analyzed sections.
+
+    Parameters
+    ----------
+    include_straight_fill:
+        默认 ``False`` —— 剔除 ``straight_fill=True``（等截面填充）行，只用实测行
+        做壁厚分段；直线段预测量关闭时没有填充行，结果与之前逐位一致。
 
     Returns dict with keys:
         - 'curve': list of {length, thickness, perimeter} (1mm step)
@@ -315,13 +333,14 @@ def detect_wall_thickness_segments(
         - 'boundaries_mm': cumulative arc-length positions of segment boundaries
         - 'tl_t_values': dict with TL1..TL4, TLM1..TLM3, T1..T4
     """
-    if not sections_full:
+    rows = _analysis_rows(sections_full, include_straight_fill=include_straight_fill)
+    if not rows:
         return {"error": "无截面数据"}
 
     lengths: List[float] = []
     thicknesses: List[float] = []
     perimeters: List[float] = []
-    for s in sections_full:
+    for s in rows:
         cum = s.get("cumulative_length")
         wt = s.get("wall_thickness")
         p = s.get("perimeter")

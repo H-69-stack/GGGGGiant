@@ -38,11 +38,15 @@ def ellipse_params_from_perimeter(perimeter, short_axis=None):
     if short_axis is None:
         return perimeter/(2*np.pi), perimeter/(2*np.pi)
     b = float(short_axis)/2
-    if b <= 0 or 2*np.pi*b > perimeter+1e-7:
+    # 短轴恰为周长等效圆半径（圆形截面）时，轴长与周长之间只差浮点误差
+    # （实测量级 1e-9~1e-6 mm）。用绝对容差 1e-7 会把"本来就是圆"的截面
+    # 误判为不相容，故按周长量级取相对容差。
+    tol = max(1e-7, 1e-6*float(perimeter))
+    if b <= 0 or 2*np.pi*b > perimeter+tol:
         raise ValueError('椭圆短轴与周长不相容')
-    if abs(2*np.pi*b-perimeter) <= 1e-7:
+    if abs(2*np.pi*b-perimeter) <= tol:
         return b, b
-    a = brentq(lambda a: ellipse_perimeter(a, b)-perimeter, b, perimeter/4+1e-7)
+    a = brentq(lambda a: ellipse_perimeter(a, b)-perimeter, b, perimeter/4+tol)
     return a, b
 
 
@@ -419,6 +423,11 @@ class FlatteningProcessor(BaseProcessor):
         if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
             raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
         grid = _stations(np.r_[s[s < total], _grid(total, min(5., total/max(2, self.num_sections-1))), fl, fl+tl, total])
+        # 实测站位（约 1 mm）与强制网格（`min(5, total/(num-1))`）交错时会留下
+        # 0.001–0.2 mm 的窄带：放样照样成功，但那条带的法向会翻转，肉眼看到的就是
+        # 「某一段突然折一下」（大径端口附近尤其明显）。合并窄带后体积变化 < 1e-6
+        # （实测 1093100.607 → 1093100.608 mm³），而几何连续。
+        grid = _thin_stations(grid)
         per = np.interp(grid, s, p)
         a, b = self._axes(grid, rows, s, per)
         allowance = float(self.flattening_allowance)

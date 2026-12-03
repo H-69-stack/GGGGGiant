@@ -520,6 +520,14 @@ def _prepare_models(spec: ModelSpec, ctx: PipelineContext, log, wanted) -> Optio
             paths = {}
             ctx._entity_measured_paths = paths
         paths[spec.part] = os.path.abspath(measured_path)
+    # 数据来源留痕：00_models 是用 QA 修正形线还是原始实测导出的（pipe / selfref 吃这份 STEP）
+    sources = result.get("data_sources") if isinstance(result, dict) else None
+    if isinstance(sources, dict) and sources:
+        store = getattr(ctx, "_entity_data_sources", None)
+        if not isinstance(store, dict):
+            store = {}
+            ctx._entity_data_sources = store
+        store[spec.part] = dict(sources)
     log(f"  [{spec.part}] prepare 完成：{len(models)} 类模型")
     return models
 
@@ -544,6 +552,23 @@ def _measure_export_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
         extra = _exported_step(value)
         if extra:
             models.setdefault(str(key), os.path.abspath(extra))
+
+    sources = {}
+    for key, record in (exported or {}).items():
+        if not isinstance(record, dict) or record.get("status") != "ok":
+            continue
+        entry = {"data_source": record.get("data_source") or "measured"}
+        if record.get("qa_tube_id") is not None:
+            entry["qa_tube_id"] = record.get("qa_tube_id")
+        if record.get("axis_source"):
+            entry["axis_source"] = record.get("axis_source")
+        sources[str(key)] = entry
+    if sources:
+        store = getattr(ctx, "_entity_data_sources", None)
+        if not isinstance(store, dict):
+            store = {}
+            ctx._entity_data_sources = store
+        store[part] = sources
     return models
 
 

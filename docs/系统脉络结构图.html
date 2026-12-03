@@ -1,0 +1,2280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giant-Unified · 系统脉络结构图</title>
+<!--
+================================================================================
+ Giant-Unified 系统脉络结构图（单文件、离线可用、无任何外部依赖）
+ 生成日期：2026-12-03
+ 用途：
+   1) 让任意 LLM 只读这一个文件就能看懂整个系统的分层、数据流、算法与文件位置；
+   2) 让人按「改 X → 动哪个文件」的索引去指挥修改。
+ 使用：
+   左侧是可折叠结构树，点击任一节点，右侧显示该节点的
+   职责 / 输入 / 处理流程 / 算法与公式 / 输出 / 异常与门禁 / 源码位置 / 改动指引 / 已知坑。
+ 给 LLM 的最省事用法：
+   点右上角「导出全部为 Markdown」，把结果整段贴给模型；
+   或点「复制本节点」只贴某一个模块（几十行，最省 token）。
+================================================================================
+【一页速览 · 纯文本版】
+
+ 系统 = 前端 Vue3 SPA + 后端 Flask + 几何内核(OCC/OCP + FreeCADCmd 子进程)
+
+ 一条主链路（管件从图纸到 STEP 模型）：
+   ① 上传 STP/STL → analyze_tube 切片测量 → 中心线 + 逐站周长/壁厚
+   ② 形线 QA（长度修正、单调性、直线段、关键截面）→ 人工确认
+   ③ 工艺参数优化（GA + 每路线一个 legacy 优化器）→ 解(solution)
+   ④ 保存进 pp_design.db（30 个设计参数 + 逐站周长表 + 原始 payload）
+   ⑤ 硬模成型四模块：扩口 / 压扁 / 压弯 / 成型 → 生成 RFM 形状
+   ⑥ 实体化：pipe / c1 / 121 三条路线 → 4 面 1 实体的闭合 STEP
+   ⑦ 体检 checks + 报告 report + 工艺摘要 process_summary
+
+ 一句话概括四个成型模块的本质：
+   都是「逐截面给定椭圆/轮廓 + 沿中心线放样」，没有金属成形力学、没有回弹、没有减薄模型。
+   扩口：正圆回转体（芯轴 = 外径−2×壁厚）；压扁：椭圆化，直轴；压弯：只换中心线；成型：直接放实测截面。
+
+【六个一级分支】
+  0 系统总览      A 前端(Vue3)      B 工艺前段:形线测量
+  C 工艺后段:优化  D 硬模成型RFM     E 实体化流水线
+  F 传统模具设计   G 交叉专题(血缘/改动索引/坑)
+================================================================================
+-->
+<style>
+  :root{
+    --brand:#153354; --brand2:#1d4771; --brand3:#2a5d8f;
+    --bg:#f4f6f9; --panel:#ffffff; --line:#e2e8f0; --line2:#cbd5e1;
+    --txt:#1e293b; --muted:#64748b; --dim:#94a3b8;
+    --blue:#2563eb; --green:#059669; --amber:#d97706; --red:#dc2626;
+    --purple:#7c3aed; --cyan:#0891b2; --pink:#db2777;
+    --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB","Source Han Sans SC",system-ui,sans-serif;
+    background:var(--bg); color:var(--txt); font-size:14px; line-height:1.62;
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  /* ---------- 顶栏 ---------- */
+  header{
+    flex:0 0 auto; background:linear-gradient(100deg,var(--brand),var(--brand3));
+    color:#fff; padding:10px 18px; display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    box-shadow:0 2px 10px rgba(21,51,84,.25); z-index:20;
+  }
+  header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.4px;white-space:nowrap}
+  header .sub{font-size:12px;color:#a8c4de;white-space:nowrap}
+  header .grow{flex:1}
+  .btn{
+    background:rgba(255,255,255,.12); color:#fff; border:1px solid rgba(255,255,255,.28);
+    border-radius:6px; padding:5px 11px; font-size:12px; cursor:pointer; white-space:nowrap;
+    font-family:inherit; transition:.15s;
+  }
+  .btn:hover{background:rgba(255,255,255,.24)}
+  .btn:active{transform:translateY(1px)}
+  .searchbox{
+    display:flex; align-items:center; gap:6px; background:rgba(255,255,255,.14);
+    border:1px solid rgba(255,255,255,.28); border-radius:6px; padding:3px 8px;
+  }
+  .searchbox input{
+    background:transparent; border:0; outline:0; color:#fff; font-size:12.5px; width:170px;
+    font-family:inherit;
+  }
+  .searchbox input::placeholder{color:#9fb9d2}
+  /* ---------- 主体 ---------- */
+  main{flex:1 1 auto; display:flex; min-height:0}
+  /* ---------- 左树 ---------- */
+  nav{
+    flex:0 0 292px; background:#fff; border-right:1px solid var(--line);
+    overflow-y:auto; padding:10px 6px 40px 6px;
+  }
+  nav::-webkit-scrollbar{width:9px}
+  nav::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:5px}
+  .group{margin-bottom:2px}
+  .node-row{
+    display:flex; align-items:center; gap:5px; padding:5px 8px 5px 6px; border-radius:5px;
+    cursor:pointer; user-select:none; color:#334155; font-size:13px; position:relative;
+  }
+  .node-row:hover{background:#eef4fa}
+  .node-row.active{background:#e3eefb; color:var(--brand); font-weight:600}
+  .node-row.active::before{content:"";position:absolute;left:0;top:4px;bottom:4px;width:3px;border-radius:2px;background:var(--blue)}
+  .caret{
+    flex:0 0 14px; text-align:center; font-size:9px; color:#94a3b8; transition:transform .15s;
+  }
+  .caret.open{transform:rotate(90deg)}
+  .caret.leaf{visibility:hidden}
+  .dot{flex:0 0 7px; height:7px; border-radius:50%; background:var(--dim)}
+  .node-label{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .kids{margin-left:12px; border-left:1px dashed #e2e8f0; padding-left:2px}
+  .kids.hidden{display:none}
+  .lvl0>.node-row{font-weight:700;font-size:13.5px;color:var(--brand);margin-top:6px}
+  .lvl0>.node-row:hover{background:#e8f0fa}
+  .hit{background:#fde68a;border-radius:2px}
+  /* ---------- 右详情 ---------- */
+  section#detail{
+    flex:1 1 auto; overflow-y:auto; padding:20px 26px 90px 26px; min-width:0;
+  }
+  section#detail::-webkit-scrollbar{width:11px}
+  section#detail::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:6px}
+  .crumb{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .crumb b{color:var(--brand)}
+  .titlebar{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:4px}
+  h2.t{font-size:21px;margin:0;color:var(--brand);letter-spacing:.3px}
+  .tags{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding-top:4px}
+  .tag{font-size:11px;padding:1px 8px;border-radius:10px;border:1px solid;white-space:nowrap}
+  .lead{color:#475569;margin:6px 0 16px;font-size:13.5px;max-width:96ch}
+  .card{
+    background:var(--panel); border:1px solid var(--line); border-radius:9px;
+    padding:13px 16px 14px; margin-bottom:13px; box-shadow:0 1px 2px rgba(15,23,42,.04);
+  }
+  .card>h3{
+    margin:0 0 9px; font-size:13px; color:var(--brand); letter-spacing:.6px;
+    display:flex; align-items:center; gap:7px; text-transform:none;
+  }
+  .card>h3::before{content:"";width:3px;height:13px;border-radius:2px;background:var(--blue)}
+  .card h3 .cnt{font-weight:400;color:var(--dim);font-size:11px}
+  ul.plain{margin:0;padding-left:18px}
+  ul.plain li{margin:3px 0}
+  ul.plain li::marker{color:#94a3b8}
+  .kv{display:grid;grid-template-columns:96px 1fr;gap:5px 12px;font-size:13px}
+  .kv dt{color:var(--muted);font-weight:400}
+  .kv dd{margin:0}
+  code,kbd{
+    font-family:var(--mono); font-size:12px; background:#eef2f7; color:#0f3d68;
+    padding:1px 5px; border-radius:4px; border:1px solid #e2e8f0; word-break:break-word;
+  }
+  .path{font-family:var(--mono);font-size:12px;color:#0f3d68;background:#f1f5f9;
+    border:1px solid var(--line);border-radius:4px;padding:1px 6px;white-space:nowrap}
+  /* 流程步骤 */
+  ol.flow{list-style:none;margin:0;padding:0;counter-reset:st}
+  ol.flow>li{
+    position:relative; padding:0 0 12px 30px; counter-increment:st; border-left:1px solid #dbe4ee;
+    margin-left:8px;
+  }
+  ol.flow>li:last-child{border-left-color:transparent;padding-bottom:0}
+  ol.flow>li::before{
+    content:counter(st); position:absolute; left:-10px; top:0; width:19px; height:19px;
+    border-radius:50%; background:#e3eefb; color:var(--brand); font-size:11px; font-weight:700;
+    display:flex; align-items:center; justify-content:center; border:1px solid #c9dcf3;
+  }
+  ol.flow .st-name{font-weight:600;color:#1e293b;font-size:13px}
+  ol.flow .st-body{color:#475569;font-size:12.8px;margin-top:1px}
+  /* 源码表 */
+  table.src{width:100%;border-collapse:collapse;font-size:12.3px}
+  table.src th{text-align:left;color:var(--muted);font-weight:500;border-bottom:1px solid var(--line2);padding:4px 8px}
+  table.src td{border-bottom:1px solid #eef2f7;padding:4px 8px;vertical-align:top}
+  table.src tr:last-child td{border-bottom:0}
+  table.src td.f{font-family:var(--mono);color:#0f3d68;white-space:nowrap}
+  table.src td.n{font-family:var(--mono);color:#b45309;white-space:nowrap}
+  /* 改动指引 / 坑 */
+  .change-item,.pit-item{
+    border-left:3px solid; border-radius:0 5px 5px 0; padding:6px 10px; margin:7px 0;
+    background:#f8fafc; font-size:13px;
+  }
+  .change-item{border-color:var(--green)}
+  .pit-item{border-color:var(--amber);background:#fffbeb}
+  .pit-item.sev-high{border-color:var(--red);background:#fef2f2}
+  .change-item b,.pit-item b{color:#0f172a}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{
+    font-size:12px;padding:3px 10px;border-radius:14px;background:#eef4fa;color:var(--brand);
+    border:1px solid #d3e3f3;cursor:pointer;
+  }
+  .chip:hover{background:#dceafa}
+  .empty{color:var(--dim);font-size:12.5px;font-style:italic}
+  /* 总览页卡片网格 */
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:10px}
+  .gcard{
+    border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#fbfdff;cursor:pointer;
+    transition:.15s;
+  }
+  .gcard:hover{border-color:#9ec5e8;box-shadow:0 2px 8px rgba(37,99,235,.09);transform:translateY(-1px)}
+  .gcard .g-t{font-weight:600;font-size:13px;color:var(--brand);margin-bottom:2px}
+  .gcard .g-s{font-size:12px;color:var(--muted);line-height:1.5}
+  .toast{
+    position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(14px);
+    background:#0f2f4f;color:#fff;padding:9px 20px;border-radius:20px;font-size:13px;
+    box-shadow:0 6px 24px rgba(15,47,79,.4);opacity:0;pointer-events:none;transition:.25s;z-index:99;
+  }
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .legend{font-size:12px;color:var(--muted);padding:4px 8px 8px}
+  .legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin:0 3px 0 8px}
+  @media print{
+    body{overflow:visible;display:block}
+    nav,header .btn,.searchbox{display:none}
+    main{display:block}
+    section#detail{overflow:visible;padding:0}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Giant-Unified · 系统脉络结构图</h1>
+  <span class="sub">管件工艺 / 硬模成型 / 实体化流水线 · 单文件离线版</span>
+  <span class="grow"></span>
+  <div class="searchbox">
+    <span style="font-size:12px;color:#9fb9d2">⌕</span>
+    <input id="q" placeholder="搜索模块 / 文件 / 关键词">
+  </div>
+  <button class="btn" id="btnCopyNode">复制本节点</button>
+  <button class="btn" id="btnExportAll">导出全部为 Markdown</button>
+  <button class="btn" id="btnPrint">打印 / PDF</button>
+</header>
+
+<main>
+  <nav id="tree"></nav>
+  <section id="detail"></section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* ============================================================================
+   数据层：每个节点就是一个「可被 LLM 直接读懂」的知识块。
+   字段约定
+     title     节点名
+     tag       类型标签：架构 / 数据 / 算法 / 服务 / 界面 / 契约 / 坑
+     lead      一句话职责
+     io        输入 / 输出（字符串数组）
+     flow      处理流程（{name, body} 有序数组）
+     algo      算法与公式要点（字符串数组，可含 <code>）
+     err       异常 / 门禁 / 校验（字符串数组）
+     src       源码位置（{f:文件, n:行号, note:说明}）
+     change    改动指引（{q:改什么, a:动哪里}）
+     pit       已知坑（{t:标题, b:说明, sev:'high'|''}）
+     rel       关联节点 id
+   ========================================================================== */
+const NODES = {
+
+/* ---------------------------------------------------------------- 0 总览 */
+"overview":{
+  title:"Giant-Unified 系统总览",
+  tag:"架构",
+  lead:"一套自行车/电动车管件的「测量 → 工艺优化 → 模具设计 → 硬模成型 → 实体化 STEP」全链路软件。前端 Vue3 单页应用，后端 Flask 蓝图，几何计算走 OCC/OCP，部分路线借 FreeCADCmd 子进程。",
+  io:{
+    输入:["管件 STEP/STL 模型（gnt管件/ 或上传）","工艺设计参数（人工或 GA 自动生成）","硬模成型工序参数（扩口长度、压扁余量等）"],
+    输出:["工艺设计库 pp_design.db（方案、逐站周长表）","硬模成型四类模型 STEP（扩口芯轴/型腔、压扁、压弯、成型）","4 面 1 实体的闭合实体 STEP + 体检报告 JSON/MD"]
+  },
+  flow:[
+    {name:"① 测量", body:"STP/STL → analyze_tube 沿中心线逐站切片 → 中心线 + 每站外径周长 + 壁厚 + 轮廓"},
+    {name:"② 形线校核", body:"长度修正、单调性校验、直线段识别、关键截面确认（人工在 Tab1 的 QA 面板里点确认）"},
+    {name:"③ 工艺优化", body:"推荐抽管路线 → GA / legacy 优化器求解 → solution（D/T/L 全套参数 + fitness）"},
+    {name:"④ 落库", body:"保存到 pp_design.db：30 个设计参数 + 逐站周长表 + 原始 payload"},
+    {name:"⑤ 硬模成型", body:"扩口 / 压扁 / 压弯 / 成型 四个处理器生成 RFM 形状（OCP TopoDS_Shape）"},
+    {name:"⑥ 实体化", body:"pipe / c1 / 121 三条路线把形状变成 4 面 1 实体的闭合 STEP"},
+    {name:"⑦ 体检与报告", body:"faces=4 / solids=1 / free_edges=0 / 分型边=2 / valid，写 report.json + summary.md"}
+  ],
+  algo:["整体是「数据驱动 + 规则」而非物理仿真：没有任何材料本构、回弹、减薄、摩擦模型。","几何统一用 OCC/OCP 的 B-Rep（TopoDS_Shape），导出 STEP 用 STEPControl_Writer。"],
+  err:["三条硬门禁贯穿全局：IP 白名单 → 许可证 → 登录 + 角色（workrole）。","实体化不合格（faces≠4、有自由边、体积异常）时只记录 problems，不阻断其它模型。"],
+  src:[
+    {f:"backend/app.py", n:"1-220", note:"create_app()、蓝图注册、before_request 三道门禁、前端托管"},
+    {f:"backend/config.py", n:"1-74", note:"全部路径常量与开关"},
+    {f:"ENTITY_PIPELINE.md", n:"全文", note:"实体化流水线的设计文档（68KB，最权威）"}
+  ],
+  change:[
+    {q:"想加一个新页面/新功能入口", a:"frontend/src/router/index.js 加路由 + AppSidebar.vue 加菜单项 + backend 加蓝图并在 app.py 注册"},
+    {q:"想知道某个参数从哪来到哪去", a:"看「G1 参数血缘表」节点"},
+    {q:"想改几何算法", a:"硬模成型改 core/rfm/processors.py；实体化改 core/entity/routes/*.py"}
+  ],
+  pit:[{t:"别信 docs/ 里的旧文档", b:"docs/ 下有多份历史方案（2026-09、2026-11），部分已被实体化流水线取代；以 ENTITY_PIPELINE.md + 源码为准。", sev:"high"}],
+  rel:["ov.stack","ov.run","ov.gate","ov.data","G1","G3"]
+},
+
+"ov.stack":{
+  title:"0.1 技术栈与目录",
+  tag:"架构",
+  lead:"前后端分离但同源部署：Flask 在非开发态直接托管 frontend/dist，所以生产只有一个端口。",
+  io:{输入:["—"],输出:["—"]},
+  flow:[
+    {name:"backend/", body:"Flask 应用。api/ 是蓝图（HTTP 层），core/ 是业务与算法（不依赖 Flask）。"},
+    {name:"frontend/", body:"Vue3 + Vue Router + Pinia + Element Plus + Chart.js + Three.js（STL 预览）。"},
+    {name:"dist/giant-tube-app-native/", body:"打包后的桌面发行版，内含 Python 运行时；<b>排查代码时一律排除 dist/ 与 node_modules/</b>。"},
+    {name:"entity_out/", body:"实体化流水线的输出根：00_models / 10_c1 / 20_pipe / _cache / _scratch / _report / _logs。"},
+    {name:"gnt管件/", body:"默认的源管件 STEP 目录（可用环境变量 ENTITY_SRC 覆盖）。"},
+    {name:"backend/database/", body:"pp/tube_analysis.db（测量库）、pp/pp_design.db（工艺设计库）、normal-mold / taper-mold / tp-mold（模具参数库）。"}
+  ],
+  algo:[],
+  err:[],
+  src:[
+    {f:"backend/app.py", n:"155-168", note:"蓝图注册表"},
+    {f:"backend/config.py", n:"18-45", note:"DATA_DIR / DATABASE_DIR / PP_TUBE_DB / PP_DESIGN_DB"},
+    {f:"backend/core/entity/settings.py", n:"1-136", note:"ROOT / SRC_PARTS_DIR / OUT_ROOT / 端口常量"}
+  ],
+  change:[{q:"换数据目录（比如装到服务器）", a:"设环境变量 GTAPP_DATA_DIR / ENTITY_OUT / ENTITY_SRC，见 config.py 与 settings.py"}],
+  pit:[{t:"路径常量有两套", b:"config.py 管传统模块（database/exports），core/entity/settings.py 管流水线与 RFM。改路径要两处都看。"}],
+  rel:["ov.data","ov.run"]
+},
+
+"ov.run":{
+  title:"0.2 启动与运行时",
+  tag:"架构",
+  lead:"create_app() 负责建目录、注册蓝图、挂前端静态路由；开发态走 Vite 代理，生产态由 Flask 直接返回 index.html。",
+  io:{输入:["命令行 / 桌面壳启动"],输出:["HTTP 服务（默认 5890；开发 5060）"]},
+  flow:[
+    {name:"create_app()", body:"调用 ensure_directories() 建目录（<b>不再在 import 时建</b>），注册全部蓝图，最后 _register_frontend_routes()。"},
+    {name:"前端托管", body:"非 dev 态：用 Flask 托管 frontend/dist，未命中的路径 SPA fallback 到 index.html；以 api/ 或 socket.io 开头的直接 404，避免把接口打回 HTML。"},
+    {name:"pp_dev 蓝图", body:"仅在 is_dev_tools_enabled() 为真时注册到 /api/pp/dev，生产打包不暴露。"},
+    {name:"实体化桥端口", body:"BRIDGE_PORT=18766 供 FreeCADCmd 子进程通信；被占用时 pipe 路线自动降级为 headless 调用。"}
+  ],
+  algo:[],
+  err:["目录缺失导致 sqlite 打不开 → 先确认 ensure_directories() 跑过。","18766 被占：pipe 路线自动降级，但会变慢（每次起 FreeCADCmd）。"],
+  src:[
+    {f:"backend/app.py", n:"120-220", note:"create_app / _register_frontend_routes / ensure_directories 调用"},
+    {f:"backend/core/entity/settings.py", n:"20-40", note:"WEB_PORT=5890 / DEV_PORT=5060 / BRIDGE_PORT=18766"},
+    {f:"backend/run_entity.py", n:"全文", note:"流水线的独立命令行入口"}
+  ],
+  change:[{q:"部署到服务器，只开一个端口", a:"config.py 里 BIND_SERVER_MACHINE=0；构建 frontend/dist；Flask 直接托管"}],
+  pit:[{t:"SPA fallback 会吞接口", b:"新增的接口前缀如果不在 _LICENSE_PROTECTED_PREFIXES、也不是 api/ 开头，路由写错时会静默返回 index.html，前端表现为 JSON 解析报错。"}],
+  rel:["ov.stack","ov.gate"]
+},
+
+"ov.gate":{
+  title:"0.3 请求三道门禁",
+  tag:"服务",
+  lead:"before_request 里串行三道：IP 白名单 → 许可证 → 登录 + 角色。任何一道不过直接 401/403，业务代码看不到请求。",
+  io:{输入:["HTTP 请求"],输出:["放行 / 401 / 403"]},
+  flow:[
+    {name:"① IP 白名单", body:"ALLOWED_CIDRS 默认只放行回环 + 私有网段，按 IP/CIDR 判断。"},
+    {name:"② 许可证", body:"LICENSE_GATE_ENABLED 在 release 通道恒为 True；只对受保护前缀生效。"},
+    {name:"③ 登录 + 角色", body:"查 session；再用 required_workroles_for_api(path) 判断当前账号的 workrole 是否覆盖该接口。"}
+  ],
+  algo:["受保护前缀：/api/normal/ /api/tp/ /api/taper/ /api/pp/ /api/rfm/ /api/rotation/ /api/entity/","公开路径仅 6 个：login / signup / license-status / allowed-roles / machine-code / activate","角色枚举 VALID_WORKROLES = {'ALL','工艺规划','模具设计','硬模成型'}"],
+  err:["未激活 → 前端跳 /activate","未登录 → 跳 /login","角色不匹配 → 403，前端按 workrole 过滤路由与菜单"],
+  src:[
+    {f:"backend/app.py", n:"13-21", note:"_LICENSE_PROTECTED_PREFIXES / _AUTH_PUBLIC_PATHS"},
+    {f:"backend/api/auth.py", n:"25", note:"VALID_WORKROLES"},
+    {f:"backend/core/common/workrole_access.py", n:"1-60", note:"workrole 与接口/路由的映射（前后端共用一套语义）"}
+  ],
+  change:[
+    {q:"新增一个需要登录的接口前缀", a:"app.py 的 _LICENSE_PROTECTED_PREFIXES 加前缀 + workrole_access 里配角色"},
+    {q:"放开某个接口给未登录", a:"_AUTH_PUBLIC_PATHS 里加路径（慎用，等于绕过许可证）"}
+  ],
+  pit:[{t:"角色是三级取并集还是取交集", b:"实际是「ALL 或角色精确匹配」。给账号配 '工艺规划' 就看不到 '模具设计' 的菜单——排查「页面打不开」先看角色，再看路由。"}],
+  rel:["A.route","A.route"]
+},
+
+"ov.data":{
+  title:"0.4 数据落盘地图",
+  tag:"数据",
+  lead:"系统里真正持久化的只有 5 类东西：测量缓存、测量库、工艺设计库、模具参数库、导出文件。知道它们在哪，90% 的「数据丢了」问题都能自己定位。",
+  io:{输入:["—"],输出:["—"]},
+  flow:[
+    {name:"测量缓存（最重要）", body:"entity_out/_cache/<件号>_measured[_c1|_v1][_签名].json —— 中心线、sections_full、壁厚统计、analysis_quality、包围盒。RFM 与实体化都从这里读。"},
+    {name:"测量库 tube_analysis.db", body:"backend/database/pp/tube_analysis.db —— 每次分析的完整结果（含 raw_payload 里的大数组）。"},
+    {name:"工艺设计库 pp_design.db", body:"backend/database/pp/pp_design.db —— 单表 pp_design，RFM 的唯一入口数据源。"},
+    {name:"模具参数库", body:"backend/database/{normal,taper,tp}-mold —— 传统三模块的模具尺寸表。"},
+    {name:"导出", body:"DATA_DIR/exports（ZIP）、entity_out/<件号>/{10_c1,20_pipe}/*.step、entity_out/_report/*"}
+  ],
+  algo:["_cache 的文件名带「测量签名」，签名由站位步距/归档网格/直线段预测量编码；默认参数下为空串以保持历史文件名兼容。","pp_design.raw_payload 是 pickle 的完整分析结果 —— 它是 RFM 拿 sections_full 的来源。"],
+  err:["缓存与库不一致时，优先信 _cache（RFM 的 _init 就是从 results 里取）。","删 _cache 会导致 RFM 的「成型/压弯」报「缺少原始截面坐标」。"],
+  src:[
+    {f:"backend/config.py", n:"18-45", note:"DATA_DIR / DATABASE_DIR / PP_TUBE_DB / PP_DESIGN_DB"},
+    {f:"backend/core/entity/settings.py", n:"60-110", note:"measured_path() / measurement_signature()"},
+    {f:"backend/core/pp/design_db.py", n:"1-120", note:"pp_design 表结构与读写"}
+  ],
+  change:[{q:"清空重来", a:"删 entity_out/_cache + tube_analysis.db + pp_design.db；文件缓存与库要一起删，否则会出现「库里能选、缓存没了」的错配"}],
+  pit:[{t:"三份数据必须同源", b:"同一件号在 tube_analysis.db、pp_design.db、_cache 里各有一份数据。任何一份被单独删改，都会导致某条链路报「缺少截面/缺少周长」。", sev:"high"}],
+  rel:["B.algoA","C.db","ov.stack"]
+},
+
+/* --------------------------------------------------------- A 前端 Vue3 */
+"A.front":{
+  title:"A 前端（Vue3 SPA）",
+  tag:"界面",
+  lead:"所有业务界面都在 frontend/src。视图按「上传分析 → 工艺优化 → 传统模具 → 硬模成型 → 实体化」分组，菜单按 workrole 显隐。",
+  io:{输入:["HTTP API"],输出:["用户操作 / 下载文件"]},
+  flow:[
+    {name:"路由", body:"router/index.js：先查许可证，再查登录，再查 requiresAdmin，最后按 workrole 过滤。"},
+    {name:"状态", body:"Pinia 三个 store：app（全局 UI）、auth（用户/角色）、rfm（RFM 会话参数，最关键）。"},
+    {name:"请求", body:"api/ 下按后端蓝图一一对应：auth.js / pp.js / rfm.js / entity.js / rotation.js / index.js（axios 实例 + 拦截器）。"}
+  ],
+  algo:[],
+  err:["401 → 弹 SessionExpiredDialog 并跳登录","403 → 提示无权限（通常是 workrole 不匹配）"],
+  src:[
+    {f:"frontend/src/main.js", n:"全文", note:"应用入口"},
+    {f:"frontend/src/router/index.js", n:"1-229", note:"路由表 + 四段守卫"},
+    {f:"frontend/src/api/index.js", n:"全文", note:"axios 实例、baseURL、错误拦截"}
+  ],
+  change:[{q:"新增一个业务页面", a:"views/ 下建 .vue → router/index.js 注册 → AppSidebar.vue 加菜单 → 在 workrole 工具里配权限"}],
+  pit:[{t:"前端有两套权限判断", b:"router 里用 userCanAccessRoute，菜单里用 store 里的 workrole 计算。两处不同步会出现「菜单有、点进去 403」。"}],
+  rel:["A.route","A.sidebar","A.rfm","A.pp3","A.entity","ov.gate"]
+},
+
+"A.route":{
+  title:"A1 路由与守卫",
+  tag:"界面",
+  lead:"四段式守卫：许可证 → 登录 → 管理员 → 角色。这是「为什么我打不开某个页面」的第一诊断点。",
+  io:{输入:["目标路由"],输出:["放行 / 重定向"]},
+  flow:[
+    {name:"① 许可证", body:"请求 /api/auth/license-status，未激活一律重定向 /activate（该页自身除外）。"},
+    {name:"② 登录", body:"无用户则跳 /login；已登录再访问 /login 会弹回首页。"},
+    {name:"③ requiresAdmin", body:"meta.requiresAdmin 为真且 role≠admin → 拒绝。"},
+    {name:"④ 角色过滤", body:"userCanAccessRoute(to, user) 按路径前缀与 workrole 匹配，不匹配再跳。"}
+  ],
+  algo:["主要路由：/upload/{introduction,model}、/pp/{introduction,optimization}、/normal|tp|taper/{introduction,calculate,search}、/rfm/{introduction,load-data,belling,flattening,bending,shaping}、/entity、/tools/rotation、/admin/{users,register,deployment}、/activate、/login、/signup"],
+  err:["守卫里请求失败会整页卡住 —— license-status 接口超时是常见的「白屏」原因。"],
+  src:[{f:"frontend/src/router/index.js", n:"1-229", note:"路由表 + beforeEach 四段"},],
+  change:[
+    {q:"加一个只在 admin 可见的页", a:"meta:{requiresAdmin:true}"},
+    {q:"加一个只给硬模成型角色看的页", a:"meta 里配 workrole，并在 utils/workrole.js 的映射里加路径前缀"}
+  ],
+  pit:[{t:"RFM 子页没有独立守卫", b:"/rfm/belling 等四个子页不校验 rfmStore.hasSession，直接手输 URL 会进到没有设计数据的空页面（菜单里是 disabled，但 URL 可以直接访问）。"}],
+  rel:["A.front","A.sidebar","ov.gate"]
+},
+
+"A.sidebar":{
+  title:"A2 侧边栏与角色映射",
+  tag:"界面",
+  lead:"菜单是「角色 → 分组 → 子项」三级结构，硬模成型四个子项在没有载入设计时是 disabled。",
+  io:{输入:["当前用户 workrole、rfmStore.hasSession"],输出:["可见菜单"]},
+  flow:[
+    {name:"工艺规划", body:"上传分析、工艺优化"},
+    {name:"模具设计", body:"普通抽、TP抽、Taper（各自 introduction/calculate/search）"},
+    {name:"硬模成型", body:"加载数据 / 扩口 / 压扁 / 压弯 / 成型 —— 后四项在 !rfmStore.hasSession 时 disabled"},
+    {name:"所有登录用户", body:"一体化流水线、工具、个人信息"},
+    {name:"admin", body:"用户管理、注册码、部署信息"}
+  ],
+  algo:[],
+  err:["hasSession 只存在于内存 Pinia（刷新即丢），所以刷新后必须回「加载数据」重选设计。"],
+  src:[{f:"frontend/src/components/layout/AppSidebar.vue", n:"1-167", note:"菜单结构与 disabled 逻辑"}],
+  change:[{q:"调整菜单顺序/分组", a:"AppSidebar.vue 的菜单数组"}],
+  pit:[{t:"disabled 不等于不可达", b:"菜单 disabled 只挡鼠标，URL 仍可直达。要真正拦住，得在页面里判断 hasSession 并给空态。"}],
+  rel:["A.route","A.rfm","D0"]
+},
+
+"A.upload":{
+  title:"A3 上传与测量页（Tab1）",
+  tag:"界面",
+  lead:"Tab1ModelLoader.vue 是 31KB 的大单文件：上传 STP/STL、3D 预览、形线 QA 面板、关键截面确认，全部在这一页。",
+  io:{输入:["本地 STP/STL 文件 或 从 tube_analysis 库选已有记录"],输出:["会话 results（中心线/截面/周长/壁厚）→ 存入 _pp_sessions"]},
+  flow:[
+    {name:"上传", body:"POST /api/pp/upload（file + algorithm + end_treatment + 稀疏步距等）→ 返回 session_id，后台线程跑 analyze_tube。"},
+    {name:"轮询进度", body:"GET /api/pp/upload-status 拿 progress 百分比与日志。"},
+    {name:"3D 预览", body:"GET /api/pp/viz-3d 取网格；StlViewer.vue（Three.js）渲染，红色为实测中心线。"},
+    {name:"QA 面板", body:"PpQaPanel.vue / PpDevQaPanel.vue 展示待复核截面、法向偏差、壁厚异常，逐项确认或重跑。"},
+    {name:"形线修正", body:"POST /api/pp/formline 做平滑/修正；POST /api/pp/regenerate-perimeter 重算周长。"}
+  ],
+  algo:["页面上能改的算法参数：algorithm A/B、n_sections、sparse_step_mm、end_treatment、直线段预测量（straight_probes/fill/end_mm/span_mm）。"],
+  err:["上传扩展名只认 .stp/.stl","测量被 block 时不能进优化：'存在缺测或未通过校核的截面，不能用于自动工艺优化。'"],
+  src:[
+    {f:"frontend/src/views/pp/Tab1ModelLoader.vue", n:"全文", note:"31.6KB 单文件，上传+预览+QA"},
+    {f:"backend/api/pp.py", n:"369", note:"upload() 入口"},
+    {f:"backend/api/pp_qa.py", n:"全文", note:"QA 相关 15 个接口"}
+  ],
+  change:[
+    {q:"改测量精度（站点间距）", a:"上传时传 n_sections / sparse_step_mm；或改 core/pp/tube/station_plan.py"},
+    {q:"加一种全新的输入格式", a:"core/pp/tube/__init__.py 的 analyze_tube 分派处加分支"}
+  ],
+  pit:[{t:"QA 自动放行有阈值", b:"rfm.py 里 _QA_AUTO_PASS_MAX_STATIONS=3、_QA_AUTO_PASS_MAX_NORMAL_DEG=5.0；超阈值必须人工点确认，否则整条链路卡在「存在待复核截面」。", sev:"high"}],
+  rel:["B.algoA","B.wall","C.db","A.pp3"]
+},
+
+"A.pp3":{
+  title:"A4 工艺优化页（Tab3）",
+  tag:"界面",
+  lead:"Tab3Optimization.vue 是 74KB 的单文件，承载整条工艺参数优化的交互：选路线 → 调权重 → 跑 GA → 看解 → 改壁厚 → 存设计。",
+  io:{输入:["session_id（来自 Tab1 的分析会话）","用户设定的权重/精度/余量"],输出:["solution（全套 D/T/L 参数）→ 存 pp_design.db"]},
+  flow:[
+    {name:"页面入口", body:"Optimization.vue 只做一件事：从 tube_analysis.db 列表选一条，把 sessionId 写进 sessionStorage('pp_session_id')，再渲染 Tab3。"},
+    {name:"选工艺路线", body:"下拉选『Taper+TP抽+扩口』等 10 种 pp_method 之一。"},
+    {name:"优化目标权重", body:"可逐项锁定/调权（面积变化率、延伸率、fitness 等）。"},
+    {name:"跑优化", body:"POST /api/pp/optimize（population_size=300, generations=200, add1/add2/add3, material_allowance=1.3, d/t/l_precision）→ 后台任务 → 轮询 optimize-status。"},
+    {name:"看结果", body:"optimize-result 返回最优解与各方法对比；optimize-methods 可列全部候选。"},
+    {name:"改壁厚", body:"「普通抽预留壁厚数据修改表」+「修改后壁厚截面积变化率验算」+ 曲线图（Chart.js）。"},
+    {name:"存设计", body:"总参数表（All_data）最终敲定后 POST /api/pp/design/save → 写 pp_design.db。"}
+  ],
+  algo:["页面默认值：population_size=300、generations=200、material_allowance=1.3、d_precision=1、t_precision=1、l_precision=0。"],
+  err:["缺测截面 → 后端先拦：'存在缺测或未通过校核的截面，不能用于自动工艺优化。'","保存缺 display_name / vehicle_spec / tube_number 任一 → 400"],
+  src:[
+    {f:"frontend/src/views/pp/Tab3Optimization.vue", n:"全文", note:"74KB，优化交互全部在此"},
+    {f:"frontend/src/views/pp/Optimization.vue", n:"全文", note:"外层壳，只负责选记录"},
+    {f:"backend/api/pp.py", n:"1684", note:"run_optimize()"},
+    {f:"backend/api/pp.py", n:"2786", note:"design_save()"}
+  ],
+  change:[
+    {q:"改默认优化代数/种群", a:"api/pp.py:1689-1690 的默认值 + Tab3 里的表单项默认值"},
+    {q:"加一个新的优化权重项", a:"core/pp/optimization.py 的 fitness 构造处 + Tab3 权重面板 + design_db 的参数元数据"}
+  ],
+  pit:[
+    {t:"前后端默认值不一致", b:"pp.py:1735 注释写 d_precision 默认 1，但上面 data.get 的默认值是 0；实际取值以传参为准。改默认值必须两处一起改。", sev:"high"},
+    {t:"segments 是现场补的", b:"后端 _build_segments_for_optimization() 在优化前现场构造 segments（legacy 优化器强依赖 T1..T4/D1/D3/TL4），所以前端传的 segments 不是权威。", },
+    {t:"sessionId 存 sessionStorage", b:"换标签页/重启浏览器就丢，需要重新选记录。"}
+  ],
+  rel:["C.recommend","C.solve","C.modify","C.db","A.upload"]
+},
+
+"A.rfm":{
+  title:"A5 硬模成型页（RfmShell）",
+  tag:"界面",
+  lead:"四个成型页面共用 RfmShell.vue（28KB）。operation 属性区分 belling/flattening/bending/shaping，表单差异只在外层 .vue。",
+  io:{输入:["rfmStore 里的 designRecord（pp_design 一行）","用户填的工序参数"],输出:["生成请求 → 预览/下载 STEP"]},
+  flow:[
+    {name:"载入设计", body:"LoadData.vue 从 pp_design.db 列表选一条 → rfmStore.loadDesign(id) → sessionId = design_<id>。"},
+    {name:"默认值注入", body:"watch(designRecord.id) 按工序重算默认参数：扩口 belling_length=min(L1,总长)、壁厚=T3；压扁/压弯 flattening_length=L1、total_length=总长、transition_length=150、num_sections=200/152。"},
+    {name:"后端初始化", body:"rfmApi.initFromDesign(designId, operation) → 后端 _init() 装配 sections/rows/config 并返回默认值。"},
+    {name:"提交参数", body:"rfmApi.process(sid, {...initConfig, ...config}) 只存参数、作废旧结果。"},
+    {name:"准备测量口径", body:"仅 shaping 且路线为 c1/121 时：POST /c1/prepare 或 /v1/prepare，然后每 2s 轮询 status（可取消，超时 2h）。"},
+    {name:"生成", body:"rfmApi.generate(sid, {entity_route})；扩口还要再调 generate-mandrel 与 generate-cavity（芯轴/型腔/反切模具三次生成）。"},
+    {name:"结果展示", body:"实体化提示『路线 X；N 面 / N 实体 / 分型边 N 条 / 体积 A mm³（原 B mm³）』+ 侧面接缝最大角度 + 最小面面积。"}
+  ],
+  algo:[
+    "路线下拉：shaping 默认 c1，可选 c1 外推 / 121 保形 / pipe 重蒙皮；其余三工序默认 pipe。",
+    "压弯的「继承压扁」在前端实现：Object.assign(config, rfmStore.processConfigs['flattening']) 把 7 个键整套搬过来并置 flattening_executed=true。",
+    "下载命名由后端 _download_name() 给出：件号_工序_模型__路线.step；反切模具为 件号_工序_反切模具.step。"
+  ],
+  err:[
+    "压扁/压弯的 flattening_length 前端取 `L1 > 0 ? L1 : 200`，<b>没有 clamp 到总长</b>（后端和扩口那一行有 min），L1>总长时会撞后端报错「压扁段和过渡段必须落在模型总长内」。",
+    "成型/压弯在没有 sections_full 时后端直接抛「缺少原始截面坐标，请重新读取并保存管件」。",
+    "刷新页面后 rfmStore 清空，必须先回「加载数据」。"
+  ],
+  src:[
+    {f:"frontend/src/components/rfm/RfmShell.vue", n:"273-298", note:"默认参数注入 + processConfigs 覆盖（压弯继承压扁在这里）"},
+    {f:"frontend/src/stores/rfm.js", n:"46-91", note:"designParams getter 与 sessionId"},
+    {f:"frontend/src/views/rfm/Belling.vue", n:"全文", note:"扩口表单（芯轴/型腔 Tab）"},
+    {f:"frontend/src/views/rfm/Flattening.vue", n:"全文", note:"压扁表单 + EllipseOptions"},
+    {f:"frontend/src/views/rfm/Bending.vue", n:"全文", note:"压弯表单 + flattening_executed 开关"},
+    {f:"frontend/src/views/rfm/Shaping.vue", n:"全文", note:"无表单，只有 RfmShell"},
+    {f:"frontend/src/components/rfm/EllipseOptions.vue", n:"全文", note:"椭圆 X/Y 全轴长输入"},
+    {f:"frontend/src/components/rfm/MoldOutputOptions.vue", n:"全文", note:"反切模具选项"}
+  ],
+  change:[
+    {q:"新增一个工序参数", a:"对应 views/rfm/*.vue 加表单项 → rfm.js store 加默认 → backend api/rfm.py 的 _config() 加校验 → processors.py 的 processor 里读它"},
+    {q:"修那个 flattening_length 没 clamp 的问题", a:"RfmShell.vue:279 与 :287 改成 Math.min(L1, centerlineLength)（与 274 行的扩口写法对齐）"},
+    {q:"改压弯继承哪些键", a:"RfmShell.vue:290-296 的 keys 数组"}
+  ],
+  pit:[
+    {t:"前端默认值会覆盖后端默认值", b:"_init() 先给一套默认，前端 watch 又重算一遍并覆盖 —— 排查默认值问题时，以浏览器里实际提交的 payload 为准。", sev:"high"},
+    {t:"压弯继承压扁靠前端", b:"后端没有「自动继承上一道压扁参数」的逻辑，只有前端 processConfigs 搬运。绕开前端直接调 API 时，必须自己把 7 个参数传全。"}
+  ],
+  rel:["D0","D1","D2","D3","D4","D5","A.sidebar"]
+},
+
+"A.entity":{
+  title:"A6 一体化流水线页",
+  tag:"界面",
+  lead:"EntityPipeline.vue（80KB）是实体化的操作台：批量传 STEP、看测量口径、选路线组合、看工序链和逐模型结果。",
+  io:{输入:["gnt管件/ 下的 STEP 文件 或 上传"],输出:["每个件 × 每类模型的 4 面 STEP + 报告"]},
+  flow:[
+    {name:"扫描/上传", body:"GET /api/entity/parts 列已有件；POST /api/entity/upload 批量上传（可并行，页面显示并行路数）。"},
+    {name:"工序链", body:"GET /api/entity/parts/<part>/flow 返回 route_steps，用 el-steps 画：原始管件 → 测量 → 成型 → 扩口 → 压扁 → 压弯 → 实体化 → 报告，done 由文件是否存在判定。"},
+    {name:"路线偏好", body:"GET/POST /api/entity/parts/<part>/route-pref 设置该件走 c1 还是 121。"},
+    {name:"运行", body:"POST /api/entity/run 起任务；POST /api/entity/stop 停（会杀子进程树）。"},
+    {name:"看结果", body:"GET /api/entity/jobs/<id> 拿进度；/jobs/<id>/files + /download 取文件。"}
+  ],
+  algo:["测量口径在页面上只读展示：measurement.station_step_mm / sparse_step_mm / c1.station_step_mm，目的是让操作员知道「这次是按几毫米切的」。","路线组合支持 free_combo（每类模型单独选路线）。"],
+  err:["停机走 proc_control.terminate_tree（Windows 用 taskkill /T /F），否则 OCP 线程杀不掉。"],
+  src:[
+    {f:"frontend/src/views/EntityPipeline.vue", n:"全文", note:"80KB，实体化操作台"},
+    {f:"backend/api/entity.py", n:"1391", note:"_route_steps() 生成工序链"},
+    {f:"backend/api/entity.py", n:"1-200", note:"/status /parts /flow /route-pref 等"}
+  ],
+  change:[{q:"加一个工序节点到页面链条上", a:"api/entity.py:_route_steps() 里加 step，并给 done 判定加对应的产物文件检查"}],
+  pit:[{t:"工序链的 done 是「文件存在」，不是「真跑过」", b:"手工往 entity_out 里塞一个同名 step，页面就会显示已完成。"}],
+  rel:["E.contracts","E.prepare","ov.data"]
+},
+
+"A.verify":{
+  title:"A7 独立验证入口",
+  tag:"界面",
+  lead:"三个单独的 HTML 入口，用来把某一块业务从主应用里剥出来单独跑（隔离数据库/只挂单个页面），是排查「到底是前端还是后端问题」的好工具。",
+  io:{输入:["直接访问各自的 .html"],输出:["单页验证界面"]},
+  flow:[
+    {name:"stp-validation", body:"只渲染 Tab1ModelLoader —— 验证「STP 原生截面」这条测量链路。"},
+    {name:"mold-validation", body:"把 LoadData/Belling/Flattening/Bending/Shaping 五个生产页面挂成一排 Tab —— 验证硬模成型四模块，用隔离库。"},
+    {name:"merge-validation", body:"验证合并版本的相关页面。"}
+  ],
+  algo:[],
+  err:[],
+  src:[
+    {f:"frontend/src/stp-validation.js", n:"1-11", note:"单页验证入口"},
+    {f:"frontend/src/mold-validation.js", n:"1-22", note:"五页 Tab 切换"},
+    {f:"frontend/src/merge-validation.js", n:"全文", note:"合并版验证入口"}
+  ],
+  change:[{q:"想不改生产代码就试一个新页面", a:"仿照 mold-validation.js 写一个新的 xxx-validation.js + 对应 html，在 vite 配置里加入口"}],
+  pit:[{t:"验证入口用的是生产接口", b:"mold-validation 注释明确「生产页面与生产接口 / 隔离测试数据库」——页面和接口都是真的，只有数据库隔离。别拿它当沙箱改数据。"}],
+  rel:["A.rfm","A.upload"]
+},
+
+/* --------------------------------------------------- B 工艺前段：测量 */
+"B.measure":{
+  title:"B 工艺前段：形线测量",
+  tag:"算法",
+  lead:"把 STEP/STL 变成「中心线 + 逐站外径周长 + 壁厚」的过程。整条链路的精度决定了后面所有计算的可信度。",
+  io:{输入:["STEP（优先，原生截面）或 STL（网格，精度差）"],输出:["center_line / sections_full / wall_thickness_data / analysis_quality / bounding_box"]},
+  flow:[
+    {name:"文件类型分派", body:"analyze_tube 按扩展名分派：stp/step 走 brep_engine（原生 B-Rep 切片），stl 走 stl_engine（网格切片）。"},
+    {name:"算法 A（默认）", body:"PCA 找长轴 → 旋转对齐 +Z → XY 平行面 1mm 切片取质心作初始中心线 → 端部剔除 + 光滑外推 → 沿中心线法向二次切片取周长/壁厚 → 再剔外推 → 逆旋转回原坐标。"},
+    {name:"算法 B", body:"跳过前两步（不旋转对齐），直接用原始坐标系切片——对已经摆正的模型更快。"},
+    {name:"端部处理", body:"end_treatment 分 c1 / v1 两种口径，决定端部怎么取舍与线性外推（docs/端部舍弃与线性外推使用说明_2026-09-22.md）。"},
+    {name:"组装结果", body:"生成 build_rows 的行：中心线长度(mm) / 外径周长(mm) / 壁厚(mm) / x_length / y_length / measurement_status。"}
+  ],
+  algo:[
+    "站位间距默认 2.0mm（STATION_STEP_MM），半样本 HALF_SAMPLES=65，平滑 SMOOTH_PASSES=2。",
+    "STL 路线的稀疏步距 SPARSE_STEP_MM=25.0（先用 25mm 粗扫再局部细化）。",
+    "length 口径：process_length() 有严格优先级链，<b>绝不用 actual_z_length</b>（那是 STEP 端点直线距，形线修正后无效）。"
+  ],
+  err:["STL 不支持直线段预测量（straight_* 会被忽略并 warning）","sections 少于 2 站 → 后面所有模块都不可用"],
+  src:[
+    {f:"backend/core/pp/tube/__init__.py", n:"1-84", note:"analyze_tube 唯一分派入口"},
+    {f:"backend/core/pp/tube/brep_engine.py", n:"1-1008", note:"STEP 原生截面引擎（主力）"},
+    {f:"backend/core/pp/tube/stl_engine.py", n:"1-724", note:"STL 网格引擎"},
+    {f:"backend/core/pp/tube/station_plan.py", n:"1-519", note:"站位规划与加密"},
+    {f:"backend/core/pp/tube/end_treatment.py", n:"1-397", note:"端部舍弃与外推"}
+  ],
+  change:[
+    {q:"改默认站位间距", a:"core/entity/settings.py:STATION_STEP_MM（流水线）+ 上传时的 n_sections（交互式）"},
+    {q:"想提高测量精度", a:"换算法 A + 缩短站位 + 用 STEP 而不是 STL（STL 精度受网格密度限制）"},
+    {q:"新增端部处理口径", a:"core/pp/tube/end_treatment.py + contracts.py 的 END_TREATMENTS"}
+  ],
+  pit:[{t:"STL 与 STEP 结果不可比", b:"STL 是三角网格切片，噪声大、端部差；同一件另存 STL 再测，周长会系统性偏小。所有对比实验必须同源。"}],
+  rel:["B.algoA","B.stl","B.end","B.qa","B.wall","B.len","A.upload"]
+},
+
+"B.algoA":{
+  title:"B1 算法 A：旋转优先的切片测量",
+  tag:"算法",
+  lead:"最核心的一段几何代码。要点不是「切片」，而是「先找长轴再对齐坐标系，然后沿真实中心线做二次切片」。",
+  io:{输入:["TopoDS_Shape（STEP）"],输出:["初始中心线 → 逐站截面环 → 周长/壁厚"]},
+  flow:[
+    {name:"① 主轴", body:"对整件点云做 PCA，第一主成分就是管件长轴。"},
+    {name:"② 对齐", body:"旋转使长轴与 +Z 重合——这样后面切平面都是水平的，切出来的截面环才规整。"},
+    {name:"③ 粗中心线", body:"沿 Z 每 1mm 切一刀，取每个截面的质心，连成初始中心线。"},
+    {name:"④ 端部剔除 + 外推", body:"两端各有工艺余量/夹持段，先按规则剔除，再用 smooth_extrapolated_ends 平滑外推回图纸长度。"},
+    {name:"⑤ 二次切片", body:"沿「真实中心线」的法向建平面再切，得到每站的外轮廓与内轮廓 → 周长、壁厚。"},
+    {name:"⑥ 反向", body:"逆旋转回原坐标，输出 center_line_points 与 sections_full。"}
+  ],
+  algo:[
+    "周长：对每个截面环按弧长积分（2D 闭合轮廓长度）。",
+    "主轴长/宽：principal_extents_2d 给出 x_length / y_length（后面压扁/压弯的椭圆轴长来源）。",
+    "算法 B 就是跳过 ①②，其余相同——对已经手工摆正的模型省时间。"
+  ],
+  err:["端部外推失败会让中心线比图纸短，导致后面 RFM 长度口径偏小。","切片平面与管轴不垂直（弯管段）时，周长会系统性放大 —— 这是弯管测量的固有问题。"],
+  src:[
+    {f:"backend/core/pp/tube/brep_engine.py", n:"1-1008", note:"B-Rep 切片主引擎"},
+    {f:"backend/core/pp/tube/brep_sections.py", n:"1-221", note:"截面环提取"},
+    {f:"backend/core/pp/tube/geometry.py", n:"1-360", note:"PCA/主轴/投影工具"},
+    {f:"backend/core/pp/verify/centerline_analyzer.py", n:"1-1295", note:"独立的 STL 中心线校验器（另一套实现，用于对照）"}
+  ],
+  change:[
+    {q:"改切片间距 1mm", a:"core/pp/tube/brep_engine.py 里的切片步长常量（不是 station_plan 的 2mm，两者不同层）"},
+    {q:"改端部外推策略", a:"core/pp/tube/end_treatment.py 的 smooth_extrapolated_ends"}
+  ],
+  pit:[
+    {t:"存在两套中心线实现", b:"core/pp/tube/stl_engine.py 与 core/pp/verify/centerline_analyzer.py 各有一套，前者是生产链路，后者是校验器。改的时候别改错文件。", sev:"high"},
+    {t:"1mm 切片 vs 2mm 站位", b:"粗中心线用 1mm 切，最终输出站位按 2mm（STATION_STEP_MM）重采样，两个数字不同，不要混。"}
+  ],
+  rel:["B.measure","B.stl","B.qa"]
+},
+
+"B.stl":{
+  title:"B2 STL 引擎与稀疏扫描",
+  tag:"算法",
+  lead:"STL 没有精确曲面，只能三角网格切片。为了保证速度，先用 25mm 稀疏步距粗扫，再在变化剧烈处局部加密。",
+  io:{输入:["STL 三角网格"],输出:["与 B1 同构的 sections_full / 周长 / 壁厚（精度更低）"]},
+  flow:[
+    {name:"加载", body:"trimesh 读入网格，构建邻接。"},
+    {name:"稀疏切片", body:"SPARSE_STEP_MM=25.0 先粗扫，得到中心线走向的第一版。"},
+    {name:"局部加密", body:"在曲率/直径变化大的区段缩小步距重切。"},
+    {name:"截面拟合", body:"每个截面用轮廓点拟合闭合环，算周长与内轮廓（壁厚）。"}
+  ],
+  algo:["壁厚 = (外轮廓围面积 − 内轮廓围面积) 折算，或直接用截面点到中心距离差 —— 两条路径在 stl_engine 里都有，注意取的是哪个。","直线段预测量在 STL 路线被忽略。"],
+  err:["网格孔洞/自交会让截面环断开 → 周长畸大或畸小。","STL 没有真实壁厚信息，全靠内外轮廓同时存在；只有外表面的 STL 无法给壁厚。"],
+  src:[
+    {f:"backend/core/pp/tube/stl_engine.py", n:"1-724", note:"STL 切片与拟合"},
+    {f:"backend/core/pp/mesh_converter.py", n:"全文", note:"STEP ↔ 网格转换"}
+  ],
+  change:[{q:"改稀疏步距", a:"core/pp/tube/__init__.py 的 sparse_step_mm 默认值 SPARSE_STEP_MM"}],
+  pit:[{t:"STL 壁厚不可信", b:"压扁/压弯的椭圆解算依赖壁厚；用 STL 测出来的壁厚误差会直接放大到 RFM 结果。优先用 STEP。"}],
+  rel:["B.measure","B.algoA","B.wall"]
+},
+
+"B.end":{
+  title:"B3 端部处理：c1 与 v1",
+  tag:"算法",
+  lead:"管件两端有工艺余量和夹持段，必须先「舍弃」再「线性外推」回图纸长度。c1 / v1 是两套口径，直接决定后面实体化走哪条路线。",
+  io:{输入:["sections_full + 端部规则"],输出:["修正后的中心线长度与截面序列"]},
+  flow:[
+    {name:"识别端部", body:"按图纸长度/直线段探测找真正的工艺起点终点。"},
+    {name:"舍弃", body:"丢掉端部不可信的测量段（夹持、翻边、毛刺）。"},
+    {name:"线性外推", body:"用可信段末端的外径/壁厚趋势线性外推到图纸端点，保持周长连续。"}
+  ],
+  algo:["contracts.END_TREATMENTS = ('c1','v1')，DEFAULT_END_TREATMENT='c1'。","参考件 24TK_2052-2 走 v1（121 保形）；其余默认 c1。","end_treatment_for(part, key, prefs)：prefs 显式指定 c1/121 优先，否则按参考件规则。"],
+  err:["端部外推长度不够 → 实体化时端盖位置不对，体积偏差大。","两种口径的 centerline_length 不一致，会直接改变 RFM 的长度参数。"],
+  src:[
+    {f:"backend/core/pp/tube/end_treatment.py", n:"1-397", note:"舍弃 + 外推实现"},
+    {f:"backend/core/entity/contracts.py", n:"1-120", note:"END_TREATMENTS / end_treatment_for()"},
+    {f:"docs/端部舍弃与线性外推使用说明_2026-09-22.md", n:"全文", note:"业务口径说明"}
+  ],
+  change:[{q:"给某个件单独指定口径", a:"entity_out 里的 route-pref（POST /api/entity/parts/<part>/route-pref），或 contracts.py 的参考件列表"}],
+  pit:[{t:"改口径 = 改几何", b:"c1 和 v1 不只是「算法不同」，出来的长度和端部形状都不同。切换口径后，之前存的 RFM 会话结果全部作废。"}],
+  rel:["B.measure","E.route.c1","E.route.selfref","G1"]
+},
+
+"B.qa":{
+  title:"B4 形线 QA 流水线",
+  tag:"算法",
+  lead:"core/pp/profile_qa/ 是一整套「把测量结果修成人能确认的形状」的模块群：平滑、单调性、直线段、关键截面、长度修正、壁厚确认。",
+  io:{输入:["原始测量 sections"],输出:["final_profile（确认后的形线）+ analysis_quality 记录"]},
+  flow:[
+    {name:"平滑", body:"profile_smoothing.py 对中心线做平滑，isotonic.py 做单调回归（管件直径沿长度不应来回跳）。"},
+    {name:"单调校验", body:"monotonic_validator.py 检查外径序列是否单调/允许几个拐点，超标标红。"},
+    {name:"直线段识别", body:"straight_segment_detector.py 找直管段——后面工艺分区（普通抽/TP抽/Taper/直线）就靠它。"},
+    {name:"关键截面", body:"key_section.py 记录人工指定的关键截面（直径突变处），后续作为分段边界。"},
+    {name:"长度修正", body:"length_correction.py 处理「图纸长度 vs 实测长度」的差，输出 correction 参数，后面 apply_split_length_correction_to_sections 据此重映射站位。"},
+    {name:"壁厚确认", body:"wall_thickness_confirm.py 让人工确认逐站壁厚，或从 Excel 导入。"},
+    {name:"人机确认", body:"前端 PpQaPanel 里逐项确认/拒绝；后端 pp_qa.py 提供 15 个接口。只有全部确认，才允许进优化。"}
+  ],
+  algo:[
+    "isostonic（isotonic）回归保证「直径沿长度单调」这一物理约束。",
+    "长度修正的结果会以 analysis_quality.length_validation 的形式带下去，RFM 的 _init 与实体化的 qa_overlay 都会读它。",
+    "壁厚分段（B5）依赖这里识别出的 segment 边界。"
+  ],
+  err:[
+    "needs_review 截面数 > 3 或最大法向偏差 > 5° → 判定 blocked，必须人工确认。",
+    "GTAPP_QA_STRICT=1 可强制严格（不自动放行）。",
+    "measurement_review_summary 里 wall_thickness_min < 0.1×壁厚 会记为壁厚异常。"
+  ],
+  src:[
+    {f:"backend/core/pp/profile_qa/pipeline.py", n:"1-919", note:"QA 总流水线"},
+    {f:"backend/core/pp/profile_qa/length_correction.py", n:"1-672", note:"长度修正（下游 RFM/实体化都吃它）"},
+    {f:"backend/core/pp/profile_qa/monotonic_validator.py", n:"1-589", note:"单调性校验"},
+    {f:"backend/core/pp/profile_qa/straight_segment_detector.py", n:"1-314", note:"直线段识别"},
+    {f:"backend/core/pp/profile_qa/key_section.py", n:"1-333", note:"关键截面"},
+    {f:"backend/api/pp_qa.py", n:"1-386", note:"15 个 QA 接口"},
+    {f:"frontend/src/components/PpQaPanel.vue", n:"全文", note:"QA 交互面板"}
+  ],
+  change:[
+    {q:"放宽自动放行阈值", a:"backend/api/rfm.py 的 _QA_AUTO_PASS_MAX_STATIONS / _QA_AUTO_PASS_MAX_NORMAL_DEG"},
+    {q:"改长度修正口径", a:"core/pp/profile_qa/length_correction.py —— 注意它会同时影响 RFM 和实体化两处"}
+  ],
+  pit:[
+    {t:"QA 不是可选项", b:"后端在 run_optimize 里硬拦：'存在缺测或未通过校核的截面，不能用于自动工艺优化。' 想跳过只能改代码，且会让后面全部计算失去意义。", sev:"high"},
+    {t:"长度修正会重映射站位", b:"apply_split_length_correction_to_sections 会改 position 字段，所以「修完长度」和「修之前」的 sections 不是同一套坐标。"}
+  ],
+  rel:["B.measure","B.wall","B.len","C.solve","D8"]
+},
+
+"B.wall":{
+  title:"B5 壁厚分段",
+  tag:"算法",
+  lead:"把逐站壁厚按「段」组织起来，识别每段的平台值、过渡段长度，输出 T1..T4 / TL1..TL5 / TLM1..TLM4 与 D1/D3。这是工艺优化与修改后壁厚的输入。",
+  io:{输入:["逐站壁厚 + 逐站周长"],输出:["segments：D1/D3/T1..T4/TL1..TL5/TLM1..TLM4"]},
+  flow:[
+    {name:"找平台", body:"_find_duplicates 找连续 >5 个点壁厚近似常值的平台 → 段的个数 n=1/2/3/4。"},
+    {name:"找边界", body:"_find_segments_numeric 由平台边界推出 TL_sec / TL_seg / TLM_seg。"},
+    {name:"定直径", body:"D1 = max(周长)/π，D3 = min(周长)/π（design_gen._segments 里还有一层兜底）。"},
+    {name:"兜底", body:"analyze_uploaded_wall(sections) 给 fields；fields 缺 D1/D3 时用周长最大/最小补齐。"
+    }
+  ],
+  algo:[
+    "n=1：只有一段壁厚；n=2：普通抽 + 扩口；n=3：普通抽 + TP抽 + 扩口；n=4：再加 Taper。",
+    "每段的过渡长度 TLM 决定壁厚从 Ti 线性过渡到 Ti+1 的区间宽度。"
+  ],
+  err:["平台识别失败（壁厚曲线太抖）→ n 判断错 → 后续 modify_thick 分支走错。","周长表为空时 D1/D3 兜底失败。"],
+  src:[
+    {f:"backend/core/pp/wall_thickness_segments.py", n:"1-728", note:"analyze_uploaded_wall / 分段主逻辑"},
+    {f:"backend/core/pp/modify_thick.py", n:"1-100", note:"_find_duplicates / _find_segments_numeric"},
+    {f:"backend/core/entity/design_gen.py", n:"232-268", note:"_segments() 的兜底"}
+  ],
+  change:[
+    {q:"改平台判定阈值（>5 点）", a:"core/pp/modify_thick.py 的 _find_duplicates"},
+    {q:"支持 5 段以上", a:"modify_thick.py 的 n 分支（现在只有 1/2/3/4）+ wall_thickness_segments 的分段"}
+  ],
+  pit:[{t:"D1/D3 来自周长不是来自设计", b:"measurement 侧算出的 D1/D3 与设计参数里的 D1/D3 可能不等（一个是实测、一个是设计目标）。优化器用的是实测，别混。"}],
+  rel:["B.qa","C.modify","C.solve","G1"]
+},
+
+"B.len":{
+  title:"B6 长度口径 process_length",
+  tag:"契约",
+  lead:"系统里「长度」有至少 6 个来源。process_length() 是唯一的裁决函数，优先级写死，改它等于改全系统的长度。",
+  io:{输入:["results / rows / design"],输出:["一个 float：工艺中心线长度 mm"]},
+  flow:[
+    {name:"① 显式字段", body:"results.centerline_length 或 centerline_length_mm。"},
+    {name:"② QA 结果", body:"analysis_quality.centerline_length_mm。"},
+    {name:"③ 图纸校验", body:"analysis_quality.length_validation.drawing_length / final_length。"},
+    {name:"④ 形线跨度", body:"中心线长度列的 max − min。"},
+    {name:"RFM 专用", body:"rfm_process_length(results, rows, design) 先用 rows 的形线跨度，再退 process_length，最后退设计参数 LL / L。"}
+  ],
+  algo:["<b>明确规定不使用 actual_z_length</b>：那是 STEP 两端点的直线距离，形线修正后完全不代表真实长度。","docs 里对此有专门说明（端部舍弃与线性外推使用说明）。"],
+  err:["四个来源都没有 → require_process_length 抛：'缺少中心线长度（centerline_length）数据，无法进行工艺计算。请先完成形线修正。'"],
+  src:[
+    {f:"backend/core/pp/process_length.py", n:"43", note:"process_length() 优先级链"},
+    {f:"backend/core/pp/process_length.py", n:"72", note:"rfm_process_length()（RFM 专用，多一层形线跨度）"},
+    {f:"backend/core/entity/design_gen.py", n:"255", note:"build_analysis_input 里取 length"}
+  ],
+  change:[{q:"新增一个长度来源", a:"process_length.py 的优先级链里插入，注意注释里对 actual_z_length 的禁令"}],
+  pit:[{t:"同一件在不同页面显示的长度可能不同", b:"Tab1 用 process_length，RFM 用 rfm_process_length（多一层形线跨度优先），设计参数里还有 LL。三个数不一样时不要以为是 bug，先看走了哪个函数。", sev:"high"}],
+  rel:["B.qa","D1","C.db","G1"]
+},
+
+/* ------------------------------------------------ C 工艺后段：优化 */
+"C.opt":{
+  title:"C 工艺后段：参数优化",
+  tag:"算法",
+  lead:"给定「逐站壁厚 + 分段 + 长度 + 体积」，求一套抽管工艺参数（各段直径/壁厚/长度），使面积变化率与延伸率最优。核心是遗传算法 + 每条路线一个专门的 legacy 优化器。",
+  io:{输入:["analysis_input = {wall_thickness_data, segments, centerline_length, volume, L4}"],输出:["solution = {D1,D2,D3,Dn,T1..T4,TL1..TL5,TLM1..TLM4,L1..L4,Ln,LL,fitness,area_change_rate,extension_ratio}"]},
+  flow:[
+    {name:"① 推荐路线", body:"recommend_pp_method(长度, 最大径, 最小径, L4) → 10 种 pp_method 里挑一个 + 理由。"},
+    {name:"② 求解", body:"optimize_process_parameters_by_method(...) 分派到 GA 或对应 legacy 优化器。"},
+    {name:"③ 出解集", body:"多个 solution，按 fitness 降序，前端展示最优 + 全部候选。"},
+    {name:"④ 改壁厚", body:"apply_modify_thick 把解套到实测壁厚上，得到「修改后壁厚」曲线（C5）。"},
+    {name:"⑤ 落库", body:"design_save 写 pp_design.db，含 30 个参数 + 逐站周长表 + raw_payload。"}
+  ],
+  algo:[
+    "10 种 pp_method：仅TP抽 / 普通抽+TP抽 / 仅扩口 / 普通抽+扩口 / TP抽+扩口 / 普通抽+Taper / Taper+TP抽+扩口 / 普通抽+TP抽+Taper+扩口 / 加长Taper+TP抽+扩口 / 普通抽+Taper+扩口。",
+    "两种求解模式：GA（进化，默认）与 brute-force（小空间枚举兜底）。",
+    "精度控制：d_precision 小数点后直径位、t_precision 壁厚位、l_precision 长度位。"
+  ],
+  err:["缺测截面直接 400 拒绝。","segments 缺 T1..T4/D1/D3/TL4 时 legacy 优化器会崩 → pp.py 用 _build_segments_for_optimization 现场补。"],
+  src:[
+    {f:"backend/core/pp/optimization.py", n:"913", note:"optimize_process_parameters_by_method() 总入口"},
+    {f:"backend/core/pp/optimization.py", n:"1162", note:"recommend_pp_method()"},
+    {f:"backend/core/pp/optimization.py", n:"80", note:"class GeneticAlgorithm"},
+    {f:"backend/core/pp/optimization.py", n:"288", note:"run_multiple_optimizations()"},
+    {f:"backend/core/pp/legacy_opt/common.py", n:"1-88", note:"目录内 10 个 opt_*.py 的共享工具（参数取整 / 面积变化率 / 延伸率）"}
+  ],
+  change:[
+    {q:"加一种新工艺路线", a:"optimization.py:available_pp_methods() + design_db.py 的参数元数据 + legacy_opt 下加一个优化器 + 前端 Tab3 的路线下拉"},
+    {q:"改目标函数权重", a:"optimization.py 里 fitness 的构造（搜 fitness）+ Tab3 的权重面板"}
+  ],
+  pit:[{t:"legacy 优化器各自独立", b:"每条路线一个文件、一套参数命名，重复严重。改通用逻辑要改 10 个文件，别只改 optimization.py。"}],
+  rel:["C.recommend","C.solve","C.ga","C.legacy","C.modify","C.db","B.wall"]
+},
+
+"C.recommend":{
+  title:"C1 路线推荐 recommend_pp_method",
+  tag:"算法",
+  lead:"只要 4 个数字就能给出建议的抽管路线：中心线长度、最大直径、最小直径、L4（直线段长度）。前后端共用同一套规则。",
+  io:{输入:["length_mm, max_d_mm, min_d_mm, L4"],输出:["{recommended, reason, all_options[]}"]},
+  flow:[
+    {name:"算包络", body:"max_d = max(周长)/π，min_d = min(周长)/π。"},
+    {name:"算 L4", body:"_straight_length(rows) —— 直线段长度（后面工艺里叫 L4）。"},
+    {name:"查规则", body:"按长度/直径比/是否有直线段，给出路线与理由文本。"}
+  ],
+  algo:["长度口径来自 process_length（不是 actual_z_length）。","实体化的 design_gen._recommend 也调它 —— 所以「一体化流水线自动生成工艺设计」和「工艺规划页点推荐」用的是同一套规则。"],
+  err:["返回的 recommended 为空时，调用方回退『仅TP抽』（design_gen._recommend 的默认）。"],
+  src:[
+    {f:"backend/core/pp/optimization.py", n:"1162", note:"recommend_pp_method()"},
+    {f:"backend/core/entity/design_gen.py", n:"282-296", note:"_recommend() 包装 + 回退"},
+    {f:"backend/core/pp/if_bended.py", n:"1-165", note:"弯管判定（也是路线推荐的一个条件）"}
+  ],
+  change:[{q:"改推荐规则", a:"optimization.py:recommend_pp_method() 的判定树；改动会影响 Tab3 的推荐、流水线的自动建单"}],
+  pit:[{t:"规则是硬编码阈值", b:"没有配置文件，改规则要动代码，且没有回归测试保护。"}],
+  rel:["C.opt","C.db","B.len"]
+},
+
+"C.solve":{
+  title:"C2 求解入口 optimize_process_parameters_by_method",
+  tag:"算法",
+  lead:"所有求解的唯一入口。按 pp_method 分派到 GA 或对应的 legacy 暴力/进化优化器，统一返回解集。",
+  io:{输入:["analysis_input, pp_method, d_precision, t_precision, l_precision, add3, weights"],输出:["{status, solutions:[...]}"]},
+  flow:[
+    {name:"预处理", body:"_prepare_analysis_results_for_legacy 把新格式转成 legacy 优化器认识的格式。"},
+    {name:"分派", body:"_run_ga_method 或 _run_bruteforce_method。"},
+    {name:"包一层", body:"_with_blank_d0 处理 D0 为空的情况（素材外径反推）。"},
+    {name:"回算", body:"recalc_solution_by_method 用给定参数重算指标（前端改参数后即时验算）。"}
+  ],
+  algo:["analysis_input 必含 5 项：wall_thickness_data / segments / centerline_length / volume / L4。","volume 缺失时 pp.py 用 _estimate_volume_from_wt 按壁厚与周长估算。"],
+  err:["segments 缺字段 → legacy 优化器抛 KeyError（pp.py 已现场补）。","status 非 ok 时前端只显示空结果。"],
+  src:[
+    {f:"backend/core/pp/optimization.py", n:"913", note:"optimize_process_parameters_by_method()"},
+    {f:"backend/core/pp/optimization.py", n:"762", note:"_prepare_analysis_results_for_legacy()"},
+    {f:"backend/core/pp/optimization.py", n:"771", note:"_run_bruteforce_method()"},
+    {f:"backend/core/pp/optimization.py", n:"849", note:"_run_ga_method()"},
+    {f:"backend/core/pp/optimization.py", n:"984", note:"recalc_solution_by_method()"}
+  ],
+  change:[{q:"新增一种求解策略", a:"在 optimize_process_parameters_by_method 的分派处加分支 + 实现 _run_xxx_method"}],
+  pit:[{t:"两套数据格式并存", b:"新版 analysis_input 与 legacy 的 DataFrame 格式不同，_prepare_analysis_results_for_legacy 是转换层。加字段要两边都加。"}],
+  rel:["C.opt","C.ga","C.legacy"]
+},
+
+"C.ga":{
+  title:"C3 遗传算法内核",
+  tag:"算法",
+  lead:"class GeneticAlgorithm + run_multiple_optimizations 是自研 GA：种群初始化、交叉、变异、精英保留、多次重复取最优。",
+  io:{输入:["fitness_func, initialize_func, create_variant_func, population_size, generations, repetitions"],输出:["最优个体 + 收敛过程"]},
+  flow:[
+    {name:"初始化", body:"initialize_func 按参数边界随机生成 population_size 个个体。"},
+    {name:"评价", body:"fitness_func 计算适应度（面积变化率/延伸率加权）。"},
+    {name:"选择/交叉/变异", body:"tournament 选择 + 参数级交叉 + 高斯扰动变异；边界外裁剪。"},
+    {name:"精英", body:"每代保留最优个体，防止退化。"},
+    {name:"多次重复", body:"repetitions>1 时跑多轮取最优，用来跳出局部最优。"}
+  ],
+  algo:[
+    "默认 population_size=300、generations=200、repetitions=1（前端可调）。",
+    "参数是离散的（按 d/t/l_precision 取整），所以 GA 实际是整数规划。"
+  ],
+  err:["边界设错会让所有个体落在同一值 → 收敛到边界解。","repetitions=1 时结果不稳定，同一输入两次跑可能不同解。"],
+  src:[
+    {f:"backend/core/pp/optimization.py", n:"80", note:"class GeneticAlgorithm"},
+    {f:"backend/core/pp/optimization.py", n:"288", note:"run_multiple_optimizations()"},
+    {f:"backend/core/pp/legacy_opt/ga_opt.py", n:"1-356", note:"GA 与业务参数的桥接"}
+  ],
+  change:[
+    {q:"改种群/代数默认值", a:"api/pp.py:1689-1690 + Tab3 表单默认值"},
+    {q:"换选择算子/加自适应变异", a:"optimization.py:80 的 GeneticAlgorithm"}
+  ],
+  pit:[{t:"GA 无随机种子", b:"结果不可复现。做算法对比实验时必须先固定 seed，否则差异可能是随机性而不是改动带来的。"}],
+  rel:["C.opt","C.solve"]
+},
+
+"C.legacy":{
+  title:"C4 legacy 优化器族",
+  tag:"算法",
+  lead:"core/pp/legacy_opt/ 下每条工艺路线一个文件，是历史沉淀的专用求解器。它们是真正算参数的地方，GA 只是包在外面的一种搜索策略。",
+  io:{输入:["单个路线的参数空间定义"],输出:["该路线下的候选解与指标"]},
+  flow:[
+    {name:"opt_normal_tp", body:"普通抽 + TP抽（761 行，最大的一个）"},
+    {name:"opt_tp / opt_tp_kuo", body:"仅 TP抽 / TP抽 + 扩口"},
+    {name:"opt_kuo / opt_nor_kuo", body:"仅扩口 / 普通抽 + 扩口"},
+    {name:"opt_nor_taper / opt_nor_taper_kuo", body:"普通抽+Taper / 普通抽+Taper+扩口"},
+    {name:"opt_replenish / opt_tp", body:"补充方案与 TP 抽的变体"}
+  ],
+  algo:["每个文件都自带参数边界、约束（直径递减、壁厚不减等）与指标计算。","common.py 是共享工具（参数取整、面积变化率、延伸率）。"],
+  err:["各文件的参数命名不完全统一（D20 是「补充方案2的TP抽段直径」这种历史遗留）。","某个路线的约束写错会导致该路线总是返回退化解。"],
+  src:[
+    {f:"backend/core/pp/legacy_opt/common.py", n:"全文", note:"共享工具"},
+    {f:"backend/core/pp/legacy_opt/opt_normal_tp.py", n:"1-761", note:"最大最常用"},
+    {f:"backend/core/pp/legacy_opt/opt_nor_taper_kuo.py", n:"1-351", note:"三合一"},
+    {f:"backend/core/pp/legacy_opt/opt_replenish.py", n:"1-819", note:"补充方案"}
+  ],
+  change:[{q:"改某条路线的约束", a:"对应 opt_*.py 里的边界与约束函数；改完务必用同一件号跑 Tab3 对比 fitness"}],
+  pit:[{t:"重复代码严重", b:"10 个文件大量复制粘贴，且没有统一测试。修一个 bug 通常要改 5 个文件。", sev:"high"}],
+  rel:["C.opt","C.solve"]
+},
+
+"C.modify":{
+  title:"C5 修改后壁厚 apply_modify_thick",
+  tag:"算法",
+  lead:"把优化出来的解套到实测壁厚曲线上，得到「每站应该做到多少壁厚」。这是工艺与模具之间的转换层，也是唯一有明确解析公式的业务计算。",
+  io:{输入:["wall_thickness_data（逐站）+ solution + pp_method + segments"],输出:["DataFrame：中心线长度(mm) / 壁厚(mm) / 修改后壁厚(mm)"]},
+  flow:[
+    {name:"定系数", body:"按段算缩放系数：扩口段 T_kuo = thick_num[0] × D1 / D_kuo；Taper 段 thick × D3 / D2。"},
+    {name:"分段", body:"按 n=1/2/3/4 分支，把每段的目标壁厚铺到对应长度区间。"},
+    {name:"过渡", body:"过渡段（TLM）内用 _calculate_x2_values 线性插值，并在接点 i1 处落到下一段的目标值，保证连续。"},
+    {name:"输出", body:"逐站的修改后壁厚 + 对应长度，供前端画曲线与面积变化率验算。"}
+  ],
+  algo:[
+    "T_kuo = thick_num[0] × D1 / D_kuo，其中 D_kuo = Dn>0 ? Dn : D0。",
+    "Taper 段：thick × D3 / D2，其中 D2 = _taper_diameter(D2, D0)。",
+    "D0 / D1 / D3 任一为 0 → 原样返回（不做修改），这是「数据不全就静默跳过」的约定。",
+    "进料口面积不变假设：壁厚 × 直径 = 常数（这就是上面两个公式的来源）。"
+  ],
+  err:["segments 缺 TL/TLM → 过渡段宽度为 0，壁厚台阶突变。","D0/D1/D3 为 0 → 静默不修改，前端看不出异常（最坑的地方）。"],
+  src:[
+    {f:"backend/core/pp/modify_thick.py", n:"634", note:"apply_modify_thick() 对外唯一入口"},
+    {f:"backend/core/pp/modify_thick.py", n:"1-200", note:"Modify_thick / Modify_thick_pt / _find_duplicates"},
+    {f:"backend/core/entity/design_gen.py", n:"323-351", note:"_modified_wall() 包装成三元组"},
+    {f:"docs/WALL_THICKNESS_MODIFY_LOGIC.md", n:"全文", note:"壁厚修改逻辑说明"}
+  ],
+  change:[
+    {q:"改壁厚换算公式", a:"modify_thick.py 的 T_kuo / Taper 段系数"},
+    {q:"支持 5 段", a:"modify_thick.py 里按 n 分派的所有分支"}
+  ],
+  pit:[
+    {t:"静默跳过最难查", b:"D0/D1/D3 任一为 0 时直接原样返回，界面上「修改后壁厚 = 原壁厚」，看起来像公式没生效，其实是参数缺失。", sev:"high"},
+    {t:"两套入口", b:"Modify_thick（三合一方法）与 Modify_thick_pt（其余方法），分支不同；只测一条路会漏。"}
+  ],
+  rel:["C.opt","B.wall","C.db","G1"]
+},
+
+"C.db":{
+  title:"C6 工艺设计库 pp_design.db",
+  tag:"数据",
+  lead:"RFM 四模块的唯一入口数据源。一行 = 一个已敲定的工艺方案，含 30 个参数 + 逐站周长表 + 原始分析 payload。",
+  io:{输入:["design_save 写入"],输出:["get_design 读出 → RFM _init / 前端 LoadData"]},
+  flow:[
+    {name:"表结构", body:"单表 pp_design：display_name / vehicle_spec / tube_number / pp_method / source_tube_id / source_file_name / source_file_path / fitness / area_change_rate / extension_ratio / params_json / centerline_perimeter_json / raw_payload(BLOB,pickle) / created_at。"},
+    {name:"写入", body:"design_save：solution + segments2 + 用户在总参数表里的编辑值（all_data，编辑值优先）合并后落库。"},
+    {name:"读出", body:"get_design 返回 params（30 键）、tube_params_df_compatible（Parameter/Value/描述 三列）、centerline_perimeter_data、raw_payload。"},
+    {name:"消费", body:"RFM 的 LoadData 列表 → _init() 从这里取 sections、rows、design_params。"}
+  ],
+  algo:[
+    "30 个设计参数（DESIGN_PARAM_META）：D0 素材外径 / T0 素材壁厚 / L0 素材长度 / Dn 普通抽外径 / D1 扩口段大径 / D2 TP抽小径(=Taper大径) / D3 Taper小径(=直线段直径) / T1..T4 壁厚 / TL1..TL5 段长 / TLM1..TLM4 过渡长 / LL 总长 / LL1 / L1 扩口后保留长度 / L2 TP抽长 / L3 Taper长 / L4 直线段长 / Ln 普通抽长 / D20 补充方案2 / BL 弯管长 / B_D 弯管径。",
+    "build_params_dict 会把 抽管方式 / 车种规格 / 管件号 / 管件模型存放位置 一并塞进 params。",
+    "raw_payload 是 pickle，不是 JSON —— 里面存的是完整 analysis results（含 sections_full）。"
+  ],
+  err:["raw_payload 缺失 → RFM 的成型/压弯直接抛「缺少原始截面坐标」。","params_json 与 raw_payload 不同步（改了 params 没重存 payload）→ 参数与几何打架。"],
+  src:[
+    {f:"backend/core/pp/design_db.py", n:"55-89", note:"DESIGN_PARAM_META：30 个参数及中文含义"},
+    {f:"backend/core/pp/design_db.py", n:"1-435", note:"建表/写入/get_design/build_params_dict"},
+    {f:"backend/api/pp.py", n:"2786", note:"design_save()"},
+    {f:"backend/api/rfm.py", n:"508", note:"_init() 消费侧"}
+  ],
+  change:[
+    {q:"新增一个设计参数", a:"design_db.py:DESIGN_PARAM_META 加一条 + build_params_dict 传递 + 前端 LoadData/参数表显示 + 需要时在 RFM _init 里消费"},
+    {q:"想让 RFM 拿到更多字段", a:"扩展 _init() 从 design / raw_payload 里取，注意旧记录可能没有新字段，必须给默认值"}
+  ],
+  pit:[
+    {t:"params_json 只是「给人看的参数表」", b:"真正喂给几何的是 raw_payload 里的 sections_full；改 params 不会自动改几何。", sev:"high"},
+    {t:"旧记录没有新字段", b:"schema 是单表 + JSON 列，加参数不用迁移表结构，但历史行里没有该键 → 必须 try/默认值兜底。"}
+  ],
+  rel:["C.opt","D1","D0","A.rfm","G1"]
+},
+
+/* ------------------------------------------------- D 硬模成型 RFM */
+"D.rfm":{
+  title:"D 硬模成型：四个模块总览",
+  tag:"架构",
+  lead:"扩口 / 压扁 / 压弯 / 成型。本质全是「逐截面给定椭圆或实测轮廓 + 沿中心线放样」。没有成形力学、没有回弹、没有减薄。",
+  io:{输入:["pp_design 一行（sections_full + 逐站周长/壁厚 + 30 参数）"],输出:["RFM 形状（OCP TopoDS_Shape）→ 实体化 STEP"]},
+  flow:[
+    {name:"扩口 Belling", body:"芯轴：正圆回转体，半径 = 周长/2π − 壁厚；型腔：同型线外放。"},
+    {name:"压扁 Flattening", body:"截面椭圆化，保周长；沿直轴 Z 放样；过渡段用 smoothstep。"},
+    {name:"压弯 Bending", body:"只换中心线（直线 → 实测弧线），截面默认等周长圆，可选继承压扁的椭圆。"},
+    {name:"成型 Shaping", body:"直接放实测截面轮廓（outer_2d + basis_u/v），不生成规则形体。"}
+  ],
+  algo:[
+    "共用不变量：<b>椭圆周长 = 实测周长</b>。所有椭圆化都靠 ellipse_params_from_perimeter 反解长轴，而不是直接缩放。",
+    "共用坐标系：站点 s = 沿中心线的弧长(mm)，不是 Z 坐标。",
+    "共用入口：PROCESSOR_MAP = {'belling','flattening','bending','shaping'}。"
+  ],
+  err:["四模块都要求至少 2 个站位、周长 > 0、站位严格递增。","成型/压弯必须有 sections_full（原始截面），否则无法生成。"],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"257-539", note:"四个 Processor + BaseProcessor"},
+    {f:"backend/core/rfm/quality.py", n:"1-148", note:"曲面自检（接缝/薄片）"},
+    {f:"backend/api/rfm.py", n:"1-925", note:"会话与 HTTP 层"}
+  ],
+  change:[{q:"加第五个成型工序", a:"processors.py 加 XxxProcessor + PROCESSOR_MAP + api/rfm.py 的 labels/names + contracts.py MODELS + 前端 views/rfm 新页 + 路由 + 菜单"}],
+  pit:[{t:"两个「成型」概念", b:"页面上的「成型」是 ShapingProcessor（外径形腔）；但扩口的「型腔」也叫 cavity model。名字近似，代码里是两回事。"}],
+  rel:["D0","D1","D2","D3","D4","D5","D6","D7","D8","D9"]
+},
+
+"D0":{
+  title:"D0 RFM 会话与 API 层",
+  tag:"服务",
+  lead:"backend/api/rfm.py（925 行）是四模块唯一的 HTTP 入口。会话存成 JSON 文件，按 operation 区分，参数在 HTTP 层只做范围校验。",
+  io:{输入:["HTTP：init-from-design / process / generate / generate-mandrel / generate-cavity"],输出:["STEP/STL 的 base64 + mold_info + 自检结果"]},
+  flow:[
+    {name:"建会话", body:"POST /init-from-design（design_id → pp_design.db → get_full_analysis(source_tube_id)）→ _init() 装配 → 返回默认 config + default_entity_route。"},
+    {name:"存参数", body:"POST /process 只保存 config 并作废旧结果（_clear_outputs 清 *_b64 与 mold_info）。"},
+    {name:"生成", body:"POST /generate → _generate('')；扩口另有 /generate-mandrel 与 /generate-cavity。"},
+    {name:"落盘", body:"STEP/STL 写 DATA_DIR/rfm_<op>/<sid>.*，会话 JSON 写 DATA_DIR/rfm_sessions/<sid>.json。"},
+    {name:"下载", body:"GET /download?kind=&preview=，文件名由 _download_name() 生成。"}
+  ],
+  algo:[
+    "sid 格式 rfm_<uuid32>，数据目录 rfm_sessions/rfm_<op>/ 三个。",
+    "default_entity_route：shaping='c1'（参考件则 '121'），其余='pipe'。",
+    "_config() 校验区间：belling_length 0.01–1e5、wall_thickness 0.001–1000、length_allowance 0–1000、resample_step_mm 0.2–5、revolve_segments 32–256、flattening_length 0.01–1e5、transition_length 0–1e5、flattening_allowance 0–50、total_length 0.01–1e5、num_sections 2–1000、section_points 32–512、loft_axial_subdiv 1–4、ellipse_x/y 0.01–1000、mold_margin 1–500。",
+    "ellipse_x 与 ellipse_y 必须同时给或同时空。"
+  ],
+  err:[
+    "inspect_solid 判 reject 直接抛 ValueError（不进入实体化）。",
+    "实体化失败不拖垮原流程，只记 {'applied': False, 'error': ...}。",
+    "测量口径准备 /c1/prepare /v1/prepare 只允许 operation='shaping'，全局串行，超时 7200s。"
+  ],
+  src:[
+    {f:"backend/api/rfm.py", n:"508", note:"_init() 数据装配（最关键）"},
+    {f:"backend/api/rfm.py", n:"456", note:"_config() 参数范围校验"},
+    {f:"backend/api/rfm.py", n:"722", note:"_generate() 生成 + 实体化 + 落盘"},
+    {f:"backend/api/rfm.py", n:"444", note:"_sections_for_rfm() 截面来源优先级"},
+    {f:"backend/api/rfm.py", n:"409", note:"check_measurement_quality() 质量闸门"},
+    {f:"backend/api/rfm.py", n:"73", note:"_download_name() 命名规则"}
+  ],
+  change:[
+    {q:"加一个 RFM 参数", a:"_config() 加校验 + _build_processor_from_sess 加 setattr + processor 里读 + 前端表单"},
+    {q:"改默认生成路线", a:"_init() 里 default_entity_route 的判定"}
+  ],
+  pit:[
+    {t:"会话是文件不是内存", b:"多进程部署时 rfm_sessions/*.json 必须共享盘，否则 A 请求建会话、B 请求找不到。", sev:"high"},
+    {t:"process 会作废旧结果", b:"改任何参数都会清掉已生成的 b64，所以「改了参数但页面还显示旧模型」是缓存问题，不是真没重算。"}
+  ],
+  rel:["D1","D2","D3","D4","D5","D9","A.rfm"]
+},
+
+"D1":{
+  title:"D1 数据装配 _init",
+  tag:"数据",
+  lead:"四模块的「同一份输入」在这里成形：先把截面、周长表、长度三样凑齐，再算出各工序的默认参数。这是全系统数据契约的落地点。",
+  io:{
+    输入:["results（分析结果）","design（pp_design 一行，可选）","operation"],
+    输出:["sess：{centerline, sections_full, perimeter_data, design_params, pp_method, part_label, config}"]
+  },
+  flow:[
+    {name:"① 取截面", body:"sections = _sections_for_rfm(results)：优先 stp_sections_full → sections_full → measured_sections_full；若有 length_validation 修正参数，先 apply_split_length_correction_to_sections 重映射站位。"},
+    {name:"② 取周长表", body:"rows = design['centerline_perimeter_data'] 或 results['centerline_perimeter_data'] 或 results['wall_thickness_data']。"},
+    {name:"③ 兜底合成", body:"rows 缺失时用 sections 合成 {中心线长度: 累积弧长, 外径周长, 壁厚}；不足 2 行抛『缺少工艺周长数据』。"},
+    {name:"④ 校验", body:"shaping/bending 无 sections → 抛『缺少原始截面坐标，请重新读取并保存管件』。"},
+    {name:"⑤ 定长度", body:"rfm_process_length(results, rows, design)。"},
+    {name:"⑥ 给默认值", body:"按 operation 注入 belling_length / wall_thickness / flattening_length / transition_length / total_length。"
+    }
+  ],
+  algo:[
+    "默认值：belling → belling_length=min(L1 or 200, 总长)、wall_thickness=T3 or 2、source = 'constant' if T3 else 'data'。",
+    "默认值：flattening/bending → flattening_length=min(L1 or 200, 总长)、transition_length=min(150, max(0, 总长−fl))、total_length=总长。",
+    "<b>真正被装配的只有 L1、T3、LL/L 三个参数</b>；D1/Dn/T1..T4/BL/B_D 一个都不进 config。"
+  ],
+  err:[
+    "rows < 2 → 『缺少工艺周长数据』",
+    "shaping/bending 无 sections → 『缺少原始截面坐标，请重新读取并保存管件』",
+    "质量闸门 block 且不可自动放行 → 『管件测量未通过校核，存在待复核或缺失截面；请先修正读取结果』"
+  ],
+  src:[
+    {f:"backend/api/rfm.py", n:"508-566", note:"_init() 全部逻辑"},
+    {f:"backend/api/rfm.py", n:"444", note:"_sections_for_rfm()"},
+    {f:"backend/core/pp/process_length.py", n:"72", note:"rfm_process_length()"},
+    {f:"frontend/src/components/rfm/RfmShell.vue", n:"273-298", note:"前端再算一遍默认值并覆盖"}
+  ],
+  change:[
+    {q:"让 L2/L3 也进 RFM 参数", a:"_init() 的默认值处 + _config() 校验 + processor 使用 + 前端表单"},
+    {q:"改「缺周长表时的兜底」", a:"_init() 第 ③ 步的合成逻辑 —— 这是个静默兜底，改错会污染所有工序"}
+  ],
+  pit:[
+    {t:"三层默认值互相覆盖", b:"_init() 给一套 → 前端 watch 重算一套并覆盖 → processConfigs 再覆盖。排查默认值只信浏览器里提交的 payload。", sev:"high"},
+    {t:"周长表优先于设计参数", b:"rows 来自 centerline_perimeter_data 时，geometry 就按实测走，设计参数里的 D1/D3 只在缺 rows 时才起作用。"}
+  ],
+  rel:["D0","D2","D3","D4","D5","C.db","B.len","G1"]
+},
+
+"D2":{
+  title:"D2 扩口 BellingProcessor",
+  tag:"算法",
+  lead:"唯一做回转体的模块。芯轴 = 沿型线把半径取成「周长/2π − 壁厚」，再绕轴旋转；型腔 = 同型线外放一个壁厚。",
+  io:{
+    输入:["rows（逐站外径周长/壁厚）","belling_length、length_allowance、wall_thickness(_source)","revolve_segments"],
+    输出:["芯轴实体（mandrel）","型腔实体（cavity）","STEP/STL"]
+  },
+  flow:[
+    {name:"① 取型线", body:"perimeter_series(rows) → (rows, s, p)，s 为累积弧长。"},
+    {name:"② 截段", body:"grid = _grid(belling_length, resample_step_mm)：从 s=0 取到大端长度 belling_length。芯轴取 s=0 至扩口段；型腔沿用完整管件型线。"},
+    {name:"③ 算半径", body:"radii = np.interp(grid, s, p) / (2π)；再减壁厚（wall_thickness_source='constant' 用常值，'data' 用逐站插值）。"},
+    {name:"④ 延伸", body:"length_allowance 是<b>平直延伸</b>：grid 末尾补一个点，半径不变。"},
+    {name:"⑤ 旋转", body:"revolve_profile(r_[grid, grid[-1], grid[0]], r_[radii, 0, 0])：两端补半径 0 封成圆盘，绕 Z 轴 360° 旋转。"},
+    {name:"⑥ 型腔", body:"型腔 = 同一型线不做减壁厚（外表面），得到包住管件的腔体。"}
+  ],
+  algo:[
+    "芯轴半径 r(s) = P(s)/(2π) − t(s)。这是「截面为正圆」的强假设 —— 扩口段必须是圆的。",
+    "旋转体段数 revolve_segments 默认 64（范围 32–256），段数越低圆周分辨率越差。",
+    "长度余量是「平直」不是「锥形」：多出来的部分半径与末端相同。"
+  ],
+  err:[
+    "『扩口长度必须在已确认的周长数据范围内』—— belling_length 超出 s 末端",
+    "『前序型线缺少壁厚，请补齐数据或指定统一壁厚』",
+    "『前序壁厚必须为有限正数』/『指定壁厚必须为有限正数』",
+    "『未知芯轴壁厚来源』—— source 不是 data/constant",
+    "『长度余量不能为负』",
+    "『壁厚过大，芯轴半径必须大于零』—— 某站 P/(2π) ≤ t"
+  ],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"335-410", note:"BellingProcessor 全文"},
+    {f:"backend/core/common/solid_geometry.py", n:"revove_profile", note:"revolve_profile(z, r)：shapely 校验闭合/自交/面积后绕 Z 旋转"},
+    {f:"frontend/src/views/rfm/Belling.vue", n:"全文", note:"三个表单项 + 芯轴/型腔两个 Tab"}
+  ],
+  change:[
+    {q:"把芯轴改成锥形延伸", a:"processors.py:_build() 的 grid/radii 拼接处（现在是平直补点）"},
+    {q:"支持非圆扩口（椭圆扩口）", a:"要把 revolve 换成 loft —— 等于重写 _build()，且 solid_geometry 现有的 revolve_profile 用不上"},
+    {q:"改默认壁厚来源", a:"_init() 的 wall_thickness_source 判定 + Belling.vue 的默认值"}
+  ],
+  pit:[
+    {t:"芯轴是实体不是壳体", b:"revolve_profile 两端补 r=0 形成封闭实心旋转体，不是空心管。要做空心芯轴得改拼接线。", sev:"high"},
+    {t:"扩口只支持正圆", b:"P/(2π) 就是等效圆半径。如果实测截面本身是椭圆，扩口模型会「圆化」它，与实测不符。"}
+  ],
+  rel:["D.rfm","D1","D6","D9","D7"]
+},
+
+"D3":{
+  title:"D3 压扁 FlatteningProcessor",
+  tag:"算法",
+  lead:"把圆截面逐渐压成椭圆，全程保持周长不变。三个区段：压扁段（椭圆固定）、过渡段（smoothstep 渐变）、其余（原圆）。",
+  io:{
+    输入:["rows / x_length / y_length 或显式 ellipse_x/y","flattening_length、transition_length、flattening_allowance、total_length、num_sections"],
+    输出:["压扁实体 STEP（直轴，沿 Z 放样）"]
+  },
+  flow:[
+    {name:"① 分段", body:"z ≤ flattening_length → 完全压扁；flattening_length < z ≤ fl+transition → 过渡；其余 → 原圆。"},
+    {name:"② 渐变", body:"t = 0 if z≤fl else min(1,(z−fl)/tl)；t = t²(3−2t)（smoothstep，两端斜率为 0，避免折痕）。"},
+    {name:"③ 短轴", body:"short = min(a,b) − allowance/2；再 short += (P/(2π) − short) × t —— t=0 时是原圆，t=1 时是压到 allowance。"},
+    {name:"④ 反解长轴", body:"ellipse_params_from_perimeter(P, 2×short)：用 brentq 反解长轴，使椭圆周长恰好等于实测周长 P。"},
+    {name:"⑤ 方向", body:"dims.append((major,minor) if a>=b else (minor,major)) —— 保长轴方向不变。"},
+    {name:"⑥ 放样", body:"每站 ellipse_wire(center=[0,0,z], normal=[0,0,1]) → loft。"
+    }
+  ],
+  algo:[
+    "椭圆周长：4·max·E(1−(min/max)²)，E 为第二类完全椭圆积分（scipy.special.ellipe）。",
+    "反解：brentq 在 [b, P/4+tol] 上求长轴 a 使周长 = P。",
+    "短轴恰等于 P/(2π)（相对容差 max(1e-7, 1e-6·P)）时直接返回圆，跳过反解。",
+    "截面中心恒为 [0,0,z]、法向恒为 [0,0,1] → <b>压扁是直轴</b>，不跟随中心线弯曲。"
+  ],
+  err:[
+    "『压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围』",
+    "『压扁余量不能为负』",
+    "『缺少已确认的椭圆长短轴，请填写 X/Y 全轴长或重新保存含轴长的工艺数据』—— 既没显式 ellipse 也没有 x_length/y_length",
+    "『椭圆轴长与前序周长不一致（容差 0.5% 或 0.05 mm），请确认参数』—— 显式轴长的周长偏差超限"
+  ],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"411-454", note:"FlatteningProcessor 全文（section_dimensions() 是核心）"},
+    {f:"backend/core/rfm/processors.py", n:"291", note:"_axes()：显式椭圆 → rows 插值 → 抛错；再整体等比缩放"},
+    {f:"backend/core/rfm/processors.py", n:"37", note:"ellipse_params_from_perimeter() 反解"},
+    {f:"frontend/src/views/rfm/Flattening.vue", n:"全文", note:"表单 + EllipseOptions"}
+  ],
+  change:[
+    {q:"改过渡曲线（线性/余弦/贝塞尔）", a:"processors.py:419 的 section_dimensions() 里 t = t²(3−2t) 那一行"},
+    {q:"让压扁跟随中心线弯曲", a:"要把 ellipse_wire 的 center/normal 改成 transport_frames 算出来的局部坐标系 —— 这是结构性改动"},
+    {q:"改余量语义（现在是半轴减 allowance/2）", a:"section_dimensions() 的 short 计算"}
+  ],
+  pit:[
+    {t:"轴长是全轴长不是半径", b:"x_length / y_length / ellipse_x / ellipse_y 都是<b>全轴长</b>；代码里最后 /2 变半轴。前端提示文案写的也是全轴长，别当成半径填，否则压出来小一半。", sev:"high"},
+    {t:"显式椭圆会被整体缩放", b:"_axes() 会按周长偏差整体等比缩放（缩放比必须在 0.8–1.25），所以填的 x/y 不是最终值 —— 页面上显示的结果可能与输入不同。"},
+    {t:"压扁是直轴", b:"即使中心线是弯的，压扁模型也是沿 Z 直着放样。要和弯管贴合必须先压扁再压弯。"}
+  ],
+  rel:["D.rfm","D1","D4","D6","D7"]
+},
+
+"D4":{
+  title:"D4 压弯 BendingProcessor",
+  tag:"算法",
+  lead:"只改中心线：截面默认是等周长圆，路径是实测弧长。可选继承上一道压扁的椭圆截面（flattening_executed）。",
+  io:{输入:["sections_full 的 cumulative_length 或 center_line_points","可选继承压扁的 7 个参数"],输出:["压弯实体 STEP（沿实测弧线扫掠）"]},
+  flow:[
+    {name:"① 取弧", body:"优先 sections_full 的 cumulative_length；否则对 center_line_points 求 cumsum(norm(diff))。"},
+    {name:"② 校验", body:"站位必须有限且严格递增、无重复点、长度在工艺截面数据范围内。"},
+    {name:"③ 截面", body:"flattening_executed=False → 每站等周长圆 radius = interp(grid,s,p)/(2π)（双轴相同）。"},
+    {name:"④ 截面（继承）", body:"flattening_executed=True → 直接复用 FlatteningProcessor.section_dimensions()，并校验压扁模型总长与中心线一致（容差 max(0.05, 0.001×L)）。"},
+    {name:"⑤ 放样", body:"用 transport_frames 沿弧线传递法向，loft 各站截面。"}
+  ],
+  algo:[
+    "弧长优先取 sections_full 的 cumulative_length（比重新积分 center_line_points 更稳）。",
+    "继承压扁时的一致性检查：|grid[-1] − arc[-1]| > max(0.05, 0.001×arc[-1]) → 抛『压弯前的压扁模型总长与中心线不一致』。",
+    "继承的 7 个键（前端摆渡）：ellipse_x / ellipse_y / flattening_length / transition_length / flattening_allowance / total_length / num_sections。"
+  ],
+  err:[
+    "『压弯缺少有效中心线，请重新读取管件』",
+    "『中心线站位必须有限且严格递增』",
+    "『中心线存在重复点』",
+    "『中心线长度超出工艺截面数据范围』",
+    "『压弯前的压扁模型总长与中心线不一致』"
+  ],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"455-489", note:"BendingProcessor（继承 FlatteningProcessor）"},
+    {f:"backend/core/rfm/processors.py", n:"53", note:"transport_frames()：最小转动传递法向"},
+    {f:"frontend/src/views/rfm/Bending.vue", n:"全文", note:"flattening_executed 开关 + 条件表单"},
+    {f:"frontend/src/components/rfm/RfmShell.vue", n:"290-296", note:"压弯继承压扁：Object.assign 7 个键"}
+  ],
+  change:[
+    {q:"改压弯截面默认形状", a:"processors.py:460 的 generate_model() 里「等周长圆」那一段"},
+    {q:"加更多继承参数", a:"RfmShell.vue:290-296 的 keys 数组 + 后端处理器读取"},
+    {q:"不继承压扁直接压弯", a:"前端关掉 flattening_executed；注意这样截面是圆，形状与压扁后差异很大"}
+  ],
+  pit:[
+    {t:"继承靠前端不靠后端", b:"后端没有「自动取上一道压扁参数」的逻辑。绕过前端直接调 API 时，必须自己把 7 个参数传全，且 flattening_executed=true。", sev:"high"},
+    {t:"压弯不改壁厚", b:"弯管外弧减薄、内弧增厚在这套系统里完全没有建模。弯得越急，误差越大。"}
+  ],
+  rel:["D.rfm","D3","D1","D6","D7"]
+},
+
+"D5":{
+  title:"D5 成型 ShapingProcessor",
+  tag:"算法",
+  lead:"四个模块里唯一不需要操作参数的：直接把实测截面轮廓原样放样成实体。它既是「最真实」的模型，也是实体化 4 面件的基准。",
+  io:{输入:["sections_full（每站 outer_2d / inner_2d / basis_u / basis_v / position）"],输出:["成型实体 → 通常再走 c1 或 121 路线实体化"]},
+  flow:[
+    {name:"① 取截面", body:"每站必须有 outer_2d（或 inner_2d）、basis_u、basis_v、position，缺一个就抛错。"},
+    {name:"② 映射到世界坐标", body:"world = position + pts[:,0:1]×basis_u + pts[:,1:]×basis_v。"},
+    {name:"③ 对齐", body:"_align_ring_sequence：统一绕向 + 参数原点移到同一侧（不重采样，避免扰动周期插值导致内外翻转）。"},
+    {name:"④ 选环", body:"_select_rings（容差 0.01、最大间隔 10mm）递归二分，保留端点与形状变化点。"},
+    {name:"⑤ 去薄片", body:"_drop_sliver_bands（最小间隔 0.5mm）删过近环，但首环必留、末环替代邻居，保证跨图纸全长。"},
+    {name:"⑥ 放样", body:"每站 contour_wire（周期 B 样条，n=max(384, section_points)）→ loft。"}
+  ],
+  algo:[
+    "轮廓重采样 _resample_contour：去闭合点、去重合点、统一 CCW、参数起点锚在「局部 y=0 与轮廓最大 x 的交点」（稳定缝线），再按弧长均匀重采样，保留凹陷。",
+    "轮廓线用 GeomAPI_Interpolate(arr, True, 1e-7) 周期插值。",
+    "放样用 BRepOffsetAPI_ThruSections(True, True, 1e-6)——solid + ruled。"
+  ],
+  err:[
+    "『成型需要完整的原始截面轮廓，请重新读取并保存 STP 管件』",
+    "『截面缺少局部轮廓或坐标基，请重新分析 STP』"
+  ],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"490-539", note:"ShapingProcessor._measured_shape()"},
+    {f:"backend/core/rfm/processors.py", n:"102", note:"_resample_contour()"},
+    {f:"backend/core/rfm/processors.py", n:"128", note:"_ring_frames()（注释解释了旧规则为什么会翻转）"},
+    {f:"backend/core/rfm/processors.py", n:"173", note:"_align_ring_sequence()"},
+    {f:"backend/core/rfm/processors.py", n:"209", note:"_select_rings()"},
+    {f:"backend/core/rfm/processors.py", n:"233", note:"_drop_sliver_bands()"}
+  ],
+  change:[
+    {q:"改截面重采样点数", a:"processors.py:102 的 n=192 默认值 / section_points=384"},
+    {q:"改选环容差", a:"processors.py:209 的 tolerance=0.01、max_span=10.0"},
+    {q:"用内轮廓而不是外轮廓", a:"_measured_shape(inner=True) 的调用处（现在默认外轮廓）"}
+  ],
+  pit:[
+    {t:"缝线位置必须稳定", b:"_ring_frames 的注释明确记录过：旧的「局部 y=0 处最大 x」规则在椭圆上会逐站跳到长轴另一端，导致把相隔半圈的环配对、曲面折叠。改选点规则前先读那段注释。", sev:"high"},
+    {t:"不要「顺手」加一次重采样", b:"_align_ring_sequence 刻意不重采样，注释说明重采样会扰动周期插值，使 OCC 返回内外翻转、体积≈0 的壳。"},
+    {t:"成型不需要参数但仍然走 config", b:"前端 Shaping.vue 没有表单，但后端仍会注入默认 config；改默认值要去 _init() 而不是页面。"}
+  ],
+  rel:["D.rfm","D1","D6","D7","D9","E.route.c1"]
+},
+
+"D6":{
+  title:"D6 共用几何内核 solid_geometry",
+  tag:"算法",
+  lead:"四个模块共用的 5 个几何原语：椭圆线框、轮廓线框、放样、旋转、反切模具。全部是 OCP 薄封装，没有任何业务逻辑。",
+  io:{输入:["站点标量 / 2D 点列 / TopoDS_Shape"],输出:["TopoDS_Wire / TopoDS_Shape / STEP bytes"]},
+  flow:[
+    {name:"ellipse_wire", body:"center + normal + u + (a,b) → 椭圆线框；b>a 时交换并把 u 转 90°；|a−b|<1e-9 时退化成 gp_Circ 圆。"},
+    {name:"contour_wire", body:"2D 点列 → GeomAPI_Interpolate(arr, True, 1e-7) 周期插值成线框。"},
+    {name:"loft", body:"BRepOffsetAPI_ThruSections(True, True, 1e-6)：solid + ruled，把一串线框放样成实体。"},
+    {name:"revolve_profile", body:"先 shapely 校验闭合/自交/面积>1e-6/r≥0，再 BRepPrimAPI_MakeRevol 绕 Z 旋转。"},
+    {name:"cut_mold", body:"居中长方体减腔体得反切模具；margin 1–500mm；mold_auto_size=False 时尺寸须比包围盒至少大 2mm。"}
+  ],
+  algo:[
+    "所有 STEP 写出走 STEPControl_Writer；读入走 STEPControl_Reader。",
+    "体积校验：cut_mold 后 |vol − expected| > max(0.01, expected×1e-7) → 抛『反切体积校验失败』。",
+    "椭圆判定用 abs(a−b)<1e-9，不是近似 —— 近似会造成本该是圆的截面变成椭圆，放样出奇异面。"
+  ],
+  err:["轮廓不闭合/自交 → revolve_profile 抛错","放样线框数 < 2 → 空结果","反切尺寸不足包围盒 + 2mm → 抛错"],
+  src:[
+    {f:"backend/core/common/solid_geometry.py", n:"1-150", note:"五个原语全部在这里"},
+    {f:"backend/core/entity/checks.py", n:"inspect_shape", note:"几何体检（面/边/实体/自由边/体积/包围盒）"}
+  ],
+  change:[
+    {q:"换成 FreeCAD 的建模 API", a:"只需要改这一个文件（四个模块都通过它），这是分层带来的最大好处"},
+    {q:"加一个新的几何原语", a:"在这里加函数，processor 里调用；不要直接在 processor 里写 OCP"},
+    {q:"改放样的连续性", a:"loft() 的 BRepOffsetAPI_ThruSections 参数"}
+  ],
+  pit:[{t:"这里是唯一该出现 OCP 的地方（RFM 侧）", b:"如果 processor 里出现 STEPControl_Writer / BRepOffsetAPI，说明分层被破坏了。迁移到 FreeCAD 时会漏改。"}],
+  rel:["D2","D3","D4","D5","E.route.c1"]
+},
+
+"D7":{
+  title:"D7 曲面自检 quality",
+  tag:"算法",
+  lead:"专门抓「闭合、拓扑有效、但体积≈0」的隐形坏件：遍历相邻带的共享边，量两面法向夹角，接近 90° 就是折痕（放样把环配错了）。",
+  io:{输入:["TopoDS_Shape"],输出:["{status, max_seam_deg, min_face_area, ...}"]},
+  flow:[
+    {name:"① 遍历", body:"取所有边及其相邻面（边数上限 MAX_EDGES_FOR_SEAM_SWEEP=6000，超了就跳过）。"},
+    {name:"② 量角", body:"每个共享边上量两个面的法向夹角。"},
+    {name:"③ 判定", body:"SEAM_REJECT_DEG=45° 拒绝，SEAM_WARN_DEG=30° 警告；最小面面积 < SLIVER_WARN_MM2=2.0 mm² 也警告。"},
+    {name:"④ 返回", body:"status 为 ok/warn/reject，前端显示「侧面接缝最大角度 / 最小面面积」。"
+    }
+  ],
+  algo:["健康放样的相邻带夹角只有几度；折痕是近 90°。所以 30°/45° 是很宽的安全带。","这是唯一能抓出「体积积分抵消」的检查 —— 单看 faces=4 + valid=True 抓不到。"],
+  err:["status=='reject' → api/rfm.py 的 _generate 直接抛 ValueError，不进入实体化。"],
+  src:[
+    {f:"backend/core/rfm/quality.py", n:"1-148", note:"全部判据与阈值"},
+    {f:"backend/api/rfm.py", n:"722", note:"_generate() 里的调用与拒绝逻辑"}
+  ],
+  change:[{q:"放宽/收紧折痕阈值", a:"quality.py 的 SEAM_REJECT_DEG / SEAM_WARN_DEG（改前先确认不是真要放过坏件）"}],
+  pit:[{t:"超 6000 边直接跳过检查", b:"模型分得很细时会静默不做接缝扫描，此时即使有折痕也报 ok。"}],
+  rel:["D.rfm","D5","D6","E.checks"]
+},
+
+"D8":{
+  title:"D8 QA 覆盖层 qa_overlay",
+  tag:"数据",
+  lead:"把 tube_analysis 里「人工确认过的形线」覆盖到测量缓存上。这是保证 RFM 用的几何与操作员在 QA 面板里确认的几何一致的关键环节。",
+  io:{输入:["payload（含 final_profile / working_profile / corrected_profile / raw_profile）","measurements（sections）"],输出:["改写后的 sections：外轮廓等比缩放 + 壁厚逐站插值 + 站位重映射"]},
+  flow:[
+    {name:"① 找 QA", body:"find_qa_payload(part) 按件号查最近一条含 QA 形线的记录，返回 payload + meta。"},
+    {name:"② 转行", body:"records_from_sections 生成同形的 rows → working_to_wall_thickness_records(bundle, rows) 得 QA 逐站周长。"},
+    {name:"③ 长度修正", body:"correction_args_from_validation(bundle['length_validation']) → apply_split_length_correction_to_sections 重映射站位。"},
+    {name:"④ 缩放", body:"_rescale_sections：factor = target/current，outer_2d 与 outline_3d 绕质心等比缩放；内轮廓按<b>周长差不变</b>改写（inner_target = target − (current − inner_current)）。"},
+    {name:"⑤ 壁厚", body:"_overlay_wall_thickness 用 QA 的 wall_thickness_data 逐站 np.interp 覆盖。"},
+    {name:"⑥ 记录", body:"写 analysis_quality.qa_overlay：sections_before/after、scaled_stations、max_perimeter_change、length_correction、length_validation_status。"
+    }
+  ],
+  algo:[
+    "开关：环境变量 GTAPP_ENTITY_QA_OVERLAY（默认开，=0/false/off 关闭）。",
+    "上限 _MAX_OVERLAY_STATIONS=20000、噪声阈值 _PERIMETER_NOISE=1e-4。",
+    "缩放是「等比」不是「按轴分别缩放」——保持截面形状，只改大小。"
+  ],
+  err:["payload 四个形线字段全空 → 返回 None，不做覆盖（静默）。","applied=False 时原样返回，只在 info 里记原因。"],
+  src:[
+    {f:"backend/core/entity/qa_overlay.py", n:"53", note:"qa_bundle_of()"},
+    {f:"backend/core/entity/qa_overlay.py", n:"83", note:"find_qa_payload()"},
+    {f:"backend/core/entity/qa_overlay.py", n:"343", note:"apply() 七步"},
+    {f:"backend/core/entity/qa_overlay.py", n:"458", note:"apply_to_cache()"}
+  ],
+  change:[
+    {q:"关掉 QA 覆盖（对比实验）", a:"环境变量 GTAPP_ENTITY_QA_OVERLAY=0"},
+    {q:"改内轮廓的处理", a:"apply() 第 ④ 步的 inner_target 公式"}
+  ],
+  pit:[
+    {t:"RFM 侧和实体化侧都吃 QA", b:"RFM 的 _init 用 length_validation 重映射站位，实体化的 export_models 用 qa_overlay 覆盖周长/壁厚。两边口径不一致时，同一件在 RFM 和流水线里形状会不同。", sev:"high"},
+    {t:"内轮廓不是等比缩放", b:"外轮廓等比缩放，内轮廓按周长差不变改写 —— 所以壁厚会随之变化，这是有意的（保壁厚物理合理）。"}
+  ],
+  rel:["B.qa","D1","E.adapter","D7"]
+},
+
+"D9":{
+  title:"D9 实体化桥 rfm_bridge",
+  tag:"算法",
+  lead:"RFM 形状 → 4 面 1 实体 STEP 的转接层。按 operation 决定模型名/目录，按 entity_route 决定走 pipe / c1 / 121，失败自动降级。",
+  io:{输入:["shape（TopoDS_Shape）+ operation + sections + kind + entity_route"],输出:["{route, faces, solids, free_edges, parting_edges, valid, volume_before/after, fallback, problems, seconds} + STEP 路径"]},
+  flow:[
+    {name:"① 定模型名", body:"MODEL_BY_OP = {shaping:成型_外径形腔, belling:扩口腔体, flattening:压扁模型, bending:压弯模型}；belling 且 kind in ('','mandrel') → 扩口_扩口芯轴。"},
+    {name:"② 定路线", body:"显式 121 → _build_selfref；显式 c1 → shaping 用会话 sections，否则从 STEP 提取；默认按 contracts.default_route(key)。"},
+    {name:"③ 执行", body:"pipe → FreeCADCmd 子进程跑 pipe_route；c1 → c1 路线；121 → selfref。"},
+    {name:"④ 降级", body:"121→pipe；c1→pipe→selfref；pipe→selfref。"},
+    {name:"⑤ 回填", body:"返回 info，供 api/rfm.py 拼「路线 X；N 面 / N 实体 / 分型边 N 条 / 体积」。"
+    }
+  ],
+  algo:[
+    "工作目录 settings.OUT_ROOT/_scratch/rfm_bridge/<uuid10>，结束 rmtree 清理。",
+    "分型方向：先 sections_from_step + _direction_from_rules 解析，失败退回截面自带对称轴。",
+    "实体化失败只记 {'applied': False, 'error': ...}，不拖垮 RFM 原始生成。"
+  ],
+  err:["所有路线都失败 → fallback 链走完仍失败，返回 applied=False + error。","pipe 子进程超时/端口占用 → 自动降级。"],
+  src:[
+    {f:"backend/core/entity/rfm_bridge.py", n:"36", note:"model_key() 模型命名"},
+    {f:"backend/core/entity/rfm_bridge.py", n:"184", note:"convert_shape() 路线分派与降级"},
+    {f:"backend/core/entity/contracts.py", n:"1-277", note:"MODELS / DEFAULT_ROUTE_BY_KEY / ModelSpec.out_path"}
+  ],
+  change:[
+    {q:"让某类模型默认走 121", a:"contracts.py:DEFAULT_ROUTE_BY_KEY"},
+    {q:"改降级顺序", a:"rfm_bridge.py:184 的 fallback 链"}
+  ],
+  pit:[{t:"型号名一旦改了，历史目录全对不上", b:"模型 key 同时是文件名与目录名（<out>/10_c1|20_pipe/<key>__<route>.step）。改 key 等于断掉所有历史产物。"}],
+  rel:["D.rfm","D0","E.route.c1","E.route.selfref","E.route.pipe","E.contracts"]
+},
+
+/* ------------------------------------------------- E 实体化流水线 */
+"E.pipe":{
+  title:"E 实体化流水线",
+  tag:"架构",
+  lead:"把 RFM 形状变成「4 面、1 实体、0 自由边、2 条分型边、valid」的闭合件。三条路线：pipe（重蒙皮）、c1（外推）、121（保形）。",
+  io:{输入:["00_models/<slug>.stp 中间形状 + 截面"],输出:["<part>/{10_c1,20_pipe}/<key>__<route>.step + report"]},
+  flow:[
+    {name:"orchestrator", body:"build_plan → build_specs（件 × 模型 × 路线）→ run_part → _execute_route。"},
+    {name:"测量", body:"giant_adapter.measure：缓存命中直接读；另一口径已有缓存则只重算端部（derive_analysis）。"},
+    {name:"建模", body:"export_models：逐模型独立 try/except，先套 QA 覆盖层，再按路线实体化。"},
+    {name:"体检", body:"checks.inspect_shape：faces/solids/free_edges/parting_edges/valid/volume/bbox。"},
+    {name:"报告", body:"report.write_part_report → report.json + report.md；全局 write_summary → _report/summary.md。"}
+  ],
+  algo:[
+    "路线规范值：faces==4、solids==1、free_edges==0、分型边==2、valid==True。",
+    "体积校验：写 STEP 后回读，容差 max(0.01, |v|×1e-6)。",
+    "件的产物目录：00_models / 10_c1 / 20_pipe / logs。"
+  ],
+  err:["单个模型失败只记 status=skipped，不中断其它模型。","整件失败才会让 run_part 返回 error。"],
+  src:[
+    {f:"backend/core/entity/orchestrator.py", n:"302", note:"build_plan()"},
+    {f:"backend/core/entity/orchestrator.py", n:"931", note:"run_part()"},
+    {f:"backend/core/entity/giant_adapter.py", n:"332", note:"measure()"},
+    {f:"backend/core/entity/giant_adapter.py", n:"646", note:"export_models()"},
+    {f:"backend/core/entity/checks.py", n:"inspect_shape", note:"几何体检"},
+    {f:"backend/core/entity/report.py", n:"1-1243", note:"报告生成"}
+  ],
+  change:[
+    {q:"新增一条实体化路线", a:"core/entity/routes/ 加模块 + contracts.ROUTES + orchestrator.route_module_for + 前端 route-pref 选项"},
+    {q:"改规范值（比如允许 6 面）", a:"checks.py:conformance_issues() + 前端显示 + report 的判定"}
+  ],
+  pit:[{t:"三条路线产物目录不同", b:"c1 进 10_c1、pipe 进 20_pipe、121 走 selfref 但命名规则可能不同 —— 找文件先看 route 再找目录。"}],
+  rel:["E.contracts","E.adapter","E.route.c1","E.route.selfref","E.route.pipe","E.dir","E.checks","E.report","E.prepare","D9"]
+},
+
+"E.contracts":{
+  title:"E1 数据契约 contracts",
+  tag:"契约",
+  lead:"全系统的「名词表」：路线、端部口径、五类模型、默认路线、输出路径、RouteResult 字段。改任何命名先改这里。",
+  io:{输入:["—"],输出:["常量 + 数据类"]},
+  flow:[
+    {name:"ROUTES", body:"('c1','pipe') —— 注意 121 不在 ROUTES 里，它是 end_treatment 的 v1 口径 + selfref 路线的组合。"},
+    {name:"MODELS", body:"五项 ModelDef：成型_外径形腔(shaping/outer/measured_outer)、扩口_扩口腔体(belling/solid)、扩口_扩口芯轴(belling/solid)、压扁_压扁模型、压弯_压弯模型。"},
+    {name:"DEFAULT_ROUTE_BY_KEY", body:"成型_外径形腔 → c1；其余 → pipe。"},
+    {name:"ModelSpec.out_path", body:"<out>/<sub>/<key>__<route>.step，sub = c1:'10_c1' / pipe:'20_pipe'。"},
+    {name:"RouteResult", body:"part/key/route/status/step/stl/volume_mm3/ref_volume_mm3/volume_error_pct/faces/edges/solids/free_edges/parting_edges/valid/bbox/bbox_dev_mm/direction/rule/sections_used/attempts/seconds/logs/error/problems。"}
+  ],
+  algo:["end_treatment_for(part,key,prefs)：prefs 显式 121→v1、c1→c1，否则参考件走 v1、其余 c1。","REFERENCE_PARTS=('24TK_2052-2',)、REFERENCE_MODELS=('成型_外径形腔',)。","MOLD_MARKER='反切模具' —— 反切模具已下线，这个常量只用于过滤历史目录。"],
+  err:["status 枚举：ok / error / skipped / cached / failed / stopped。"],
+  src:[
+    {f:"backend/core/entity/contracts.py", n:"1-277", note:"全部常量与数据类"},
+    {f:"backend/tests/entity/test_contracts.py", n:"24-27", note:"五类模型键的断言（改契约先改这里）"}
+  ],
+  change:[
+    {q:"加一类模型", a:"这里加 ModelDef + MODEL_BY_OP(rfm_bridge) + DEFAULT_ROUTE_BY_KEY + 前端命名 + 报告表格"}
+  ],
+  pit:[{t:"121 不是一条 route", b:"容易误解。121 = end_treatment 'v1' + selfref 路线。代码里看 route 只有 c1/pipe，121 通过 prefs/口径表达。"}],
+  rel:["E.pipe","D9","E.route.selfref","B.end"]
+},
+
+"E.adapter":{
+  title:"E2 测量与导出适配 giant_adapter",
+  tag:"算法",
+  lead:"流水线的数据入口：读/建测量缓存，把 sections 转成 RFM 需要的 rows，给四个工序定默认参数，再逐模型导出。",
+  io:{输入:["STEP 路径 或 已有缓存"],输出:["Measured（sections/rows/length）+ 各模型 STEP"]},
+  flow:[
+    {name:"measure()", body:"缓存命中直接 _read_cache（二进制一次读入 + 解析期关 GC）；另一口径已有缓存则 derive_analysis 只重算端部（10-20s vs 15-58min）。"},
+    {name:"build_rows()", body:"sections → {中心线长度(mm), 外径周长(mm), 壁厚(mm), measurement_status, x_length, y_length, x,y,z}。"},
+    {name:"perimeter_matched_axes()", body:"保轴比 ratio=max/min，brentq 反解半轴 b 使椭圆周长=P，写回全轴 2a/2b。"},
+    {name:"make_processor()", body:"按工序给默认参数（belling：belling_length=min(200,L)、wall_thickness=2.0；flattening/bending：flattening_length=min(200,L)、transition=min(150,L-fl)、num_sections=200，bending 再覆盖 152）。"},
+    {name:"export_models()", body:"先套 QA 覆盖层 → 逐模型独立 try/except → 压扁遇「轴长」ValueError 退到 perimeter_matched_axes 并记 axis_source。"}
+  ],
+  algo:[
+    "x_length / y_length 来自 principal_extents_2d（主轴长×宽）—— 这是压扁/压弯椭圆轴长的真实来源。",
+    "SPARSE_STEP_MM=25.0、DEFAULT_ALGORITHM='A'。",
+    "写 STEP 后回读校验体积，容差 max(0.01, |v|×1e-6)。"
+  ],
+  err:["缓存损坏 → 重新 measure。","压扁缺轴长 → 自动用 perimeter_matched_axes 兜底（axis_source='perimeter_matched_ellipse'）。"],
+  src:[
+    {f:"backend/core/entity/giant_adapter.py", n:"332", note:"measure()"},
+    {f:"backend/core/entity/giant_adapter.py", n:"493", note:"build_rows()"},
+    {f:"backend/core/entity/giant_adapter.py", n:"515", note:"perimeter_matched_axes()"},
+    {f:"backend/core/entity/giant_adapter.py", n:"547", note:"make_processor() 各工序默认值"},
+    {f:"backend/core/entity/giant_adapter.py", n:"646", note:"export_models()"}
+  ],
+  change:[
+    {q:"改流水线的默认工序参数", a:"make_processor()（注意与 api/rfm.py:_init() 的默认值是两套）"},
+    {q:"改缓存读取性能", a:"_read_cache 的二进制读入与 gc 关闭"}
+  ],
+  pit:[{t:"两套默认参数", b:"流水线用 make_processor()，RFM 页面用 api/rfm.py:_init()。同一工序两边默认值不同（比如 wall_thickness），对比结果时必须确认走的哪条。", sev:"high"}],
+  rel:["E.pipe","D1","D8","B.measure"]
+},
+
+"E.route.c1":{
+  title:"E3 路线 c1（外推）",
+  tag:"算法",
+  lead:"主流路线。把截面按 2mm 站位重采样、两端外推、再拟合成 4 面 1 实体。成型模型的默认路线就是它。",
+  io:{输入:["sections_full"],输出:["1 Solid / 4 Faces / 2 分型边 / 0 自由边"]},
+  flow:[
+    {name:"① 重采样", body:"2mm 站位重采样，>0.1mm 去重，中心跳变 ≥0.5mm 才算新站。"},
+    {name:"② 端部", body:"giant_ends.smooth_extrapolated_ends，keep_all_extrapolated=False（只保留必要的外推段）。"},
+    {name:"③ 预处理", body:"prepare_sections(half_samples=65) —— 每站取半个轮廓的 65 个采样点。"},
+    {name:"④ 装配", body:"assemble.build_from_closed_sections → 1 Solid / 4 faces / 2 分型边 / 0 自由边。"},
+    {name:"⑤ 分型缝", body:"缝落在「方向 ±a 极点」；手动 direction 优先，auto 时规则方向与实测帧冲突则回落实测帧。"
+    }
+  ],
+  algo:[
+    "HALF_SAMPLES=65、STATION_STEP_MM=2.0。",
+    "分型缝落在 a 轴极点（即分型方向的垂直方向），这样两个侧面各占一半，避免缝落在薄壁处。",
+    "「与流水线同一条路线」——RFM 页面选 c1 就是调这里的逻辑。"
+  ],
+  err:["截面数 < 2 → 失败。","分型方向与截面主方向冲突 → 回落实测帧（保 1mm³ 级金标准）。"],
+  src:[
+    {f:"backend/core/entity/routes/c1.py", n:"1-955", note:"c1 路线全程"},
+    {f:"backend/core/entity/vendor/pipe_smoother/assemble.py", n:"1-324", note:"build_from_closed_sections"},
+    {f:"backend/core/entity/vendor/pipe_smoother/giant_ends.py", n:"1-125", note:"端部外推"},
+    {f:"backend/core/entity/vendor/pipe_smoother/giant_sections.py", n:"1-200", note:"站位重采样"}
+  ],
+  change:[
+    {q:"改站位间距 2mm", a:"c1.py / giant_sections.py；同时会影响体积与面数"},
+    {q:"改半样本数 65", a:"prepare_sections(half_samples=...)；点数少会掉圆度，多会慢"}
+  ],
+  pit:[{t:"c1 与 121 不等价", b:"c1 是「外推 + 重采样拟合」，121 是「取参考件的截面形状保形」。同一件走两条路线的体积可能差 1% 以上，这是正常的，不是 bug。"}],
+  rel:["E.pipe","D5","B.end","E.route.selfref"]
+},
+
+"E.route.selfref":{
+  title:"E4 路线 121 / selfref（保形）",
+  tag:"算法",
+  lead:"不重新拟合形状，而是读已有的闭合平面截面环，投影出分型方向，用全周周期 B 样条拟合并切两条分型缝。用于「必须和参考件形状一致」的场合。",
+  io:{输入:["一个已存在的 STEP（<out>/00_models/<slug>.stp 或参考件）"],输出:["1 Solid 4 面 STEP"]},
+  flow:[
+    {name:"① 读环", body:"sections_from_step：读 STEP 的闭合平面截面环。"},
+    {name:"② 定方向", body:"投影到方向向量得 a 轴，用 vendor/pipe_smoother 的方向规则。"},
+    {name:"③ 拟合", body:"assemble.build_from_closed_sections 拟全周周期 B 样条。"},
+    {name:"④ 切缝", body:"两条分型缝切成 2 个侧面 + 2 个端盖 = 4 面。"}
+  ],
+  algo:["DEFAULT_MAX_SECTIONS=160、DEFAULT_HALF_SAMPLES=65、MIN_AXIS_PROJECTION=0.15、PARTING_LENGTH_RATIO=0.2、PARTING_SPAN_RATIO=0.5。","这是「121 保形」的实现 —— 名字里的 121 是业务编号，代码里的 route 仍是 selfref。"],
+  err:["STEP 里没有闭合平面截面环 → 失败。","截面数超 160 → 降采样（会损失细节）。"],
+  src:[
+    {f:"backend/core/entity/routes/selfref.py", n:"1-719", note:"sections_from_step / build_from_step"},
+    {f:"backend/core/entity/vendor/pipe_smoother/assemble.py", n:"1-324", note:"共用装配"}
+  ],
+  change:[{q:"改保形精度", a:"selfref.py 的 DEFAULT_MAX_SECTIONS / DEFAULT_HALF_SAMPLES"}],
+  pit:[{t:"依赖中间 STEP", b:"selfref 读的是 00_models 里的中间形状。中间形状没生成或命名变了，路线直接失败。"}],
+  rel:["E.pipe","D9","E.route.c1","B.end"]
+},
+
+"E.route.pipe":{
+  title:"E5 路线 pipe（重蒙皮）",
+  tag:"算法",
+  lead:"把模型交给 FreeCADCmd 子进程重新蒙皮。三条路线里最「重」的一条，也是扩口/压扁/压弯的默认路线。",
+  io:{输入:["shape + 分型方向"],输出:["4 面 STEP"]},
+  flow:[
+    {name:"① 主进程", body:"先算分型方向（directions.py）。"},
+    {name:"② 子进程", body:"FreeCADCmd 跑 PipeSolidBridge.solidify.process_file(input, output_dir, options)。"},
+    {name:"③ 校验", body:"_EXPECT_FACES=4、_EXPECT_PARTING_EDGES=2。"},
+    {name:"④ 降级", body:"18766 被占 → 自动降级 headless；方向模块不可用 → direction='auto'。"}
+  ],
+  algo:["PIPE_OPTIONS 默认：direction=auto、half_points=96、max_sections=auto、export_stl=False、open_in_freecad=False。","子进程通信走 BRIDGE_PORT=18766。"],
+  err:["FreeCADCmd 不在 PATH → 整条 pipe 路线失败，自动降级到 selfref。","子进程超时（默认较长）→ 失败。"],
+  src:[
+    {f:"backend/core/entity/routes/pipe.py", n:"1-381", note:"pipe 路线与子进程编排"},
+    {f:"backend/core/entity/vendor/pss/bridge_client.py", n:"全文", note:"与 FreeCAD 桥通信"},
+    {f:"backend/core/entity/vendor/pss/freecad_runner.py", n:"全文", note:"FreeCADCmd 调用"},
+    {f:"backend/core/entity/vendor/pss/headless.py", n:"1-169", note:"无 GUI 降级"}
+  ],
+  change:[
+    {q:"改蒙皮采样点数", a:"PIPE_OPTIONS 的 half_points（默认 96）"},
+    {q:"不装 FreeCAD 也能跑", a:"把默认路线改成 c1；pipe 只在显式指定时用"}
+  ],
+  pit:[{t:"外部依赖 FreeCAD", b:"pipe 路线依赖 FreeCADCmd。打包发行版里如果没带 FreeCAD，pipe 会全线降级 —— 表现是「所有模型都走了 selfref」，但界面上可能只显示 fallback。"}],
+  rel:["E.pipe","E.dir","E.route.selfref"]
+},
+
+"E.dir":{
+  title:"E6 分型方向 directions",
+  tag:"算法",
+  lead:"决定 4 面件的分型缝落在哪。规则是「按模型类型各用一套评分」，不是通用算法。",
+  io:{输入:["点云/截面"],输出:["direction 向量 + rule 标签（symmetry/major_axis/bend_plane/fixed）"]},
+  flow:[
+    {name:"shaping", body:"对称性评分取最小（镜面反射点到原云最近距离均值 ÷ 点云尺度）；差 <1e-4 并列按 Z>Y>X；最佳分 > 0.02×尺度 报错。"},
+    {name:"belling", body:"对称性评分取最小，并列时优先 Y。"},
+    {name:"flattening", body:"逐截面 PCA 长轴 —— 压扁件的分型面沿长轴。"},
+    {name:"bending", body:"质心点集 PCA 最小主成分 n（弯管的分型面在弯曲平面内）；退化时才用平面内候选并带 warning。"}
+  ],
+  algo:["SYMMETRY_TOL=0.02、TIE_TOL=1e-4、DEFAULT_SAMPLES=96、MAX_CLOUD_SECTIONS=12、MIN_PROJECTION=0.15。","评分是无量纲的（除以点云尺度），所以不同尺寸的件可以用同一阈值。"],
+  err:["shaping 的最佳对称分 > 0.02×尺度 → 报错（找不到对称面）。","方向模块整体不可用 → 降级 direction='auto'。"],
+  src:[
+    {f:"backend/core/entity/directions.py", n:"1-734", note:"四类模型的评分与决策"},
+    {f:"backend/core/entity/route_prefs.py", n:"1-231", note:"人工指定方向的偏好存储"}
+  ],
+  change:[{q:"给某类模型固定分型方向", a:"route_prefs.py 存人工方向（POST /api/entity/parts/<part>/route-pref），优先级高于自动"}],
+  pit:[{t:"四套规则不通用", b:"给新模型加路线时，必须在 directions.py 里为它加一条规则，否则会走默认分支得到奇怪的分型缝。"}],
+  rel:["E.route.pipe","E.route.c1","E.route.selfref","E.pipe"]
+},
+
+"E.checks":{
+  title:"E7 几何体检 checks",
+  tag:"算法",
+  lead:"只测量、不判断：把面/边/实体/自由边/体积/包围盒/平面端盖量出来填进 RouteResult。判不判断由调用方决定。",
+  io:{输入:["TopoDS_Shape 或 STEP 路径"],输出:["CheckRecord（faces/edges/solids/free_edges/valid/volume/bbox/parting_edges/planar_caps）"]},
+  flow:[
+    {name:"inspect_shape", body:"遍历拓扑，量 faces/edges/solids/free_edges/valid/volume/bbox，分型边按长度阈值 = 0.6×包围盒对角线识别。"},
+    {name:"inspect_step", body:"STEPControl_Reader 读入后转 inspect_shape，附带 bytes / read_seconds / seconds。"},
+    {name:"merge_check", body:"把 CheckRecord 填进 RouteResult，并算 volume_error_pct / bbox_dev_mm。<b>只记录，不回写 status/error/problems</b>。"},
+    {name:"summarize", body:"按「件 × 类 × 路线」汇总 ok/error/skipped 与最大偏差。"}
+  ],
+  algo:[
+    "规范值：faces==4、solids==1、free_edges==0、分型边==2、valid==True。",
+    "edges 是 TopExp_Explorer 口径（共享边每个面各计一次，4 面规范里 edges==12 但 unique_edges==6）。",
+    "extra 里有 planar_caps / bbox_diagonal_mm / parting_threshold_mm / shared_edges / unique_edges / errors。"
+  ],
+  err:["单个指标量测失败只记 extra['errors']，不让整件体检崩。","STEP 读不进来时 inspect_step 抛 RuntimeError（要「绝不抛」请用 safe_inspect_step）。"],
+  src:[
+    {f:"backend/core/entity/checks.py", n:"1-661", note:"inspect_shape / inspect_step / merge_check / summarize"},
+    {f:"backend/tests/entity/test_contracts.py", n:"全文", note:"契约回归测试（同目录还有 test_checks/test_directions/test_route_golden）"}
+  ],
+  change:[
+    {q:"加一个体检指标", a:"CheckRecord.extra 里塞（推荐的兼容做法），不要直接加 dataclass 字段"},
+    {q:"改分型边识别阈值", a:"0.6×包围盒对角线那个常量"}
+  ],
+  pit:[{t:"edges 数会吓人", b:"4 面规范下 edges 显示 12（共享边重复计数），unique_edges 才是 6。看报告时别把 12 当异常。"}],
+  rel:["E.pipe","E.report","D7"]
+},
+
+"E.report":{
+  title:"E8 报告与工艺摘要",
+  tag:"服务",
+  lead:"两件事：件级/全局的体检报告（report.py），和只读数据拼出来的工艺摘要（process_summary.py，前端也能直接读）。",
+  io:{输入:["PartReport / RouteResult 列表"],输出:["report.json + report.md；_report/summary.json + summary.md；工艺摘要 dict"]},
+  flow:[
+    {name:"write_part_report", body:"<out_dir>/report.json + report.md：标题/生成时间/件号/端部口径/环境 → 每类模型一张表（路线|状态|体积|参考体积|偏差%|面数|边数|自由边|分型边|valid|方向|耗时）→ 合规与问题。"},
+    {name:"write_summary", body:"<out_root>/_report/summary.json + summary.md：环境 → 每条路线一张「件 × 5 类」状态矩阵 → 合计 → 逐件概览 → 体积偏差 → 合规与问题 → 错误清单。"},
+    {name:"build_process_summary", body:"只读测量缓存 + pp_design 记录 + 路线推荐，纯标准库，<b>绝不抛异常</b>；壁厚按相邻变化 >5% 切段，最多 40 段。"},
+    {name:"attach_summary", body:"把工艺摘要挂进报告。"}
+  ],
+  algo:["report.py 的 write_part_report 容忍参数顺序颠倒（(report,out_dir) 与 (part_dir,report) 都行）——历史原因，别「修正」它。","process_summary 抽管通道只从设计参数读，读不到就跳过，<b>不补造数值</b>。"],
+  err:["数据缺失时字段为 None/[] 并带 error 文本，不抛异常。"],
+  src:[
+    {f:"backend/core/entity/report.py", n:"1-1243", note:"报告生成"},
+    {f:"backend/core/entity/process_summary.py", n:"1-867", note:"工艺摘要内核"},
+    {f:"backend/core/entity/report.py", n:"summary_markdown", note:"Markdown 统一渲染（process_summary 复用）"}
+  ],
+  change:[
+    {q:"给报告加一列", a:"report.py 的表格列定义 + checks.CheckRecord 的字段来源"},
+    {q:"让工艺摘要显示更多段", a:"process_summary.py 的 40 段上限"}
+  ],
+  pit:[{t:"工艺摘要绝不抛异常是有意的", b:"外层 try/except 兜住一切，所以里面出错你只会看到 error 字段，不会有堆栈。排查要靠日志。"}],
+  rel:["E.checks","E.pipe","C.db"]
+},
+
+"E.prepare":{
+  title:"E9 prepare 子进程（可停止的测量+导出）",
+  tag:"服务",
+  lead:"把「测量 + 导出模型」整段放进子进程，目的是让它能被停止。原因是 OCP 调用不可中断且非线程安全。",
+  io:{输入:["part / step / end_treatment / models"],输出:["{models:{key:step_path}, measured_path, seconds, cached}"]},
+  flow:[
+    {name:"① 写 job", body:"<out_root>/_scratch/prepare_jobs/job_<uuid>.json。"},
+    {name:"② 起进程", body:"Popen([python, -m core.entity.prepare_worker, job])，cwd=<repo>/backend，PYTHONPATH 指向 backend。"},
+    {name:"③ 注册", body:"proc_control 注册（label='prepare:<part>'），读线程把 stdout 搬进 log。"},
+    {name:"④ 轮询", body:"主循环每 0.2s 查 stop_event / 超时。"},
+    {name:"⑤ 停止", body:"terminate_tree(pid)（Windows: taskkill /T /F）—— 这是「停止停不了」问题的核心修法。"},
+    {name:"⑥ 结果", body:"退出码非 0 或 result json 缺失 → PrepareFailed（附最后 20 行输出）。"}
+  ],
+  algo:["POLL_INTERVAL=0.2s、TAIL_LINES=20、默认 timeout=7200s。","PrepareCancelled / PrepareFailed 两个异常类区分「用户停」与「真失败」。"],
+  err:["杀进程树失败 → 进程残留，下次启动会撞端口/文件锁。","result json 缺失但退出码 0 → 也判失败（防静默成功）。"],
+  src:[
+    {f:"backend/core/entity/prepare_proc.py", n:"1-383", note:"run_prepare 编排"},
+    {f:"backend/core/entity/prepare_worker.py", n:"1-176", note:"子进程入口"},
+    {f:"backend/core/entity/proc_control.py", n:"1-216", note:"进程树管理与 terminate_tree"},
+    {f:"docs/一体化流水线改造方案_2026-11-06.md", n:"§4.5", note:"设计理由"}
+  ],
+  change:[{q:"加一种可停止的长任务", a:"仿 prepare_proc：写 job json + Popen + proc_control 注册 + 0.2s 轮询"}],
+  pit:[{t:"OCP 非线程安全", b:"不能在主进程用线程跑 OCP；必须子进程。这是硬约束，不是性能选择。", sev:"high"}],
+  rel:["E.pipe","A.entity"]
+},
+
+/* --------------------------------------------- F 传统模具设计模块 */
+"F.mold":{
+  title:"F 传统模具设计（普通抽/TP抽/Taper）",
+  tag:"架构",
+  lead:"另一条相对独立的业务线：按已定的工艺参数，算出一整套模具的尺寸（芯轴、模腔、垫块、退料模…），导 Excel/ZIP。与硬模成型/RFM 无数据交换。",
+  io:{输入:["管件参数表（D/T/L）+ 机台型号 + 模具清单"],输出:["各模具参数表 → 存库 → 导出 ZIP"]},
+  flow:[
+    {name:"普通抽", body:"ShrinkTubeCalculator + MOLDS 字典（DC0124/DC0121/DC0125 各一套模具），core/normal/molds/normal_molds.py。"},
+    {name:"TP抽", body:"TPShrinkTubeCalculator + TP_MOLDS（DC0128），另有 mold_generator.py 做多边形构造。"},
+    {name:"Taper", body:"TaperCalculator + TAPER_MOLDS（EC0120/EC0121），core/taper/molds/taper_molds.py。"},
+    {name:"公共", body:"BaseMoldClass 基类 + MoldDB 持久化 + export_zip_path 打包。"}
+  ],
+  algo:["每台机台对应一组模具类，类里有 calculate()/modify_parameter()/save()/export()。","DRAWING_NUMBERS 把模具名映射到图号（B000/C000/J000/E000/I000/H000）。"],
+  err:["机台型号不在 MOLDS 字典里 → 空模具清单。","模具参数未保存 → 导出 ZIP 里缺表。"],
+  src:[
+    {f:"backend/core/normal/shrink_tube.py", n:"1-285", note:"普通抽主逻辑"},
+    {f:"backend/core/normal/molds/normal_molds.py", n:"1-485", note:"普通抽模具类群"},
+    {f:"backend/core/tp/shrink_tube.py", n:"1-211", note:"TP抽主逻辑"},
+    {f:"backend/core/tp/molds/tp_molds.py", n:"1-298", note:"TP抽模具类群"},
+    {f:"backend/core/taper/taper.py", n:"1-189", note:"Taper 主逻辑"},
+    {f:"backend/core/taper/molds/taper_molds.py", n:"1-443", note:"Taper 模具类群"},
+    {f:"backend/core/common/db.py", n:"1-674", note:"MoldDB 持久化"}
+  ],
+  change:[
+    {q:"新增一台机台", a:"对应模块的 MOLDS/TP_MOLDS/TAPER_MOLDS 加一组 + 写模具类 + 建库表"},
+    {q:"加一种模具", a:"molds/*.py 加类 + 注册进机台清单 + 前端 calculate 页的模具勾选项"}
+  ],
+  pit:[
+    {t:"这些文件是 GBK 编码", b:"源文件里的中文字面量在 UTF-8 下是乱码（如 '瑁佸壀澶规ā' 实为「剪切头模」）。改这些文件必须保持原编码，否则整片中文字符串全废。", sev:"high"},
+    {t:"与 RFM 无耦合", b:"传统模具设计不产出 STEP、不被实体化消费。想「把模具尺寸喂给 RFM」是新增功能，不是接线。"}
+  ],
+  rel:["F.db","ov.stack","G3"]
+},
+
+"F.db":{
+  title:"F1 模具数据库 MoldDB",
+  tag:"数据",
+  lead:"三个模块共用一套 sqlite 封装，每个模具类型一张表，键是「件号 + 机台 + 模具名」。",
+  io:{输入:["参数 dict"],输出:["查询/写入"]},
+  flow:[
+    {name:"建表", body:"按模具类型建表（AD03/AD02/AD01/DIEO/SS01/ADIE/ADBT/AD07/AD06_F/AD06_S/B000/C000/J000/E000/I000/H000）。"},
+    {name:"写入", body:"save_all() 把当前计算器的全部模具参数落库。"},
+    {name:"查询", body:"search 按件号/机台模糊查，用于「上次怎么做的」。"}
+  ],
+  algo:["库文件在 backend/database/{normal,taper,tp}-mold，与 pp 的两个库完全独立。"],
+  err:["表结构随模具类变化 → 加字段要 ALTER TABLE 或重建库。","旧库缺列会静默丢字段。"],
+  src:[
+    {f:"backend/core/common/db.py", n:"1-674", note:"MoldDB 全实现"},
+    {f:"backend/api/normal.py", n:"1-219", note:"普通抽接口"},
+    {f:"backend/api/tp.py", n:"1-497", note:"TP抽接口"},
+    {f:"backend/api/taper.py", n:"1-271", note:"Taper 接口"}
+  ],
+  change:[{q:"给模具加一个参数列", a:"模具类字段 + MoldDB 建表语句 + 前端表格列（三处都要）"}],
+  pit:[{t:"三个库不能混用", b:"normal-mold / tp-mold / taper-mold 是三个文件，MoldDB 按路径实例化。跨模块查数据要各连各的。"}],
+  rel:["F.mold","ov.data"]
+},
+
+/* -------------------------------------------------------- G 交叉专题 */
+"G1":{
+  title:"G1 参数血缘表（谁读谁写）",
+  tag:"契约",
+  lead:"全系统最容易出错的地方：同一个参数名在测量侧、设计侧、RFM 侧的语义不同。这张表是「改一个参数会影响什么」的唯一依据。",
+  io:{输入:["—"],输出:["—"]},
+  flow:[
+    {name:"测量产出", body:"外径周长 P(s)、壁厚 t(s)、x_length/y_length、centerline_length、L4、D1= max(P)/π、D3= min(P)/π。"},
+    {name:"优化产出", body:"solution：D0/D1/D2/D3/Dn/T1..T4/TL1..TL5/TLM1..TLM4/L1..L4/Ln/LL + fitness/area_change_rate/extension_ratio。"},
+    {name:"落库", body:"pp_design.params_json（30 键，人读）+ centerline_perimeter_json（周长表）+ raw_payload（sections_full，几何用）。"},
+    {name:"RFM 消费", body:"<b>只消费三个：L1 → belling_length/flattening_length；T3 → wall_thickness；LL/L → 长度兜底</b>。D1/Dn/T1..T4/BL/B_D 一个都不进 config。"},
+    {name:"实体化消费", body:"sections_full（几何）+ end_treatment（口径）+ qa_overlay（周长覆盖）。"}
+  ],
+  algo:[
+    "扩口壁厚换算：T_kuo = thick_num[0] × D1 / D_kuo（D_kuo = Dn>0 ? Dn : D0）。",
+    "Taper 壁厚换算：thick × D3 / D2。",
+    "两个公式都基于「面积不变」：壁厚 × 直径 = 常数。",
+    "椭圆轴长：x_length/y_length 来自截面主轴长宽；ellipse_x/ellipse_y 是全轴长（不是半径）。"
+  ],
+  err:["D0/D1/D3 为 0 → modify_thick 静默原样返回。","L1 大于总长 → 压扁/压弯报「必须落在模型总长内」（前端默认值没 clamp）。"],
+  src:[
+    {f:"backend/core/pp/design_db.py", n:"55-89", note:"30 个参数的定义"},
+    {f:"backend/api/rfm.py", n:"508", note:"_init() 实际消费的三个参数"},
+    {f:"backend/core/pp/modify_thick.py", n:"634", note:"换算公式"},
+    {f:"frontend/src/components/rfm/RfmShell.vue", n:"273-298", note:"前端把 L1/T3 翻成工序参数"}
+  ],
+  change:[
+    {q:"想让 RFM 用上 D1（比如扩口按设计大径而不是实测周长）", a:"_init() 里改用 design_params['D1']，并把 BellingProcessor 的半径来源改成常数 —— 会破坏「与实测周长一致」的假设，慎做"},
+    {q:"改 L1 的含义", a:"L1 同时是 belling_length 与 flattening_length 的来源，改一处等于改两个工序"}
+  ],
+  pit:[
+    {t:"同名不同义", b:"D1 在测量侧是 max(P)/π（实测），在设计侧是「扩口段大径」（目标）。优化器用实测，RFM 页面显示设计值，两者不等是常态。", sev:"high"},
+    {t:"L1 一个参数喂两个工序", b:"扩口长度和压扁长度都取自 L1。想分别控制必须新增参数，不能只改前端。"}
+  ],
+  rel:["C.db","D1","C.modify","B.wall","B.len","ov.data"]
+},
+
+"G2":{
+  title:"G2「改 X → 动哪里」速查",
+  tag:"契约",
+  lead:"按「我想改什么」组织的一张索引表。每一项都标了真正需要动的文件数量——数字大的说明这块分层没做好。",
+  io:{输入:["一句自然语言需求，例如「把压扁过渡改成余弦曲线」"],输出:["要动的 1~6 个文件与函数名","改完必须回归验证的对象"]},
+  flow:[
+    {name:"改测量精度", body:"core/pp/tube/brep_engine.py（1mm 切片）+ core/entity/settings.py:STATION_STEP_MM（2mm 输出）—— 2 个文件"},
+    {name:"改端部口径（c1/v1）", body:"core/pp/tube/end_treatment.py + core/entity/contracts.py:END_TREATMENTS —— 2 个文件，但会让历史 RFM 会话失效"},
+    {name:"改椭圆化算法", body:"core/rfm/processors.py:_axes + section_dimensions + ellipse_params_from_perimeter —— 1 个文件，但影响压扁/压弯/流水线三处"},
+    {name:"改壁厚换算公式", body:"core/pp/modify_thick.py —— 1 个文件，影响 Tab3、design_gen、RFM 的扩口"},
+    {name:"加一种工艺路线", body:"optimization.py:available_pp_methods + legacy_opt 新文件 + design_db.py 参数 + Tab3 下拉 + 前端校验 —— 5+ 个文件"},
+    {name:"加一类实体化模型", body:"contracts.py:MODELS + rfm_bridge.MODEL_BY_OP + directions.py 规则 + 前端命名 + 报告表格 —— 5 个文件"},
+    {name:"改实体化路线", body:"core/entity/routes/*.py + contracts.ROUTES/DEFAULT_ROUTE_BY_KEY —— 2-3 个文件"},
+    {name:"加 RFM 工序参数", body:"views/rfm/*.vue + stores/rfm.js + api/rfm.py:_config + processors.py —— 4 个文件"},
+    {name:"改菜单/权限", body:"router/index.js + AppSidebar.vue + utils/workrole.js + backend/core/common/workrole_access.py —— 4 个文件"},
+    {name:"换几何内核（OCP→FreeCAD）", body:"core/common/solid_geometry.py + core/rfm/processors.py 的 import —— 2 个文件（分层做得好）"},
+    {name:"改报告格式", body:"core/entity/report.py + core/entity/process_summary.py —— 2 个文件"}
+  ],
+  algo:[],
+  err:[],
+  src:[
+    {f:"docs/系统脉络结构图.html", n:"全文", note:"本节点自身：G2 的索引条目分散在各自章节，此处仅作导航"}
+  ],
+  change:[],
+  pit:[{t:"改前先备份 pp_design.db 与 _cache", b:"参数语义一改，历史数据就无法解释。改之前把这两个目录复制一份。"}],
+  rel:["G1","G3","G4"]
+},
+
+"G3":{
+  title:"G3 已知坑与风险清单",
+  tag:"坑",
+  lead:"按严重程度排列。前 5 条是会直接导致「结果错但看起来正常」的问题，也是最该优先修的。",
+  io:{输入:["线上异常现象 / 历史事故记录 / 代码走查"],输出:["风险条目：现象 → 根因 → 规避或修法"]},
+  flow:[],
+  algo:[],
+  err:[],
+  src:[],
+  change:[],
+  pit:[
+    {t:"① 三份数据必须同源", b:"tube_analysis.db / pp_design.db / entity_out/_cache 各存一份同一件的数据，任一份被单独删改就会报「缺截面/缺周长」，且看不出是哪一份的问题。", sev:"high"},
+    {t:"② 默认参数有三层且后者覆盖前者", b:"_init() → 前端 watch → processConfigs。排查只信浏览器提交的 payload。", sev:"high"},
+    {t:"③ 压扁/压弯的 flattening_length 没 clamp", b:"RfmShell.vue:279/287 取 `L1>0?L1:200`，L1 > 总长时报「必须落在模型总长内」。修法：与 274 行一致改成 min(L1, centerLineLength)。", sev:"high"},
+    {t:"④ modify_thick 参数为 0 时静默跳过", b:"D0/D1/D3 任一为 0 就原样返回，「修改后壁厚=原壁厚」，界面上完全看不出异常。", sev:"high"},
+    {t:"⑤ 两套中心线实现", b:"core/pp/tube/stl_engine.py（生产）与 core/pp/verify/centerline_analyzer.py（校验）各一套，改错文件等于没改。", sev:"high"},
+    {t:"⑥ GA 无随机种子", b:"同一输入两次跑可能不同解。做算法对比前必须固定 seed。"},
+    {t:"⑦ 长度有 6 个来源", b:"process_length / rfm_process_length / LL / 形线跨度 / length_validation / actual_z_length（禁用）。同一件在不同页面显示的长度不同不是 bug。"},
+    {t:"⑧ pipe 路线依赖 FreeCADCmd", b:"没装 FreeCAD 时全线降级 selfref，表现是「悄无声息地换了路线」。"},
+    {t:"⑨ 传统模具模块是 GBK 编码", b:"以 UTF-8 读会看到乱码中文，改动时保持原编码，否则整片中文字符串报废。"},
+    {t:"⑩ legacy 优化器 10 个文件高度重复", b:"修一个通用 bug 要改 5 个以上文件，且没有回归测试。"},
+    {t:"⑪ 会话是文件不是内存", b:"RFM 会话存 rfm_sessions/*.json，多进程部署必须共享盘。"},
+    {t:"⑫ checks 的 edges 是重复计数", b:"4 面规范下 edges=12、unique_edges=6，别把 12 当异常。"}
+  ],
+  rel:["G2","D0","D1","C.modify","E.route.pipe"]
+},
+
+"G4":{
+  title:"G4 新增一个模块的完整步骤",
+  tag:"契约",
+  lead:"以「新增第五个成型工序」为例，给出从数据到界面的完整落地清单。任何新模块都可以套这个模板。",
+  io:{输入:["新模块的需求：输入什么、算什么、输出什么"],输出:["七步落地清单（契约 → 算法 → 装配 → 命名 → 前端 → 权限 → 回归）"]},
+  flow:[
+    {name:"① 契约", body:"core/entity/contracts.py 加 ModelDef + DEFAULT_ROUTE_BY_KEY；tests/entity/test_contracts.py 加断言。"},
+    {name:"② 算法", body:"core/rfm/processors.py 加 XxxProcessor(BaseProcessor)，实现 generate_model()；加进 PROCESSOR_MAP。"},
+    {name:"③ 数据装配", body:"api/rfm.py：_RFM_OP_LABELS / _RFM_MODEL_NAMES 加条目；_init() 给默认参数；_config() 加范围校验。"},
+    {name:"④ 命名与目录", body:"_download_name() 的模型名；rfm_bridge.MODEL_BY_OP 加映射。"},
+    {name:"⑤ 前端", body:"views/rfm/Xxx.vue（表单）+ router + 菜单 + stores/rfm.js 默认值 + components/rfm 里复用 RfmShell。"},
+    {name:"⑥ 权限", body:"utils/workrole.js 与 core/common/workrole_access.py 加路由前缀。"},
+    {name:"⑦ 回归", body:"用一件已有设计跑全五道工序，比对体积/面数；跑 tests/entity 下的契约测试。"}
+  ],
+  algo:["新 Processor 必须实现：generate_model()（返回 TopoDS_Shape）、可能还有 generate_mandrel()/generate_cavity()。","默认值统一在 _init() 给，前端只做覆盖，不要在 Vue 里写死业务默认值。"],
+  err:["漏了④会导致下载文件名仍是旧模型名，产物互相覆盖。","漏了⑥会导致非 admin 账号看不到新页面。"],
+  src:[
+    {f:"backend/core/rfm/processors.py", n:"532", note:"PROCESSOR_MAP（新工序要注册）"},
+    {f:"backend/api/rfm.py", n:"50", note:"_RFM_OP_LABELS / _RFM_MODEL_NAMES"},
+    {f:"backend/core/entity/contracts.py", n:"MODELS", note:"五类模型定义"},
+    {f:"backend/tests/entity/test_contracts.py", n:"24-27", note:"模型键断言"}
+  ],
+  change:[],
+  pit:[{t:"七步里最容易漏的是④和⑥", b:"④漏 → 产物覆盖；⑥漏 → 页面「打不开但没报错」（路由被守卫拦掉）。"}],
+  rel:["G2","E.contracts","D.rfm","A.sidebar"]
+}
+
+};
+
+/* ================================ 树结构 ================================ */
+const TREE = [
+  {id:"overview", label:"0 系统总览", children:["ov.stack","ov.run","ov.gate","ov.data"]},
+  {id:"A.front", label:"A 前端 (Vue3)", children:["A.route","A.sidebar","A.upload","A.pp3","A.rfm","A.entity","A.verify"]},
+  {id:"B.measure", label:"B 工艺前段 · 形线测量", children:["B.algoA","B.stl","B.end","B.qa","B.wall","B.len"]},
+  {id:"C.opt", label:"C 工艺后段 · 参数优化", children:["C.recommend","C.solve","C.ga","C.legacy","C.modify","C.db"]},
+  {id:"D.rfm", label:"D 硬模成型 (RFM) 四模块", children:["D0","D1","D2","D3","D4","D5","D6","D7","D8","D9"]},
+  {id:"E.pipe", label:"E 实体化流水线", children:["E.contracts","E.adapter","E.route.c1","E.route.selfref","E.route.pipe","E.dir","E.checks","E.report","E.prepare"]},
+  {id:"F.mold", label:"F 传统模具设计", children:["F.db"]},
+  {id:"G1", label:"G 交叉专题", children:["G2","G3","G4"]}
+];
+
+const GROUP_COLOR = {
+  "架构":"#2563eb","数据":"#0891b2","算法":"#7c3aed","服务":"#059669",
+  "界面":"#d97706","契约":"#475569","坑":"#dc2626"
+};
+
+/* ================================ 渲染 ================================ */
+const $ = s => document.querySelector(s);
+const treeEl = $("#tree"), detailEl = $("#detail");
+let CURRENT = null;          // 当前节点 id
+const OPEN = new Set(["overview","A.front","B.measure","C.opt","D.rfm","E.pipe","F.mold","G1"]);
+
+function esc(s){
+  return String(s===undefined||s===null?"":s)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+/* 允许节点内容里少量使用 <b> <code>，其余转义：这里采用「信任作者内容」策略，
+   数据全部由本文件作者手写，不存在外部输入，故直接插入。 */
+
+function buildTree(){
+  treeEl.innerHTML = "";
+  TREE.forEach(top=>{
+    const wrap = document.createElement("div");
+    wrap.className = "group lvl0";
+    wrap.appendChild(row(top.id, top.label, 0, (top.children||[]).length>0));
+    if(top.children && top.children.length){
+      const kids = document.createElement("div");
+      kids.className = "kids" + (OPEN.has(top.id) ? "" : " hidden");
+      kids.dataset.parent = top.id;
+      top.children.forEach(cid=>{
+        const n = NODES[cid]; if(!n) return;
+        kids.appendChild(row(cid, n.title, 1, false));
+      });
+      wrap.appendChild(kids);
+    }
+    treeEl.appendChild(wrap);
+  });
+}
+
+function row(id, label, lvl, hasKids){
+  const d = document.createElement("div");
+  d.className = "node-row" + (id===CURRENT?" active":"");
+  d.dataset.id = id;
+  const n = NODES[id];
+  const tag = n ? n.tag : "";
+  d.innerHTML =
+    '<span class="caret'+(hasKids?(OPEN.has(id)?" open":""):" leaf")+'">▶</span>' +
+    '<span class="dot" style="background:'+(GROUP_COLOR[tag]||"#94a3b8")+'"></span>' +
+    '<span class="node-label">'+esc(label)+'</span>';
+  d.addEventListener("click", e=>{
+    const caret = d.querySelector(".caret");
+    if(hasKids && (e.target===caret)){
+      const kids = d.parentElement.querySelector('.kids[data-parent="'+id+'"]');
+      if(kids){
+        kids.classList.toggle("hidden");
+        caret.classList.toggle("open", !kids.classList.contains("hidden"));
+        kids.classList.contains("hidden") ? OPEN.delete(id) : OPEN.add(id);
+      }
+      return;
+    }
+    if(hasKids){
+      const kids = d.parentElement.querySelector('.kids[data-parent="'+id+'"]');
+      if(kids && kids.classList.contains("hidden")){
+        kids.classList.remove("hidden");
+        caret.classList.add("open");
+        OPEN.add(id);
+      }
+    }
+    go(id);
+  });
+  // 双击折叠
+  d.addEventListener("dblclick", e=>{
+    if(!hasKids) return;
+    const kids = d.parentElement.querySelector('.kids[data-parent="'+id+'"]');
+    if(kids){
+      kids.classList.toggle("hidden");
+      d.querySelector(".caret").classList.toggle("open", !kids.classList.contains("hidden"));
+    }
+  });
+  return d;
+}
+
+function list(items, cls){
+  if(!items || !items.length) return '<div class="empty">（无）</div>';
+  return '<ul class="plain '+(cls||"")+'">' + items.map(t=>"<li>"+t+"</li>").join("") + "</ul>";
+}
+
+function renderNode(id){
+  const n = NODES[id];
+  if(!n){ detailEl.innerHTML = '<div class="empty">节点不存在</div>'; return; }
+  CURRENT = id;
+  document.querySelectorAll(".node-row").forEach(r=>r.classList.toggle("active", r.dataset.id===id));
+
+  const crumb = crumbOf(id);
+  let h = "";
+  h += '<div class="crumb">'+crumb.map(c=>"<b>"+esc(c)+"</b>").join(" &nbsp;›&nbsp; ")+"</div>";
+  h += '<div class="titlebar"><h2 class="t">'+esc(n.title)+'</h2><div class="tags">'+
+       '<span class="tag" style="color:'+(GROUP_COLOR[n.tag]||"#475569")+';border-color:'+(GROUP_COLOR[n.tag]||"#475569")+'33;background:'+(GROUP_COLOR[n.tag]||"#475569")+'11">'+esc(n.tag)+"</span>"+
+       (n.rel&&n.rel.length?'<span class="tag" style="color:#64748b;border-color:#e2e8f0">'+n.rel.length+" 个关联</span>":"")+
+       "</div></div>";
+  if(n.lead) h += '<p class="lead">'+n.lead+"</p>";
+
+  // 输入 / 输出
+  if(n.io){
+    h += '<div class="card"><h3>输入与输出</h3><div class="kv">';
+    if(n.io["输入"]) h += "<dt>输入</dt><dd>"+list(n.io["输入"])+"</dd>";
+    if(n.io["输出"]) h += "<dt>输出</dt><dd>"+list(n.io["输出"])+"</dd>";
+    Object.keys(n.io).forEach(k=>{
+      if(k==="输入"||k==="输出") return;
+      h += "<dt>"+esc(k)+"</dt><dd>"+list(n.io[k])+"</dd>";
+    });
+    h += "</div></div>";
+  }
+
+  // 处理流程
+  if(n.flow && n.flow.length){
+    h += '<div class="card"><h3>处理流程 <span class="cnt">'+n.flow.length+' 步</span></h3><ol class="flow">';
+    n.flow.forEach(s=>{
+      h += "<li><div class='st-name'>"+s.name+"</div><div class='st-body'>"+s.body+"</div></li>";
+    });
+    h += "</ol></div>";
+  }
+
+  // 算法
+  if(n.algo && n.algo.length){
+    h += '<div class="card"><h3>算法 / 公式 / 关键常量</h3>'+list(n.algo)+"</div>";
+  }
+
+  // 异常
+  if(n.err && n.err.length){
+    h += '<div class="card"><h3>异常、门禁与校验</h3>'+list(n.err)+"</div>";
+  }
+
+  // 源码
+  if(n.src && n.src.length){
+    h += '<div class="card"><h3>源码位置</h3><table class="src"><thead><tr><th style="width:44%">文件</th><th style="width:12%">行</th><th>说明</th></tr></thead><tbody>';
+    n.src.forEach(s=>{
+      h += "<tr><td class='f'>"+esc(s.f)+"</td><td class='n'>"+esc(s.n||"")+"</td><td>"+esc(s.note||"")+"</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+
+  // 改动指引
+  if(n.change && n.change.length){
+    h += '<div class="card"><h3>改动指引（改什么 → 动哪里）</h3>';
+    n.change.forEach(c=>{
+      h += '<div class="change-item"><b>'+c.q+"</b><br>→ "+c.a+"</div>";
+    });
+    h += "</div>";
+  }
+
+  // 坑
+  if(n.pit && n.pit.length){
+    h += '<div class="card"><h3>已知坑 <span class="cnt">'+n.pit.length+'</span></h3>';
+    n.pit.forEach(p=>{
+      h += '<div class="pit-item '+(p.sev==="high"?"sev-high":"")+'"><b>'+p.t+"</b><br>"+p.b+"</div>";
+    });
+    h += "</div>";
+  }
+
+  // 关联
+  if(n.rel && n.rel.length){
+    h += '<div class="card"><h3>关联节点</h3><div class="chips">';
+    n.rel.forEach(rid=>{
+      const rn = NODES[rid];
+      if(!rn) return;
+      h += '<span class="chip" data-go="'+rid+'">'+esc(rn.title)+"</span>";
+    });
+    h += "</div></div>";
+  }
+
+  detailEl.innerHTML = h;
+  detailEl.scrollTop = 0;
+  detailEl.querySelectorAll("[data-go]").forEach(el=>{
+    el.addEventListener("click", ()=>{
+      const id = el.dataset.go;
+      if(!NODES[id]) return;
+      OPEN.has(id) || ensureVisible(id);
+      go(id);
+    });
+  });
+}
+
+function ensureVisible(id){
+  // 展开包含 id 的所有父节点
+  function walk(list){
+    for(const t of list){
+      if(t.children && t.children.includes(id)){
+        OPEN.add(t.id);
+        const rowEl = document.querySelector('.node-row[data-id="'+t.id+'"]');
+        const kids = rowEl && rowEl.parentElement.querySelector('.kids[data-parent="'+t.id+'"]');
+        if(kids){ kids.classList.remove("hidden"); rowEl.querySelector(".caret").classList.add("open"); }
+        return true;
+      }
+      if(t.children && walk(t.children)) return true;
+    }
+    return false;
+  }
+  walk(TREE);
+}
+
+function crumbOf(id){
+  const out = [];
+  for(const t of TREE){
+    if(t.id===id || (t.children||[]).includes(id)){
+      const tn = NODES[t.id];
+      out.push(t.id===id ? (tn ? tn.title : t.label) : t.label);
+      break;
+    }
+  }
+  const n = NODES[id];
+  if(n && (!out.length || out[out.length-1]!==n.title)) out.push(n.title);
+  return out;
+}
+
+function go(id){
+  if(!NODES[id]) return;
+  history.replaceState(null,"","#"+id);
+  renderNode(id);
+  const rowEl = document.querySelector('.node-row[data-id="'+id+'"]');
+  if(rowEl) rowEl.scrollIntoView({block:"nearest"});
+  // 顶部节点（如 A.front）也要能显示
+}
+
+/* ================================ 搜索 ================================ */
+$("#q").addEventListener("input", e=>{
+  const q = e.target.value.trim().toLowerCase();
+  // 清空高亮
+  document.querySelectorAll(".node-label").forEach(el=>{
+    el.innerHTML = esc(el.textContent);
+  });
+  if(!q){ return; }
+  document.querySelectorAll(".node-row").forEach(r=>{
+    const id = r.dataset.id;
+    const n = NODES[id];
+    if(!n) return;
+    const hay = (n.title+" "+n.lead+" "+(n.src||[]).map(s=>s.f).join(" ")+" "+(n.algo||[]).join(" ")).toLowerCase();
+    if(hay.includes(q)){ ensureVisible(id); }
+  });
+});
+
+/* ================================ 导出 ================================ */
+function nodeToMd(n, crumb){
+  const L = [];
+  L.push("");
+  L.push("## " + (crumb?crumb.join(" › ")+" › ":"") + n.title);
+  L.push("");
+  L.push("> 类型：" + n.tag);
+  if(n.lead){ L.push(""); L.push(n.lead); }
+  if(n.io){
+    L.push(""); L.push("### 输入与输出");
+    if(n.io["输入"]) n.io["输入"].forEach(t=>L.push("- 输入：" + stripTags(t)));
+    if(n.io["输出"]) n.io["输出"].forEach(t=>L.push("- 输出：" + stripTags(t)));
+  }
+  if(n.flow&&n.flow.length){
+    L.push(""); L.push("### 处理流程");
+    n.flow.forEach((s,i)=>L.push((i+1)+". **"+stripTags(s.name)+"**："+stripTags(s.body)));
+  }
+  if(n.algo&&n.algo.length){ L.push(""); L.push("### 算法 / 公式 / 常量"); n.algo.forEach(t=>L.push("- "+stripTags(t))); }
+  if(n.err&&n.err.length){ L.push(""); L.push("### 异常与门禁"); n.err.forEach(t=>L.push("- "+stripTags(t))); }
+  if(n.src&&n.src.length){
+    L.push(""); L.push("### 源码位置");
+    n.src.forEach(s=>L.push("- `"+(s.f||"")+(s.n?":"+s.n:"")+"` — "+(s.note||"")));
+  }
+  if(n.change&&n.change.length){
+    L.push(""); L.push("### 改动指引");
+    n.change.forEach(c=>L.push("- **"+stripTags(c.q)+"** → "+stripTags(c.a)));
+  }
+  if(n.pit&&n.pit.length){
+    L.push(""); L.push("### 已知坑");
+    n.pit.forEach(p=>L.push("- ["+(p.sev==="high"?"严重":"注意")+"] **"+stripTags(p.t)+"**："+stripTags(p.b)));
+  }
+  if(n.rel&&n.rel.length){
+    L.push(""); L.push("### 关联");
+    L.push("- " + n.rel.map(r=>NODES[r]?NODES[r].title:r).join("、"));
+  }
+  L.push("");
+  return L.join("\n");
+}
+function stripTags(s){
+  return String(s||"").replace(/<[^>]+>/g,"").replace(/\s+/g," ").trim();
+}
+
+function allMd(){
+  const out = [];
+  out.push("# Giant-Unified 系统脉络结构（Markdown 导出）");
+  out.push("");
+  out.push("> 本文件由 `docs/系统脉络结构图.html` 导出。" +
+           "系统 = 前端 Vue3 + 后端 Flask + 几何内核 OCC/OCP（部分路线借 FreeCADCmd 子进程）。");
+  out.push("> 主链路：上传 STP/STL → 切片测量 → 形线 QA → 工艺参数优化 → pp_design.db → " +
+           "硬模成型四模块（扩口/压扁/压弯/成型）→ 实体化（pipe/c1/121）→ 体检与报告。");
+  out.push("");
+  function walk(list, depth){
+    list.forEach(t=>{
+      const n = NODES[t.id];
+      if(n){
+        out.push(nodeToMd(n, depth ? [ (depth0(t)) ] : null));
+      }
+      if(t.children) walk(t.children, depth+1);
+    });
+  }
+  function depth0(t){
+    for(const top of TREE){ if(top.id===t.id || (top.children||[]).includes(t.id)) { const tn=NODES[top.id]; return tn?tn.title:t.label; } }
+    return "";
+  }
+  TREE.forEach(top=>{
+    const tn = NODES[top.id];
+    if(tn){ out.push(""); out.push("# " + tn.title); out.push(""); out.push(nodeToMd(tn, null)); }
+    if(top.children){
+      top.children.forEach(cid=>{
+        const n = NODES[cid];
+        if(n) out.push(nodeToMd(n, [tn?tn.title:top.label]));
+      });
+    }
+  });
+  out.push("");
+  out.push("---");
+  out.push("*导出完成。源码行号对应 2026-12-03 的代码状态，改动后行号会漂移，以函数名检索为准。*");
+  return out.join("\n");
+}
+
+function toast(msg){
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(()=>t.classList.remove("show"), 1800);
+}
+
+async function copyText(txt){
+  try{
+    if(navigator.clipboard && window.isSecureContext){
+      await navigator.clipboard.writeText(txt); return true;
+    }
+  }catch(e){}
+  try{
+    const ta = document.createElement("textarea");
+    ta.value = txt; ta.style.position="fixed"; ta.style.opacity="0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta); return ok;
+  }catch(e){ return false; }
+}
+
+$("#btnCopyNode").addEventListener("click", async ()=>{
+  if(!CURRENT){ toast("先选一个节点"); return; }
+  const md = nodeToMd(NODES[CURRENT], crumbOf(CURRENT));
+  const ok = await copyText(md);
+  toast(ok ? "已复制当前节点 Markdown（约 "+md.length+" 字）" : "复制失败，请手动选中");
+});
+
+$("#btnExportAll").addEventListener("click", async ()=>{
+  const md = allMd();
+  const ok = await copyText(md);
+  if(ok){ toast("已复制全部内容（约 "+Math.round(md.length/1000)+"k 字），可直接粘给模型"); }
+  else{
+    const blob = new Blob([md], {type:"text/markdown;charset=utf-8"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "Giant-Unified_系统脉络.md";
+    a.click();
+    toast("已下载 Markdown 文件");
+  }
+});
+
+$("#btnPrint").addEventListener("click", ()=>window.print());
+
+/* ================================ 启动 ================================ */
+buildTree();
+const hash = decodeURIComponent(location.hash.replace("#",""));
+if(hash && NODES[hash]) { ensureVisible(hash); go(hash); }
+else go("overview");
+
+window.addEventListener("hashchange", ()=>{
+  const id = decodeURIComponent(location.hash.replace("#",""));
+  if(id && NODES[id] && id!==CURRENT){ ensureVisible(id); go(id); }
+});
+</script>
+</body>
+</html>

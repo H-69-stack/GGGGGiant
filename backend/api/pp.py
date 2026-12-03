@@ -24,7 +24,7 @@ from core.pp.wall_thickness_segments import (
 from core.pp.process_length import process_length
 from core.pp.grind_allowance import apply_grind_allowance
 from core.pp.thickness_db import (
-    init_database, list_database_tubes, get_tube_by_id,
+    init_database, list_database_tubes,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
     save_full_analysis, get_full_analysis, rename_tube, get_source_file_path,
     update_centerline_length, acknowledge_review,
@@ -272,6 +272,98 @@ def _next_session_id(filename):
     return sid
 
 
+#: POST /upload 里直线段预测量（等截面免精测填充）的可选表单字段。
+_MEASUREMENT_FORM_KEYS = ('straight_probes', 'straight_fill', 'straight_end_mm', 'straight_span_mm')
+
+
+def _measurement_number(value, name, low, high):
+    """把表单值解析成 [low, high] 区间内的有限浮点数。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} 必须是数字')
+    if not math.isfinite(number):
+        raise ValueError(f'{name} 必须是有限数字')
+    if number < low - 1e-9 or number > high + 1e-9:
+        raise ValueError(f'{name} 必须在 {low:g}～{high:g} 之间')
+    return number
+
+
+def parse_measurement_options(form):
+    """解析 upload 表单里的直线段预测量参数（纯函数，便于单测）。
+
+    优先读 ``measurement``（JSON 对象字符串，例如
+    ``{"straight_probes":"auto","straight_fill":"const","straight_end_mm":15,
+    "straight_span_mm":40}``）；没有该字段时才读同名的独立表单字段。
+    返回 ``(kwargs, error)``：kwargs 只包含显式给出的键（None 表示沿用
+    ``GTAPP_STRAIGHT_*`` 环境变量），error 是给用户看的中文错误文案。
+    """
+    raw = form.get('measurement') if hasattr(form, 'get') else None
+    if raw is not None and str(raw).strip() != '':
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            return {}, f'measurement 不是合法 JSON：{exc}'
+        if not isinstance(payload, dict):
+            return {}, 'measurement 必须是 JSON 对象'
+        source = payload
+    else:
+        source = {key: form.get(key) for key in _MEASUREMENT_FORM_KEYS
+                  if hasattr(form, 'get') and form.get(key) not in (None, '')}
+        if not source:
+            return {}, None
+    kwargs = {}
+    try:
+        if 'straight_probes' in source:
+            value = source['straight_probes']
+            if isinstance(value, bool):
+                raise ValueError('straight_probes 不能是布尔值')
+            if isinstance(value, str) and value.strip().lower() in ('auto', 'on'):
+                kwargs['straight_probes'] = 'auto'
+            else:
+                number = _measurement_number(value, 'straight_probes', 0, 200)
+                if abs(number - round(number)) > 1e-9:
+                    raise ValueError('straight_probes 必须是整数')
+                kwargs['straight_probes'] = int(round(number))
+        if 'straight_fill' in source:
+            value = str(source['straight_fill']).strip().lower()
+            if value in ('off', 'none', '0', 'false', 'no'):
+                value = 'off'
+            elif value in ('linear', 'lerp', 'interp'):
+                value = 'linear'
+            elif value in ('const', 'constant', 'on', 'true', '1'):
+                value = 'const'
+            else:
+                raise ValueError('straight_fill 只能是 const / linear / off')
+            kwargs['straight_fill'] = value
+        if 'straight_end_mm' in source:
+            kwargs['straight_end_mm'] = _measurement_number(
+                source['straight_end_mm'], 'straight_end_mm', 0, 50)
+        if 'straight_span_mm' in source:
+            kwargs['straight_span_mm'] = _measurement_number(
+                source['straight_span_mm'], 'straight_span_mm', 5, 200)
+    except ValueError as exc:
+        return {}, str(exc)
+    return kwargs, None
+
+
+def _resolve_measurement_options(measurement_kwargs):
+    """把请求级直线段预测量参数解析成生效选项（用于 session 展示/缓存口径）。"""
+    if not measurement_kwargs:
+        return None
+    try:
+        from core.pp.tube.station_plan import straight_options
+        return straight_options(
+            probes=measurement_kwargs.get('straight_probes'),
+            fill=measurement_kwargs.get('straight_fill'),
+            end_mm=measurement_kwargs.get('straight_end_mm'),
+            span_mm=measurement_kwargs.get('straight_span_mm'),
+        )
+    except Exception:  # pragma: no cover - 仅展示用，失败时回落到原始参数
+        logger.debug("resolve straight options failed", exc_info=True)
+        return dict(measurement_kwargs)
+
+
 # ─────────────────────────── Upload ───────────────────────────
 
 @pp_bp.route('/upload', methods=['POST'])
@@ -308,6 +400,11 @@ def upload():
         endpoint_options = end_options(json.loads(request.form.get('end_treatment') or '{}'))
     except (ValueError, TypeError) as exc:
         return jsonify({'success': False, 'message': f'端部修正参数无效：{exc}'}), 400
+    # 直线段预测量（等截面免精测填充）：可选字段，缺省 = 沿用环境变量（默认关闭）。
+    measurement_kwargs, measurement_error = parse_measurement_options(request.form)
+    if measurement_error:
+        return jsonify({'success': False, 'message': f'测量选项无效：{measurement_error}'}), 400
+    measurement_effective = _resolve_measurement_options(measurement_kwargs)
     try:
         sparse_step_mm = float(request.form.get('sparse_step_mm', 25.0))
     except (TypeError, ValueError):
@@ -321,6 +418,7 @@ def upload():
             'file_type': 'stp' if is_stp else 'stl',
             'algorithm': algorithm,
             'sparse_step_mm': sparse_step_mm,
+            'straight_options': measurement_effective,
             'original_filename': file.filename,
             'progress': {'pct': 0, 'message': '开始分析...', 'done': False, 'error': None},
             'results': None,
@@ -344,6 +442,7 @@ def upload():
                 sparse_step_mm=sparse_step_mm,
                 progress_callback=progress_cb,
                 end_treatment=endpoint_options,
+                **measurement_kwargs,
             )
             stp_elapsed_s = time.perf_counter() - t_stp
 
@@ -552,6 +651,8 @@ def session_info():
         'sections_full': r.get('sections_full', []),
         'thickness_stats': r.get('thickness_stats'),
         'analysis_quality': r.get('analysis_quality'),
+        # 直线段预测量：请求级生效选项（None = 沿用环境变量/默认关闭）；统计在 analysis_quality.straight_fill。
+        'straight_options': sess.get('straight_options'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
         'mesh_data': r.get('mesh_data'),
         'manual_segments': r.get('manual_segments'),
@@ -942,18 +1043,6 @@ def tubes_list():
             'total': len(df),
             'origin': origin or 'all',
         })
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-@pp_bp.route('/tubes/<int:tube_id>', methods=['GET'])
-def tubes_get(tube_id):
-    """Get a single tube by ID (legacy, mostly diagnostic)."""
-    try:
-        result = get_tube_by_id(tube_id, PP_TUBE_DB)
-        if result is None:
-            return jsonify({'success': False, 'message': '未找到记录'}), 404
-        return jsonify({'success': True, 'tube': result})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 

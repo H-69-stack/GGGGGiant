@@ -56,6 +56,42 @@
           </div>
           <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">STP 端部舍弃后按实测形状梯度 C1 外推轮廓，同时线性延拓中心点、壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</div>
 
+          <!-- 直线段预测量（实验）：等截面段只测少量判定站，其余按两端实测混合填充 -->
+          <div class="straight-panel">
+            <label class="straight-toggle">
+              <input type="checkbox" v-model="straightProbeEnabled">
+              <span>直线段预测量（实验）</span>
+            </label>
+            <div class="straight-body" v-if="straightProbeEnabled">
+              <div class="row-2">
+                <label class="label-group">
+                  填充方式
+                  <select v-model="straightFillMode">
+                    <option value="const">等截面恒定</option>
+                    <option value="linear">线性插值</option>
+                    <option value="off">关闭填充</option>
+                  </select>
+                </label>
+                <label class="label-group">
+                  判定站数
+                  <select v-model="straightProbeMode">
+                    <option value="auto">自动</option>
+                    <option value="manual">手动</option>
+                  </select>
+                </label>
+              </div>
+              <label class="label-group" v-if="straightProbeMode === 'manual'">
+                判定站数量（4～200）
+                <input type="number" v-model.number="straightProbes" min="4" max="200" step="1">
+              </label>
+              <div class="row-2">
+                <label class="label-group">端部精测(mm)<input type="number" v-model.number="straightEndMm" min="0" max="50" step="1"></label>
+                <label class="label-group">最大填充跨度(mm)<input type="number" v-model.number="straightSpanMm" min="5" max="200" step="5"></label>
+              </div>
+              <div class="upload-hint" style="margin:2px 0 0;line-height:1.6">仅 1 mm 布点时生效。判定站实测后，等截面区间用两端读数混合填充（标记为非实测）；超过最大跨度或未通过周长/壁厚/径向/曲率判据的区间仍逐站精测。端部精测长度会按端部拟合窗口自动提高。</div>
+            </div>
+          </div>
+
           <button class="analyze-btn" :disabled="!selectedFile || analyzing" @click="handleAnalyze">
             {{ analyzing ? '分析中...' : '开始分析' }}
           </button>
@@ -127,7 +163,9 @@
         <div class="stats-card">
           <h3>中心线</h3>
           <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}）</template></span></div>
+          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount || straightFillCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}<template v-if="straightFillCount"> / 填充 {{ straightFillCount }}</template>）</template></span></div>
+          <div class="metric-row" v-if="straightFillStats"><span class="metric-label">直线段预测量</span><span class="metric-value">判定 {{ straightFillStats.probe_count }} 站 · 填充 {{ straightFillStats.filled_stations }} 站 · 节省 {{ straightFillStats.saved_cuts }} 次切面<template v-if="Number.isFinite(straightFillStats.filled_ratio)">（填充比 {{ (straightFillStats.filled_ratio * 100).toFixed(1) }}%）</template></span></div>
+          <div class="metric-row" v-if="straightFillStats && straightFillStats.intervals"><span class="metric-label">填充区间</span><span class="metric-value">{{ straightFillStats.passed_intervals }} / {{ straightFillStats.intervals }} 通过<template v-if="straightFillStats.blocked_intervals">（{{ straightFillStats.blocked_intervals }} 段退化精测）</template><template v-if="straightFillStats.suspect_fill_rows">（{{ straightFillStats.suspect_fill_rows }} 填充站待复核）</template></span></div>
           <div class="metric-row" v-if="analysisQuality?.stage_timings?.total_seconds"><span class="metric-label">分析耗时</span><span class="metric-value">{{ Number(analysisQuality.stage_timings.total_seconds).toFixed(1) }} s<template v-if="analysisQuality?.measurement_station_step_mm">（步距 {{ analysisQuality.measurement_station_step_mm }} mm / {{ cutCount }} 次切面）</template></span></div>
         </div>
         <div class="stats-card">
@@ -173,7 +211,7 @@
                 <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
                 <td
                   :title="sectionSourceHint(sec)"
-                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
+                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.straight_fill || sec.station_source === 'straight_fill') ? '#0f766e' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
                 >{{ sectionSourceLabel(sec) }}</td>
               </tr>
             </tbody>
@@ -565,6 +603,13 @@ const endTrimStart = ref('')
 const endTrimEnd = ref('')
 const subdivisionLevel = ref(2)
 const sampleInterval = ref(1.0)
+// 直线段预测量（实验特性，默认关闭；关闭时不上送 measurement 字段，后端行为不变）
+const straightProbeEnabled = ref(false)
+const straightFillMode = ref('const')
+const straightProbeMode = ref('auto')
+const straightProbes = ref(40)
+const straightEndMm = ref(15)
+const straightSpanMm = ref(40)
 const selectedFile = ref(null)
 const isDragOver = ref(false)
 const analyzing = ref(false)
@@ -685,17 +730,28 @@ const perimMax = computed(() => {
   return Math.max(...sectionsFull.value.map(s => s.perimeter || 0)).toFixed(1)
 })
 
-// 站位来源：实测 / 过渡段加密实测 / 1 mm 插值 / 端部外推
-const interpolatedCount = computed(() => sectionsFull.value.filter(
-  s => s.measurement_status === 'interpolated' || s.station_source === 'interpolated',
+// 站位来源：实测 / 过渡段加密实测 / 1 mm 插值 / 等截面填充 / 端部外推
+const straightFillCount = computed(() => sectionsFull.value.filter(
+  s => s.straight_fill || s.station_source === 'straight_fill',
 ).length)
-const measuredCount = computed(() => sectionsFull.value.length - interpolatedCount.value)
+const interpolatedCount = computed(() => sectionsFull.value.filter(
+  s => !s.straight_fill && (s.measurement_status === 'interpolated' || s.station_source === 'interpolated'),
+).length)
+const measuredCount = computed(() => sectionsFull.value.length - interpolatedCount.value - straightFillCount.value)
+// 直线段预测量统计（后端 analysis_quality.straight_fill 始终存在，enabled=false 时不展示）
+const straightFillStats = computed(() => {
+  const stats = analysisQuality.value?.straight_fill
+  return stats && stats.enabled ? stats : null
+})
 // 切面总数（种子 + 3 轮校正 + 精测 + 过渡段加密），看速度时比站数直观
 const cutCount = computed(() => Object.values(analysisQuality.value?.cuts || {})
   .reduce((sum, v) => sum + (Number(v) || 0), 0))
 
 function sectionSourceLabel(sec) {
   if (sec.measurement_status === 'extrapolated') return '外推'
+  if (sec.straight_fill || sec.station_source === 'straight_fill') {
+    return sec.measurement_status === 'needs_review' ? '等截面填充（待复核）' : '等截面填充（非实测）'
+  }
   if (sec.measurement_status === 'needs_review') return '待复核'
   if (sec.measurement_status === 'interpolated' || sec.station_source === 'interpolated') return '插值'
   if (sec.station_source === 'refined') return '加密实测'
@@ -704,6 +760,9 @@ function sectionSourceLabel(sec) {
 
 function sectionSourceHint(sec) {
   if (sec.measurement_status === 'extrapolated') return '端部按实测形状梯度 C1 外推，长度坐标完整但数值非实测'
+  if (sec.straight_fill || sec.station_source === 'straight_fill') {
+    return '等截面段内由两端实测站混合出的合成截面（非实测读数），仅参与放样；两侧判定站需复核时也会标红'
+  }
   if (sec.measurement_status === 'needs_review') return '截面法向偏差 >2°、最薄壁 <10% 平均壁厚或形心残差 >0.2 mm，需人工复核'
   if (sec.contour_inherited_from_mm != null) {
     return `周长/壁厚由 PCHIP 插值；截面轮廓沿用 ${Number(sec.contour_inherited_from_mm).toFixed(1)} mm 处实测站`
@@ -1709,6 +1768,23 @@ function handleDrop(e) {
 }
 
 // ── Analyze ──
+// 直线段预测量参数：仅勾选时随表单上送 measurement JSON（后端校验 400 会回显 message）。
+function straightMeasurementPayload() {
+  const clampNumber = (value, low, high, fallback) => {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return fallback
+    return Math.min(high, Math.max(low, n))
+  }
+  return {
+    straight_probes: straightProbeMode.value === 'manual'
+      ? Math.round(clampNumber(straightProbes.value, 4, 200, 40))
+      : 'auto',
+    straight_fill: straightFillMode.value || 'const',
+    straight_end_mm: clampNumber(straightEndMm.value, 0, 50, 15),
+    straight_span_mm: clampNumber(straightSpanMm.value, 5, 200, 40),
+  }
+}
+
 async function handleAnalyze() {
   if (!selectedFile.value) return
   analyzing.value = true
@@ -1723,6 +1799,9 @@ async function handleAnalyze() {
   formData.append('end_treatment', JSON.stringify({ start_trim_mm: endTrimStart.value, end_trim_mm: endTrimEnd.value }))
   formData.append('subdivision_level', subdivisionLevel.value)
   formData.append('sample_interval', sampleInterval.value)
+  if (straightProbeEnabled.value) {
+    formData.append('measurement', JSON.stringify(straightMeasurementPayload()))
+  }
 
   try {
     const res = await ppApi.upload(formData)
@@ -2674,6 +2753,26 @@ watch(
 .upload-icon { font-size: 22px; color: #409eff; }
 .upload-label { margin-top: 4px; font-size: 12px; color: #303133; }
 .upload-hint { font-size: 10px; color: #909399; margin-top: 2px; }
+
+/* 直线段预测量（实验） */
+.straight-panel {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: #fafbfc;
+}
+.straight-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #606266; cursor: pointer; }
+.straight-body { display: grid; gap: 6px; margin-top: 6px; }
+.straight-body select {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  background: #f5f7fa;
+  color: #000;
+  -webkit-text-fill-color: #000;
+  font-size: 12px;
+}
 
 .analyze-btn {
   width: 100%;

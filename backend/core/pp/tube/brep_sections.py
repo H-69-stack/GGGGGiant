@@ -7,10 +7,10 @@ and is not a 3-D surface-normal thickness on steep longitudinal tapers.
 """
 from __future__ import annotations
 
-import os
-
 import numpy as np
 from shapely.geometry import Polygon, LineString
+
+from core.common.env import env_bool
 
 from .geometry import orthonormal_basis
 
@@ -19,12 +19,7 @@ from .geometry import orthonormal_basis
 # 实测 24TK_1324-1 同一批 20 站 0.262 → 0.141 s/站（布尔 228 → 107 ms，2.1×），
 # 面积/轮廓点数/壁厚逐位一致。若遇到并发或稳定性问题，用
 # GTAPP_OCCT_PARALLEL=0 回退到串行（进程内有效，需重启服务）。
-_RUN_PARALLEL = os.environ.get("GTAPP_OCCT_PARALLEL", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-)
+_RUN_PARALLEL = env_bool("GTAPP_OCCT_PARALLEL", True)
 
 
 

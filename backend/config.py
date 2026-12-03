@@ -15,7 +15,6 @@ FRONTEND_DIST_DIR = os.path.normpath(FRONTEND_DIST_DIR)
 # Runtime data directory (must be defined before DB paths)
 _data_override = os.environ.get('GTAPP_DATA_DIR', '').strip()
 DATA_DIR = _data_override if _data_override else os.path.join(BASE_DIR, 'data')
-UPLOADS_DIR = os.path.join(DATA_DIR, 'uploads')
 CACHE_DIR = os.path.join(DATA_DIR, 'cache')
 EXPORTS_DIR = os.path.join(DATA_DIR, 'exports')
 
@@ -28,12 +27,8 @@ TP_MOLD_DIR = os.path.join(DATABASE_DIR, 'tp-mold')
 
 # Static files
 STATIC_DIR = os.path.join(BASE_DIR, 'static')
-DXF_TEMPLATES_DIR = os.path.join(STATIC_DIR, 'dxf_templates')
-IMAGES_DIR = os.path.join(STATIC_DIR, 'images')
 
 # License
-# 旧版明文许可证（已废弃，仅保留路径以便兼容）
-LICENSE_JSON_PATH = os.path.join(STATIC_DIR, 'license.json')
 # 新版签名许可证文件（由开发侧发证工具签发，绑定服务器硬件指纹）
 _default_license = (
     os.path.join(INSTALL_ROOT, 'license', 'license.dat')
@@ -79,21 +74,32 @@ COOKIE_SECURE = os.environ.get('GTAPP_COOKIE_SECURE', '0') == '1'
 SINGLE_SESSION = os.environ.get('GTAPP_SINGLE_SESSION', '0') == '1'
 
 # Process Planning (PP)
-PP_DB_DIR = os.path.join(DATABASE_DIR, 'pp')
-PP_TUBE_DB = os.path.join(PP_DB_DIR, 'tube_analysis.db')
+PP_TUBE_DB = os.path.join(DATABASE_DIR, 'pp', 'tube_analysis.db')
 # 工艺设计数据库：保存优化后的工艺参数设计，供下游模块（普通抽/TP抽/Taper/硬模成型）使用。
-PP_DESIGN_DB = os.path.join(PP_DB_DIR, 'pp_design.db')
-PP_UPLOADS_DIR = os.path.join(UPLOADS_DIR, 'pp')
+PP_DESIGN_DB = os.path.join(DATABASE_DIR, 'pp', 'pp_design.db')
+PP_UPLOADS_DIR = os.path.join(DATA_DIR, 'uploads', 'pp')
 PP_MESH_CACHE_DIR = os.path.join(CACHE_DIR, 'pp', 'mesh')
 # Permanent storage for source files referenced by saved DB records.
 PP_TUBE_SAVED_DIR = os.path.join(DATA_DIR, 'pp_saved_sources')
 
-# Output root for generated files
-OUTPUT_ROOT = os.path.join(DATA_DIR, 'exports')
 
-# Ensure runtime directories exist
-for d in [UPLOADS_DIR, CACHE_DIR, EXPORTS_DIR, PP_DB_DIR, PP_UPLOADS_DIR, PP_MESH_CACHE_DIR, PP_TUBE_SAVED_DIR]:
-    os.makedirs(d, exist_ok=True)
+def ensure_directories() -> None:
+    """确保运行期数据目录存在。
+
+    原先在 import config 时就无条件建目录，导入即产生文件系统副作用；
+    改为由应用入口（``app.create_app()`` 与 ``run_*.py``）显式调用。
+    目录集合与创建语义（exist_ok、父目录一并创建）与旧实现一致。
+    """
+    for d in (
+        os.path.join(DATA_DIR, 'uploads'),   # 上传根目录
+        CACHE_DIR,
+        EXPORTS_DIR,
+        os.path.join(DATABASE_DIR, 'pp'),    # 工艺数据库目录
+        PP_UPLOADS_DIR,
+        PP_MESH_CACHE_DIR,
+        PP_TUBE_SAVED_DIR,
+    ):
+        os.makedirs(d, exist_ok=True)
 
 
 class Config:

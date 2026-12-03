@@ -186,6 +186,29 @@ def _analysis_dict(analysis: Any) -> dict:
     raise TypeError(f"无法识别的测量结果类型：{type(analysis).__name__}")
 
 
+def _qa_overlay(
+    part: str,
+    analysis: dict,
+    *,
+    log: Optional[Callable[[str], None]] = None,
+) -> tuple[dict, dict]:
+    """套用工艺页 QA 修正后的形线（见 :mod:`core.entity.qa_overlay`）。
+
+    取不到 QA 记录、或 QA 层自身出错时**原样返回** ``analysis``：成型/扩口/压扁/压弯
+    的导出绝不能因为 QA 覆盖失败而整体失败（与"单类失败只记 skipped"同一条纪律）。
+    """
+    try:
+        from . import qa_overlay
+    except Exception as exc:  # pragma: no cover - 只可能出现在残缺安装里
+        _emit(log, f"[{part}] QA 覆盖层不可用：{type(exc).__name__}: {exc}")
+        return analysis, {"applied": False, "reason": f"import 失败：{exc}"}
+    try:
+        return qa_overlay.apply(part, analysis, log=log)
+    except Exception as exc:
+        _emit(log, f"[{part}] QA 覆盖失败，改用原始实测：{type(exc).__name__}: {exc}")
+        return analysis, {"applied": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 # ---------------------------------------------------------------------------
 # S0 · 测量
 # ---------------------------------------------------------------------------
@@ -196,14 +219,20 @@ def _meta_from_analysis(analysis: dict, end_treatment: str) -> dict:
     sections = analysis.get("sections_full") or []
     quality = analysis.get("analysis_quality") or {}
     wall = analysis.get("wall_thickness_stats") or {}
+    measured_sections = [s for s in sections
+                         if (s or {}).get("measurement_status") != "extrapolated"
+                         and not (s or {}).get("straight_fill")]
     meta = {
         "engine": quality.get("engine"),
         "center_line_length_mm": round(_f(analysis.get("center_line_length")), 3),
         "stations": len(sections),
-        # 与 run_outer_cavity 一致：外推站位不算「实测」
-        "measured_stations": sum(
-            1 for s in sections if (s or {}).get("measurement_status") != "extrapolated"
+        # 外推站位与直线段填充站位都不是实测读数（与 run_outer_cavity 口径一致）。
+        "measured_stations": len(measured_sections),
+        "fill_stations": sum(1 for s in sections if (s or {}).get("straight_fill")),
+        "extrapolated_stations": sum(
+            1 for s in sections if (s or {}).get("measurement_status") == "extrapolated"
         ),
+        "straight_fill": quality.get("straight_fill"),
         "station_step_mm": quality.get("station_step_mm"),
         "max_normal_deviation_deg": quality.get("max_normal_deviation_deg"),
         "max_centroid_residual_mm": quality.get("max_centroid_residual_mm"),
@@ -656,6 +685,9 @@ def export_models(
         _emit(log, f"[{part}] {key} 跳过：{reason}")
 
     analysis_dict = _analysis_dict(analysis)
+    # --- 套用工艺页 QA 修正后的形线（件号 → tube_analysis 里最近一条 QA 记录）：
+    # 长度修正 + 周长缩放都复用 profile_qa 的同一套实现；取不到 QA 时原样返回。
+    analysis_dict, qa_info = _qa_overlay(part, analysis_dict, log=log)
     sections = analysis_dict.get("sections_full") or []
     if not isinstance(sections, list) or len(sections) < 2:
         reason = f"测量结果缺少 sections_full（现有 {len(sections) if sections else 0} 个站位）"
@@ -756,6 +788,12 @@ def export_models(
         )
         if model.op in axis_source and key in ("压扁_压扁模型", "压弯_压弯模型"):
             record["axis_source"] = axis_source[model.op]
+        # 数据来源留痕：QA 覆盖生效时标注 tube_id / 站位变化，便于报告与追溯。
+        if qa_info.get("applied"):
+            record["data_source"] = "qa"
+            record["qa_tube_id"] = qa_info.get("tube_id")
+        else:
+            record["data_source"] = "measured"
         results[key] = contracts.json_safe(record)
         _emit(
             log,

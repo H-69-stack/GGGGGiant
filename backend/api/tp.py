@@ -218,31 +218,6 @@ def load_tube():
         os.unlink(tmp_path)
 
 
-@tp_bp.route('/compute-profile', methods=['POST'])
-def compute_profile():
-    """Compute TP profile from centerline-perimeter data."""
-    data = request.get_json(silent=True) or {}
-    centerline_data = data.get('centerline_perimeter_data') or []
-    tube_params = data.get('tube_params') or []
-    if not centerline_data:
-        return jsonify({'success': False, 'message': '缺少中心线周长数据'}), 400
-    result = compute_tp_profile(centerline_data, tube_params)
-    if not result.get('success'):
-        return jsonify({'success': False, 'message': result.get('message', '形线计算失败')}), 400
-    return jsonify({
-        'success': True,
-        'profile_ready': True,
-        'profile_data': result.get('profile_data', []),
-        'T_D_length': result.get('T_D_length'),
-        'D_length': result.get('D_length'),
-        'T_D_diam': result.get('T_D_diam'),
-        'D_diam': result.get('D_diam'),
-        'T_L': result.get('T_L'),
-        'TP_segment_length': result.get('TP_segment_length'),
-        'TP_segment_source': result.get('TP_segment_source'),
-    })
-
-
 @tp_bp.route('/analyze-stl', methods=['POST'])
 def analyze_stl():
     """Analyze uploaded STL and compute TP profile."""

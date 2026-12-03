@@ -96,11 +96,24 @@ def existing_design(part: str) -> Optional[dict]:
 # ----------------------------------------------------------------- 输入构造
 
 
-def _sections(part: str, out_root: Optional[str] = None) -> tuple[list[dict], dict]:
+def _sections(
+    part: str,
+    out_root: Optional[str] = None,
+    memo: Optional[dict] = None,
+) -> tuple[list[dict], dict]:
     path = _find_measured(part, out_root)
     if path is None:
         raise FileNotFoundError(f"未找到 {part} 的测量缓存（先跑一次测量）")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data: Optional[dict] = None
+    if isinstance(memo, dict) and memo.get("measured_path") == str(path):
+        cached = memo.get("measured_data")
+        data = cached if isinstance(cached, dict) else None
+    if data is None:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(memo, dict):
+            # 同一请求里 api/entity.py 已完成解析时复用，避免重复读 60–154 MB JSON。
+            memo["measured_path"] = str(path)
+            memo["measured_data"] = data
     sections = data.get("sections_full") or []
     if not sections:
         raise ValueError(f"{part} 的测量缓存没有 sections_full")
@@ -163,8 +176,15 @@ def _straight_length(rows: list[dict[str, float]]) -> float:
 _STRAIGHT_CACHE: dict[tuple[str, str, float], float] = {}
 
 
-def straight_length_for(part: str, out_root: Optional[str] = None) -> float:
-    """直线段 L4（按测量文件 mtime 缓存），供路线推荐统一口径使用。"""
+def straight_length_for(
+    part: str,
+    out_root: Optional[str] = None,
+    memo: Optional[dict] = None,
+) -> float:
+    """直线段 L4（按测量文件 mtime 缓存），供路线推荐统一口径使用。
+
+    ``memo`` 是同一请求内的测量缓存字典；命中时直接复用已解析的 measured JSON。
+    """
     path = _find_measured(part, out_root)
     if path is None:
         raise FileNotFoundError(f"未找到 {part} 的测量缓存")
@@ -172,7 +192,7 @@ def straight_length_for(part: str, out_root: Optional[str] = None) -> float:
     cached = _STRAIGHT_CACHE.get(key)
     if cached is not None:
         return cached
-    sections, _data = _sections(part, out_root)
+    sections, _data = _sections(part, out_root, memo)
     value = _straight_length(_wall_rows(sections))
     _STRAIGHT_CACHE[key] = value
     return value

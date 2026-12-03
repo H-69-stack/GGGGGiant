@@ -17,12 +17,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
 import time
 import uuid
-from typing import Any, Optional
+from typing import Optional
 
-from . import checks, contracts, settings
+from . import contracts, settings
 
 #: 工序 → 默认模型键（扩口的芯轴单独指定）
 MODEL_BY_OP = {

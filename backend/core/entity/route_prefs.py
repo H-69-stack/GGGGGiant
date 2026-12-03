@@ -37,7 +37,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 PREF_FILENAME = "route_prefs.json"
 

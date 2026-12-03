@@ -258,5 +258,54 @@ class ExpandRowsTest(unittest.TestCase):
         self.assertEqual(info['sources'].get('extrapolated'), 1)
 
 
+class StraightOptionsTest(unittest.TestCase):
+    """直线段预测量选项（GTAPP_STRAIGHT_*）：默认关闭、请求级 > 环境、夹取边界。"""
+
+    _KEYS = ('GTAPP_STRAIGHT_PROBES', 'GTAPP_STRAIGHT_FILL', 'GTAPP_STRAIGHT_END_MM',
+             'GTAPP_STRAIGHT_SPAN_MM', 'GTAPP_STRAIGHT_CURV_RADIUS_MM',
+             'GTAPP_STRAIGHT_PERIM_MM', 'GTAPP_STRAIGHT_WALL_MM', 'GTAPP_STRAIGHT_RADIAL_MM')
+
+    def _clean(self, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in self._KEYS}
+        env.update({k: str(v) for k, v in extra.items()})
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_default_is_feature_off(self):
+        with self._clean():
+            self.assertEqual(station_plan.straight_probe_count(), 0)
+            self.assertEqual(station_plan.straight_fill_mode(), 'const')
+            options = station_plan.straight_options()
+        self.assertEqual(options['probes'], 0)
+        self.assertAlmostEqual(options['span_mm'], station_plan.DEFAULT_STRAIGHT_SPAN_MM)
+        self.assertAlmostEqual(options['end_mm'], station_plan.DEFAULT_STRAIGHT_END_MM)
+
+    def test_env_and_explicit_precedence(self):
+        with self._clean(GTAPP_STRAIGHT_PROBES='30', GTAPP_STRAIGHT_SPAN_MM='80'):
+            self.assertEqual(station_plan.straight_probe_count(), 30)
+            self.assertAlmostEqual(station_plan.straight_span_mm(), 80.0)
+            self.assertEqual(station_plan.straight_probe_count(explicit=12), 12)
+            self.assertAlmostEqual(station_plan.straight_span_mm(explicit=20.0), 20.0)
+        with self._clean(GTAPP_STRAIGHT_PROBES='auto'):
+            self.assertEqual(station_plan.straight_options()['probes'], 'auto')
+
+    def test_fill_mode_aliases_and_off(self):
+        with self._clean(GTAPP_STRAIGHT_FILL='linear'):
+            self.assertEqual(station_plan.straight_fill_mode(), 'linear')
+            self.assertEqual(station_plan.straight_fill_mode(explicit='const'), 'const')
+        with self._clean(GTAPP_STRAIGHT_FILL='off'):
+            self.assertEqual(station_plan.straight_fill_mode(), 'off')
+
+    def test_clamps(self):
+        with self._clean():
+            self.assertEqual(station_plan.straight_probe_count(explicit=999),
+                             station_plan.MAX_STRAIGHT_PROBES)
+            self.assertAlmostEqual(station_plan.straight_span_mm(explicit=1),
+                                   station_plan.MIN_STRAIGHT_SPAN_MM)
+            self.assertAlmostEqual(station_plan.straight_span_mm(explicit=999),
+                                   station_plan.MAX_STRAIGHT_SPAN_MM)
+            self.assertAlmostEqual(station_plan.straight_end_fine_mm(explicit=-5), 0.0)
+            self.assertAlmostEqual(station_plan.straight_end_fine_mm(explicit=99), 50.0)
+
+
 if __name__ == '__main__':
     unittest.main()

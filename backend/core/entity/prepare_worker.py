@@ -143,6 +143,21 @@ def run_job(job: dict) -> dict:
             path = os.path.join(str(models_dir), "%s.stp" % key)
         models[key] = os.path.abspath(path)
 
+    # 数据来源留痕：pipe / selfref 路吃的是这里导出的 00_models STEP，
+    # 报告里要能看出那一步用的到底是 QA 修正形线还是原始实测。
+    sources = {}
+    for key, record in exported.items():
+        if not isinstance(record, dict) or record.get("status") != "ok":
+            continue
+        entry = {
+            "data_source": record.get("data_source") or "measured",
+        }
+        if record.get("qa_tube_id") is not None:
+            entry["qa_tube_id"] = record.get("qa_tube_id")
+        if record.get("axis_source"):
+            entry["axis_source"] = record.get("axis_source")
+        sources[str(key)] = entry
+
     skipped = {
         key: record.get("reason")
         for key, record in exported.items()
@@ -162,6 +177,8 @@ def run_job(job: dict) -> dict:
     }
     if skipped:
         result["skipped"] = skipped
+    if sources:
+        result["data_sources"] = sources
     return result
 
 

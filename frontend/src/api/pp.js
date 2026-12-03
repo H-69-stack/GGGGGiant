@@ -67,9 +67,6 @@ export const ppApi = {
       confirmed_by: confirmedBy,
     })
   },
-  qaXlsxTemplateUrl() {
-    return '/api/pp/qa/xlsx-template'
-  },
   qaDownloadTemplate() {
     return api.get('/api/pp/qa/xlsx-template', { responseType: 'blob' })
   },

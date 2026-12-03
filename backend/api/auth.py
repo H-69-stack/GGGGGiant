@@ -341,6 +341,11 @@ def resolve_current_user():
 
 
 def _current_user():
+    # app.py 的 before_request 已解析过登录态并写入 request.current_user，
+    # 这里优先复用，避免每个请求重复查询一次 UserDB（多一次 sqlite 连接）。
+    cached = getattr(request, 'current_user', None)
+    if cached is not None:
+        return cached
     return resolve_current_user()
 
 

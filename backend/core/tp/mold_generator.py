@@ -5,8 +5,6 @@ from config import DATA_DIR
 from core.common.solid_geometry import revolve_profile, mesh_from_shape, step_bytes
 from core.rfm.processors import perimeter_series
 
-_SMALL_END_OUTER_R = 47.5
-_LARGE_END_OUTER_R = 62.5
 
 
 def _build_mold_polygon(T_L, T_d, T_D, profile_z, profile_r):

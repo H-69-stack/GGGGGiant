@@ -108,13 +108,28 @@ def part_paths(out_root: Path | str, part: str) -> dict:
     return paths
 
 
-def measurement_signature() -> str:
-    """测量参数签名（``GTAPP_STATION_MM`` / ``GTAPP_STATION_GRID``）。
+def _straight_options_from_env():
+    """读取直线段预测量环境变量（``GTAPP_STRAIGHT_*``）；延迟导入避免循环依赖。"""
+    try:
+        from ..pp.tube.station_plan import straight_options
+    except Exception:  # pragma: no cover - 极端导入环境（如独立脚本）降级为不读环境变量
+        return None
+    try:
+        return straight_options()
+    except Exception:  # pragma: no cover - 环境变量非法时按默认关闭处理
+        return None
 
-    默认 1 mm 实测 + 1 mm 归档时返回空串，历史缓存文件名保持不变；
-    其它组合加 ``s<步距>g<归档步距>`` 后缀。缓存文件名必须带上它，
-    否则把 ``GTAPP_STATION_MM=3`` 打开后会直接命中 1 mm 的旧缓存，
-    页面显示 0.0 s 且拿到的仍是 1 mm 读数。
+
+def measurement_signature(step_mm=None, grid=None, straight=None) -> str:
+    """测量参数签名（``GTAPP_STATION_MM`` / ``GTAPP_STATION_GRID`` / 直线段预测量）。
+
+    默认 1 mm 实测 + 1 mm 归档 + 直线段预测量关闭时返回空串，历史缓存文件名保持不变；
+    其它组合追加 ``s<步距>g<归档步距>`` 与 ``p<判定站>f<填充模式>e<端部>sp<span>`` 后缀。
+    缓存文件名必须带上它，否则打开 ``GTAPP_STATION_MM=3`` 或直线段预测量后会直接命中
+    旧缓存，页面显示 0.0 s 且拿到的仍是旧的测量口径读数。
+
+    ``step_mm`` / ``grid`` / ``straight`` 可显式传入（请求级参数优先于环境变量）；
+    不传时保持历史行为：只读 ``GTAPP_STATION_MM`` / ``GTAPP_STATION_GRID``。
     """
     def _value(name: str) -> float:
         try:
@@ -123,11 +138,36 @@ def measurement_signature() -> str:
             return 0.0
         return raw if raw > 0 else 0.0
 
-    station = _value("GTAPP_STATION_MM") or 1.0
-    grid = _value("GTAPP_STATION_GRID") or 1.0
-    if abs(station - 1.0) < 1e-9 and abs(grid - 1.0) < 1e-9:
-        return ""
-    return f"s{station:g}g{grid:g}"
+    def _resolve(name: str, explicit) -> float:
+        if explicit is None:
+            return _value(name)
+        try:
+            raw = float(explicit)
+        except (TypeError, ValueError):
+            return 0.0
+        return raw if raw > 0 else 0.0
+
+    station = _resolve("GTAPP_STATION_MM", step_mm) or 1.0
+    grid = _resolve("GTAPP_STATION_GRID", grid) or 1.0
+    parts = []
+    if abs(station - 1.0) > 1e-9 or abs(grid - 1.0) > 1e-9:
+        parts.append(f"s{station:g}g{grid:g}")
+
+    options = straight if isinstance(straight, dict) else _straight_options_from_env()
+    if isinstance(options, dict):
+        probes = options.get("probes", 0)
+        fill = str(options.get("fill_mode") or "off")
+        probe_count = 0 if probes in (None, "", "off", "false", "no", "none") else probes
+        if fill != "off" and probe_count not in (0, "0"):
+            probe_text = ("auto" if isinstance(probes, str)
+                          else f"{int(probes)}")
+            try:
+                end_mm = float(options.get("end_mm") or 0.)
+                span_mm = float(options.get("span_mm") or 0.)
+            except (TypeError, ValueError):
+                end_mm, span_mm = 0., 0.
+            parts.append(f"p{probe_text}f{fill}e{end_mm:g}sp{span_mm:g}")
+    return "_".join(parts)
 
 
 def measured_path(part: str, end_treatment: str, out_root: Path | str | None = None) -> Path:

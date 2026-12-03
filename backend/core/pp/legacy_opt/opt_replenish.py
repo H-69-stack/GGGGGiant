@@ -8,9 +8,10 @@ import time
 from core.pp.process_length import require_process_length
 # 导入通用遗传算法类
 from .ga_opt import run_multiple_optimizations
+from .common import LegacyOptCommonMixin
 
 #5.10 21:40 修改外径计算直径方式，忽略前5mm
-class OPT_Replenish:
+class OPT_Replenish(LegacyOptCommonMixin):
     """管件成型工艺参数优化器，使用遗传算法求解最优工艺参数"""
 
     DEFAULT_WEIGHTS = {
@@ -546,33 +547,6 @@ class OPT_Replenish:
     #     self.optimization_results = optimization_result
     #
     #     return optimization_result
-
-    def _get_solution_description(self, index, fitness):
-        """根据方案索引和适应度生成描述"""
-        descriptions = [
-            "方案一",  # 对应索引0
-            "方案二",  # 对应索引1
-            "方案三"  # 对应索引2
-        ]
-        # 确保索引与下拉框匹配
-        # 下拉框显示的是方案1，2，3（对应实际索引值1，2，3）
-        # 而descriptions数组索引是0，1，2
-        actual_index = 0
-        if index == 0:
-            actual_index = 0  # 最佳方案 - 显示为"方案一"
-        elif index == 1:
-            actual_index = 0  # 方案1 - 显示为"方案一"
-        elif index == 2:
-            actual_index = 1  # 方案2 - 显示为"方案二"
-        elif index == 3:
-            actual_index = 2  # 方案3 - 显示为"方案三"
-        else:
-            # 防止索引越界，默认使用最后一个描述
-            actual_index = min(index - 1, len(descriptions) - 1)
-            if actual_index < 0:
-                actual_index = 0
-
-        return descriptions[actual_index]
 
 
 

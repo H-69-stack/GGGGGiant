@@ -371,11 +371,13 @@ def run_prepare(
         seconds = round(time.monotonic() - started, 3)
         _emit(log, "[%s] prepare 子进程退出 0（%.1f s，%d 类模型）"
               % (part, seconds, len(models_out)))
+        sources = result.get("data_sources")
         return {
             "models": models_out,
             "measured_path": str(result.get("measured_path") or ""),
             "seconds": seconds,
             "cached": bool(result.get("cached")),
+            "data_sources": dict(sources) if isinstance(sources, dict) else {},
         }
     finally:
         proc_control.unregister(proc)

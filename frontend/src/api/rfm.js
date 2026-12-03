@@ -43,6 +43,19 @@ export const rfmApi = {
     return api.post(`/api/rfm/v1/cancel/${taskId}`)
   },
 
+  /** 成型 c1：准备 c1 测量缓存（缺失时后台测量；已有缓存直接复用） */
+  prepareC1(sessionId, force = false) {
+    return api.post('/api/rfm/c1/prepare', { session_id: sessionId, force })
+  },
+
+  c1Status(taskId) {
+    return api.get(`/api/rfm/c1/status/${taskId}`)
+  },
+
+  c1Cancel(taskId) {
+    return api.post(`/api/rfm/c1/cancel/${taskId}`)
+  },
+
   downloadMandrel(sessionId) {
     return api.get(`/api/rfm/download-mandrel/${sessionId}`, { responseType: 'blob' })
   },
@@ -64,16 +77,6 @@ export const rfmApi = {
   /** Download belling cavity as STEP */
   downloadCavity(sessionId) {
     return api.get(`/api/rfm/download-cavity/${sessionId}`, { responseType: 'blob' })
-  },
-
-  /** @deprecated use download() — kept for any legacy callers */
-  downloadUrl(sessionId) {
-    return `/api/rfm/download/${sessionId}`
-  },
-
-  /** Download belling cavity as STEP */
-  downloadCavityUrl(sessionId) {
-    return `/api/rfm/download-cavity/${sessionId}`
   },
 
   /** Preview generated STL (for iframe / quick view) */

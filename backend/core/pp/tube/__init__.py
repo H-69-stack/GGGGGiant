@@ -23,10 +23,13 @@ output schema, suitable for the
 existing front-end & downstream optimization code.
 """
 
+import logging
 from typing import Callable, Optional
 
 from .stl_engine import analyze_stl_tube
 from .stp_engine import analyze_stp_tube
+
+logger = logging.getLogger(__name__)
 
 
 def analyze_tube(
@@ -38,6 +41,10 @@ def analyze_tube(
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     end_treatment: Optional[dict] = None,
+    straight_probes=None,
+    straight_fill=None,
+    straight_end_mm=None,
+    straight_span_mm=None,
 ):
     """Dispatch to the correct engine.
 
@@ -49,13 +56,22 @@ def analyze_tube(
         sparse_step_mm: arc-length step for the sparse sections used by
             the 3D viewport (default 25 mm).
         progress_callback: optional callable(pct:int, message:str).
+        straight_probes / straight_fill / straight_end_mm / straight_span_mm:
+            request-level 直线段预测量 parameters for the STEP engine (None
+            falls back to GTAPP_STRAIGHT_* env vars; default is off). The STL
+            engine cannot probe native sections, so explicit values are
+            ignored with a warning there.
     """
     algorithm = (algorithm or "A").upper()
     if algorithm not in ("A", "B"):
         return {"error": f"未知算法: {algorithm}"}
 
     file_type = (file_type or "").lower()
+    straight_args = (straight_probes, straight_fill, straight_end_mm, straight_span_mm)
     if file_type == "stl":
+        if any(value is not None for value in straight_args):
+            logger.warning("STL 引擎不支持直线段预测量，已忽略 straight_* 参数: %s",
+                           file_path)
         return analyze_stl_tube(
             file_path,
             algorithm=algorithm,
@@ -69,6 +85,10 @@ def analyze_tube(
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
             end_treatment=end_treatment,
+            straight_probes=straight_probes,
+            straight_fill=straight_fill,
+            straight_end_mm=straight_end_mm,
+            straight_span_mm=straight_span_mm,
         )
     return {"error": f"不支持的文件类型: {file_type}"}
 

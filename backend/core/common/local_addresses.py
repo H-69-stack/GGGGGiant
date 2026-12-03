@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import ipaddress
-import os
 import platform
 import re
 import socket
 import subprocess
 from typing import List
+
+from core.common.env import env_int
 
 
 def _is_usable_lan_ip(ip: str) -> bool:
@@ -89,10 +90,7 @@ def get_lan_ipv4_addresses() -> List[str]:
 
 def get_app_port() -> int:
     # Giant-Unified 默认 5890（原程序 5880 保留给它自己，两者可同时运行）。
-    try:
-        return int(os.environ.get('APP_PORT', '5890'))
-    except (TypeError, ValueError):
-        return 5890
+    return env_int('APP_PORT', 5890)
 
 
 def build_access_urls(port: int | None = None) -> dict:

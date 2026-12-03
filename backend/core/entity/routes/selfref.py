@@ -771,6 +771,33 @@ def available() -> bool:
     return True
 
 
+def _model_data_source(spec: ModelSpec, ctx: PipelineContext) -> dict:
+    """该模型 STEP 的来源（``qa`` / ``measured``），由 prepare/导出阶段记在 ctx 上。
+
+    selfref 保形的底模是 ``00_models/<键>.stp``；那份 STEP 由 ``export_models``
+    生成，QA 覆盖是否生效只有那里知道。取不到就不写，报告里保持原样。
+    """
+    store = getattr(ctx, "_entity_data_sources", None)
+    if not isinstance(store, dict) or not store:
+        return {}
+    key = str(getattr(spec, "key", "") or "")
+    entry = store.get(str(getattr(spec, "part", "") or ""))
+    if not isinstance(entry, dict):
+        for value in store.values():  # 件号对不上时退一步按 key 找
+            if isinstance(value, dict) and isinstance(value.get(key), dict):
+                entry = value
+                break
+    if not isinstance(entry, dict):
+        return {}
+    record = entry.get(key)
+    if not isinstance(record, dict):
+        return {}
+    out = {"data_source": record.get("data_source") or "measured"}
+    if record.get("qa_tube_id") is not None:
+        out["qa_tube_id"] = record.get("qa_tube_id")
+    return out
+
+
 def run(spec: ModelSpec, ctx: PipelineContext) -> RouteResult:
     """c1 路的 selfref 分支：``reference_step or step`` → ``10_c1/<key>__c1.step``。
 
@@ -832,6 +859,11 @@ def run(spec: ModelSpec, ctx: PipelineContext) -> RouteResult:
         result.status = "ok"
         result.step = info["step"]
         result.artifacts = {"step": info["step"]}
+        source = _model_data_source(spec, ctx)
+        if source:
+            # 这一路的输入是 00_models 的形腔 STEP，来源只有导出时才清楚；
+            # 透传出来才能判断「保形的底模到底是 QA 形线还是原始实测」。
+            result.artifacts.update(source)
         result.ref_volume_mm3 = info["ref_volume_mm3"]
         chosen = info["direction"] if direction is None else direction
         if chosen is not None:

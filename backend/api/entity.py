@@ -26,11 +26,13 @@ orchestrator 由 S7 并行开发，本文件只在函数内部 import，缺失�
 """
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
 import re
 import sqlite3
+import statistics
 import threading
 import time
 import traceback
@@ -40,6 +42,8 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
+
+from core.entity.section_flags import is_fill_section
 
 entity_bp = Blueprint('entity', __name__)
 
@@ -1463,24 +1467,49 @@ def _route_steps(part, meta, end_treatment, design):
     return steps
 
 
-def _profile_cache_path(out_root, part):
-    return Path(out_root) / '_cache' / f'{_safe_name(part)}_profile.json'
+def _profile_cache_path(out_root, part, signature=''):
+    suffix = f'_{signature}' if signature else ''
+    return Path(out_root) / '_cache' / f'{_safe_name(part)}_profile{suffix}.json'
 
 
-def _profile_for(part, end_treatment, out_root, measured=None):
-    """实测型线与壁厚（读测量缓存，结果按测量文件时间戳做小缓存）。"""
+def _measured_data(measured, memo=None):
+    """读取测量缓存 JSON；同一请求里按 ``memo`` 复用（60–154 MB，避免重复解析）。
+
+    ``memo`` 与 ``core.entity.design_gen`` / ``core.entity.process_summary`` 共用同一
+    ``measured_path`` / ``measured_data`` 键，保证一次请求只解析一份 measured JSON。
+    """
+    path = Path(measured)
+    if isinstance(memo, dict) and memo.get('measured_path') == str(path):
+        cached = memo.get('measured_data')
+        if isinstance(cached, dict):
+            return cached
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if isinstance(memo, dict):
+        memo['measured_path'] = str(path)
+        memo['measured_data'] = data
+    return data
+
+
+def _profile_for(part, end_treatment, out_root, measured=None, memo=None):
+    """实测型线与壁厚（读测量缓存，结果按测量文件时间戳做小缓存）。
+
+    直段预测量插入的 ``straight_fill`` 虚拟截面只服务几何（放样 / 体积），
+    不计入实测统计：站点数、壁厚、周长、状态计数都只统计真实测量行。
+    """
     settings = _settings()
     out_root = Path(out_root)
     measured = Path(measured or settings.measured_path(part, end_treatment, out_root))
-    cache = _profile_cache_path(out_root, part)
+    cache = _profile_cache_path(out_root, part, settings.measurement_signature())
     if cache.is_file() and cache.stat().st_mtime >= measured.stat().st_mtime:
         try:
             return json.loads(cache.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             pass
 
-    data = json.loads(measured.read_text(encoding='utf-8'))
-    sections = data.get('sections_full') or []
+    data = _measured_data(measured, memo)
+    sections_all = data.get('sections_full') or []
+    sections = [item for item in sections_all if not is_fill_section(item)]
+    fill_stations = len(sections_all) - len(sections)
     centerline = data.get('center_line_points') or []
 
     stations = len(sections)
@@ -1521,18 +1550,28 @@ def _profile_for(part, end_treatment, out_root, measured=None):
     perimeters = [float(item['perimeter']) for item in sections
                   if isinstance(item.get('perimeter'), (int, float))]
 
+    wall_stats = data.get('wall_thickness_stats') or {}
+    median_mm = _round(wall_stats.get('median_mm'))
+    mean_mm = _round(wall_stats.get('mean_mm'))
+    if fill_stations and walls:
+        # 引擎的 wall_thickness_stats 含直段填充行；这里按真实测量行重算，
+        # 避免“等截面填充”把壁厚中位数/均值拉向填充值。
+        median_mm = _round(statistics.median(walls))
+        mean_mm = _round(statistics.fmean(walls))
+
     profile = {
         'success': True,
         'part': part,
         'measured': _file_entry(measured, out_root, f'{_safe_name(part)}_测量.json'),
         'station_count': stations,
+        'fill_station_count': fill_stations,
         'length_mm': _round(data.get('center_line_length')),
         'bbox': [_round(v) for v in (data.get('bounding_box') or [])],
         'wall': {
             'min_mm': _round(min(walls)) if walls else None,
             'max_mm': _round(max(walls)) if walls else None,
-            'median_mm': _round((data.get('wall_thickness_stats') or {}).get('median_mm')),
-            'mean_mm': _round((data.get('wall_thickness_stats') or {}).get('mean_mm')),
+            'median_mm': median_mm,
+            'mean_mm': mean_mm,
         },
         'perimeter': {
             'min_mm': _round(min(perimeters)) if perimeters else None,
@@ -1542,6 +1581,14 @@ def _profile_for(part, end_treatment, out_root, measured=None):
         'centerline': line,
         'series': series,
     }
+    analysis_quality = data.get('analysis_quality')
+    straight_fill = (
+        analysis_quality.get('straight_fill')
+        if isinstance(analysis_quality, dict) else None
+    )
+    if isinstance(straight_fill, dict) and straight_fill.get('enabled'):
+        # 单件流程页据此显示“等截面填充（非实测）”提示；关闭时不下发，保持旧响应。
+        profile['straight_fill'] = straight_fill
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(profile, ensure_ascii=False), encoding='utf-8')
@@ -1558,14 +1605,6 @@ def _round(value, digits=4):
 
 
 # ---------------------------------------------------------------- 单件流程
-
-#: 工序中文名（下载文件名用）
-_MODEL_OP_LABELS = {
-    'shaping': '成型',
-    'belling': '扩口',
-    'flattening': '压扁',
-    'bending': '压弯',
-}
 
 
 def _safe_name(text):
@@ -1681,7 +1720,7 @@ _ROUTE_GROUPS = (
 )
 
 
-def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
+def _route_plan_for(part, design=None, end_treatment=None, out_root=None, memo=None):
     """默认工艺路线目录（与「工艺参数优化」页同一套）+ 本件推荐值与已登记值。"""
     try:
         from core.pp.optimization import available_pp_methods, recommend_pp_method
@@ -1696,7 +1735,7 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
         contracts = _contracts()
         end_treatment = end_treatment or _end_treatment_for(part, ROUTE_PREF_MODEL)
         out_root = Path(out_root or settings.OUT_ROOT)
-        profile = _profile_for(part, end_treatment, out_root)
+        profile = _profile_for(part, end_treatment, out_root, memo=memo)
         length = float(profile.get('length_mm') or 0)
         per = [
             float(value)
@@ -1722,7 +1761,7 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
         # 631mm 的弯管误判成 ≥300mm 的长管。
         try:
             from core.entity import design_gen
-            l4 = float(design_gen.straight_length_for(part, out_root))
+            l4 = float(design_gen.straight_length_for(part, out_root, memo=memo))
         except Exception:  # noqa: BLE001
             l4 = 0.0
     line_length = max(0.0, length - l4)
@@ -1810,11 +1849,12 @@ def _c1_impl(part, key=ROUTE_PREF_MODEL, prefs=None):
     return 'C1外推'
 
 
-def _process_summary_for(part, measured, design, route_plan, out_root):
+def _process_summary_for(part, measured, design, route_plan, out_root, memo=None):
     """``core.entity.process_summary.build_process_summary`` 的带缓存包装。
 
     缓存键 = ``(measured mtime, size, design id)``；模块未就绪或生成失败时返回
-    ``(None, 错误文案)``，绝不把异常抛给接口。
+    ``(None, 错误文案)``，绝不把异常抛给接口。``memo`` 命中时复用同一请求里
+    已解析的 measured JSON，避免重复读 60–154 MB 文件。
     """
     try:
         from core.entity import process_summary
@@ -1832,12 +1872,17 @@ def _process_summary_for(part, measured, design, route_plan, out_root):
         if cached and cached[0] == cache_key:
             return cached[1], None
     try:
+        measured_data = _measured_data(measured, memo)
+    except (OSError, ValueError):
+        measured_data = None
+    try:
         summary = process_summary.build_process_summary(
             part=part,
             measured_path=str(measured),
             design=design,
             route_plan=route_plan,
             out_root=str(out_root),
+            measured_data=measured_data,
         )
     except Exception as exc:  # noqa: BLE001
         return None, f'process_summary 生成失败：{type(exc).__name__}: {exc}'
@@ -1871,15 +1916,17 @@ def _part_flow(part, out_root=None):
     measured = Path(settings.measured_path(part, end_treatment, out_root))
     results, report_path = _part_results(out_dir)
     design = _design_for(part)
+    # 同一请求内 measured JSON 只解析一次（60–154 MB），各下游共用 memo。
+    memo = {}
     try:
-        route_plan = _route_plan_for(part, design, end_treatment, out_root)
+        route_plan = _route_plan_for(part, design, end_treatment, out_root, memo=memo)
     except Exception as exc:  # noqa: BLE001
         route_plan = {'error': str(exc)}
 
     prefs = _load_route_prefs()
     try:
         process_summary, process_summary_error = _process_summary_for(
-            part, measured, design, route_plan, out_root)
+            part, measured, design, route_plan, out_root, memo=memo)
     except Exception as exc:  # noqa: BLE001 - 汇总视图永不因摘要失败
         process_summary, process_summary_error = None, f'{type(exc).__name__}: {exc}'
 
@@ -2210,12 +2257,16 @@ def _measurement_settings_payload() -> dict:
     try:
         step = float(station_step_mm())
         grid = float(station_grid_mm())
+        try:
+            signature = _settings().measurement_signature()
+        except Exception:  # noqa: BLE001 - 旧包没有该函数时退回历史口径
+            signature = f's{step:g}g{grid:g}'
         return {
             'station_step_mm': step,
             'station_grid_mm': grid,
             'coarse_step_mm': float(coarse_step_mm(step)),
             'correction_rounds': int(correction_rounds(step)),
-            'signature': f's{step:g}g{grid:g}',
+            'signature': signature,
         }
     except Exception:  # noqa: BLE001
         return {}
@@ -2252,20 +2303,6 @@ _UPLOAD_PROGRESS_RE = re.compile(r'(\d{1,3})\s*%')
 
 def _uploads_dir() -> Path:
     return Path(_settings().SRC_PARTS_DIR) / _UPLOAD_SUBDIR
-
-
-def _unique_upload_path(directory: Path, filename: str) -> Path:
-    """同名文件加 ``_2`` / ``_3`` … 后缀（不覆盖已有件）。"""
-    stem = Path(filename).stem or 'upload'
-    suffix = Path(filename).suffix or '.stp'
-    candidate = directory / f'{stem}{suffix}'
-    if not candidate.exists():
-        return candidate
-    for index in range(2, 1000):
-        candidate = directory / f'{stem}_{index}{suffix}'
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError('同名上传文件过多（已到 _999），请先清理 uploads/ 目录')
 
 
 def _upload_task_summary(task) -> dict:
@@ -2594,24 +2631,20 @@ def _clear_measured_cache(part: str) -> list:
     try:
         settings = _settings()
         out_root = Path(settings.OUT_ROOT)
-        for treatment in ('c1', 'v1'):
-            try:
-                path = Path(settings.measured_path(part, treatment, out_root))
-            except Exception:  # noqa: BLE001
-                continue
-            if path.is_file():
-                try:
-                    path.unlink()
-                    removed.append(str(path))
-                except OSError:
-                    pass
-        profile = out_root / '_cache' / f'{part}_profile.json'
-        if profile.is_file():
-            try:
-                profile.unlink()
-                removed.append(str(profile))
-            except OSError:
-                pass
+        cache_dir = out_root / '_cache'
+        # 缓存名可能带测量参数签名（如 `_s2g1` / `_p20fconst...`），按前缀通配清理，
+        # 否则切换口径后旧文件会一直留在磁盘上。
+        for stem in {str(part), _safe_name(part)}:
+            for pattern in (f'{glob.escape(stem)}_measured*.json',
+                            f'{glob.escape(stem)}_profile*.json'):
+                for path in sorted(cache_dir.glob(pattern)):
+                    if not path.is_file():
+                        continue
+                    try:
+                        path.unlink()
+                        removed.append(str(path))
+                    except OSError:
+                        pass
     except Exception:  # noqa: BLE001 - 清缓存失败不影响上传本身
         pass
     return removed

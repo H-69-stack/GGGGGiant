@@ -1,4 +1,5 @@
 import api from './index'
+import { saveBlob } from '../utils/download'
 
 /** 一体化流水线 API 封装（后端蓝图 /api/entity） */
 
@@ -122,10 +123,6 @@ export function getJobFiles(jobId) {
     .then((res) => res.data)
 }
 
-export function downloadUrl(relPath) {
-  return `/api/entity/download?path=${encodeURIComponent(relPath)}`
-}
-
 /**
  * 下载 out_root 内的 STEP / 报告。
  * 走 axios 以携带 X-Auth-Token，再用 blob 触发浏览器保存。
@@ -149,14 +146,7 @@ export async function downloadFile(relPath, name = '') {
     }
   }
 
-  const blobUrl = window.URL.createObjectURL(new Blob([res.data]))
-  const link = document.createElement('a')
-  link.href = blobUrl
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  window.URL.revokeObjectURL(blobUrl)
+  saveBlob(new Blob([res.data]), filename)
   return filename
 }
 
@@ -195,6 +185,5 @@ export default {
   getJobs,
   getJob,
   getJobFiles,
-  downloadUrl,
   downloadFile,
 }

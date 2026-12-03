@@ -28,7 +28,6 @@ rfm_bp = Blueprint('rfm', __name__, url_prefix='/api/rfm')
 logger = logging.getLogger(__name__)
 _SESS_DIR = os.path.join(DATA_DIR, 'rfm_sessions')
 os.makedirs(_SESS_DIR, exist_ok=True)
-_processor_cache = {}
 
 
 def _sess_file(sid):
@@ -124,49 +123,70 @@ def _require(sid):
 
 
 # ---------------------------------------------------------------------------
-# v1 口径：成型页选 121 时，先确保该件有 v1 测量缓存（没有就后台测）
+# 端部口径（c1 / v1）：成型外径形腔要实体化，先确保该件有对应口径的测量缓存。
+# 121 保形用 v1 口径，c1 外推用 c1 口径；缺缓存时后台测量，缓存与流水线共用。
 # ---------------------------------------------------------------------------
-_V1_TASKS = {}
-_V1_LOCK = threading.Lock()
-_V1_KEEP = 30
+_CALIBER_TASKS = {}
+_CALIBER_LOCK = threading.Lock()
+_CALIBER_KEEP = 30
+_CALIBER_END_TREATMENTS = ('c1', 'v1')
 
 
-def _v1_source(sess):
+def _design_part(design):
+    """设计记录 → 源管件件号：优先 source_file_name，退回源文件 basename。"""
+    name = str((design or {}).get('source_file_name') or '').strip()
+    src = str((design or {}).get('source_file_path') or '').strip()
+    stem = os.path.splitext(os.path.basename(name))[0].strip()
+    if not stem and src:
+        stem = os.path.splitext(os.path.basename(src))[0].strip()
+    if not stem:
+        raise ValueError('工艺设计缺少原始管件文件名，无法确定源管件')
+    return stem
+
+
+def _caliber_source(sess):
+    """会话关联的设计 → (源管件件号, 源 STP 路径, 设计记录)。"""
     design = get_pp_design(int(sess.get('design_id') or 0), PP_DESIGN_DB)
     if not design:
-        raise ValueError('工艺设计不存在，无法准备 v1 口径')
+        raise ValueError('工艺设计不存在，无法准备测量口径')
     src = design.get('source_file_path') or ''
     if not src or not os.path.isfile(src):
-        raise ValueError('工艺设计缺少原始管件文件，无法测量 v1 口径')
-    name = design.get('source_file_name') or os.path.basename(src)
-    part = os.path.splitext(os.path.basename(name))[0] or os.path.splitext(os.path.basename(src))[0]
-    return str(part), src, design
+        raise ValueError('工艺设计缺少原始管件文件，无法测量 c1/v1 口径')
+    return _design_part(design), src, design
 
 
-def _v1_cache(part):
+def _measured_cache(part, end_treatment):
     from core.entity import settings as entity_settings
-    return str(entity_settings.measured_path(part, 'v1'))
+    treatment = str(end_treatment or '').strip().lower()
+    if treatment not in _CALIBER_END_TREATMENTS:
+        raise ValueError(f'未知端部口径：{end_treatment}（可选：c1 / v1）')
+    return str(entity_settings.measured_path(part, treatment))
 
 
-def _v1_view(task):
+def _caliber_label(end_treatment):
+    return 'c1' if str(end_treatment or '').strip().lower() == 'c1' else 'v1'
+
+
+def _caliber_view(task):
     return {k: task.get(k) for k in (
         'task_id', 'status', 'progress', 'message', 'seconds', 'part',
-        'cached', 'error', 'started_at', 'measured_path',
+        'cached', 'error', 'started_at', 'measured_path', 'end_treatment',
     )}
 
 
-def _v1_update(task_id, **fields):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
+def _caliber_update(task_id, **fields):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
         if task is not None:
             task.update(fields)
 
 
-def _v1_worker(task_id, part, source, cache, force):
+def _caliber_worker(task_id, part, source, cache, force, end_treatment):
     from core.entity import prepare_proc, settings as entity_settings
+    treatment = _caliber_label(end_treatment)
     stop = threading.Event()
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
         if task is not None:
             task['_stop'] = stop
     state = {'pct': 0}
@@ -188,14 +208,14 @@ def _v1_worker(task_id, part, source, cache, force):
             state['pct'] = min(99, pct)
             fields['progress'] = state['pct']
         if fields:
-            _v1_update(task_id, **fields)
+            _caliber_update(task_id, **fields)
 
     started = time.time()
     try:
         result = prepare_proc.run_prepare(
             part=part,
             step=source,
-            end_treatment='v1',
+            end_treatment=treatment,
             out_root=str(entity_settings.OUT_ROOT),
             models=(),
             force=bool(force),
@@ -204,83 +224,124 @@ def _v1_worker(task_id, part, source, cache, force):
             timeout=7200.0,
             measure_only=True,
         )
-        _v1_update(
+        _caliber_update(
             task_id, status='done', progress=100,
             seconds=round(time.time() - started, 1),
             measured_path=result.get('measured_path'),
             cached=bool(result.get('cached')),
-            message='v1 测量完成',
+            message=f'{treatment} 测量完成',
         )
     except Exception as exc:  # noqa: BLE001 - 任务状态里报告
         cancelled = type(exc).__name__ == 'PrepareCancelled'
-        _v1_update(
+        _caliber_update(
             task_id,
             status='cancelled' if cancelled else 'error',
             seconds=round(time.time() - started, 1),
             error=None if cancelled else str(exc),
-            message='已取消' if cancelled else f'v1 测量失败：{exc}',
+            message='已取消' if cancelled else f'{treatment} 测量失败：{exc}',
         )
 
 
-def _start_v1(sess, force=False):
+def _start_caliber(sess, end_treatment, force=False):
+    treatment = _caliber_label(end_treatment)
     if sess.get('operation') != 'shaping':
-        raise ValueError('只有成型/外径形腔需要 v1 口径')
-    part, source, _design = _v1_source(sess)
-    cache = _v1_cache(part)
+        raise ValueError('只有成型/外径形腔需要准备测量口径')
+    part, source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, treatment)
     if os.path.isfile(cache) and not force:
         return {
             'status': 'cached', 'cached': True, 'progress': 100,
-            'part': part, 'measured_path': cache,
-            'message': '已有 v1 测量缓存，直接复用',
+            'part': part, 'measured_path': cache, 'end_treatment': treatment,
+            'message': f'已有 {treatment} 测量缓存，直接复用',
         }
-    with _V1_LOCK:
-        for existing in _V1_TASKS.values():
+    with _CALIBER_LOCK:
+        for existing in _CALIBER_TASKS.values():
             if existing.get('status') in ('running', 'cancelling'):
-                raise ValueError('已有 v1 测量在进行，请等它结束或先取消')
-        task_id = 'v1_' + uuid.uuid4().hex[:12]
+                running = _caliber_label(existing.get('end_treatment'))
+                raise ValueError(f'已有 {running} 测量在进行，请等它结束或先取消')
+        task_id = treatment + '_' + uuid.uuid4().hex[:12]
         task = {
             'task_id': task_id, 'status': 'running', 'progress': 0,
-            'message': '正在启动 v1 测量…', 'part': part, 'cached': False,
+            'message': f'正在启动 {treatment} 测量…', 'part': part, 'cached': False,
+            'end_treatment': treatment,
             'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
-        _V1_TASKS[task_id] = task
-        finished = [k for k, v in _V1_TASKS.items()
+        _CALIBER_TASKS[task_id] = task
+        finished = [k for k, v in _CALIBER_TASKS.items()
                     if v.get('status') in ('done', 'error', 'cancelled')]
-        for key in finished[:-_V1_KEEP]:
-            _V1_TASKS.pop(key, None)
+        for key in finished[:-_CALIBER_KEEP]:
+            _CALIBER_TASKS.pop(key, None)
     threading.Thread(
-        target=_v1_worker, args=(task_id, part, source, cache, force), daemon=True,
+        target=_caliber_worker,
+        args=(task_id, part, source, cache, force, treatment),
+        daemon=True,
     ).start()
-    return _v1_view(task)
+    return _caliber_view(task)
+
+
+def _caliber_prepare(treatment):
+    data = _body()
+    sess = _require(data.get('session_id'))
+    return jsonify(success=True, **_start_caliber(sess, treatment, bool(data.get('force'))))
+
+
+def _caliber_status(task_id):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
+    if task is None:
+        raise ValueError('测量任务不存在或已过期')
+    return jsonify(success=True, **_caliber_view(task))
+
+
+def _caliber_cancel(task_id):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
+        stop = task.get('_stop') if task else None
+    if task is None:
+        raise ValueError('测量任务不存在或已过期')
+    if stop is not None:
+        stop.set()
+    treatment = _caliber_label(task.get('end_treatment'))
+    _caliber_update(task_id, status='cancelling', message=f'正在取消 {treatment} 测量…')
+    return jsonify(success=True, **_caliber_view(task))
+
+
+# 旧名字（v1 口径）保留，供既有调用方/测试使用
+_v1_source = _caliber_source
+
+
+def _v1_cache(part):
+    return _measured_cache(part, 'v1')
 
 
 @rfm_bp.route('/v1/prepare', methods=['POST'])
 def v1_prepare():
-    data = _body()
-    sess = _require(data.get('session_id'))
-    return jsonify(success=True, **_start_v1(sess, bool(data.get('force'))))
+    return _caliber_prepare('v1')
+
+
+@rfm_bp.route('/c1/prepare', methods=['POST'])
+def c1_prepare():
+    return _caliber_prepare('c1')
 
 
 @rfm_bp.route('/v1/status/<task_id>')
 def v1_status(task_id):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
-    if task is None:
-        raise ValueError('v1 测量任务不存在或已过期')
-    return jsonify(success=True, **_v1_view(task))
+    return _caliber_status(task_id)
+
+
+@rfm_bp.route('/c1/status/<task_id>')
+def c1_status(task_id):
+    return _caliber_status(task_id)
 
 
 @rfm_bp.route('/v1/cancel/<task_id>', methods=['POST'])
 def v1_cancel(task_id):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
-        stop = task.get('_stop') if task else None
-    if task is None:
-        raise ValueError('v1 测量任务不存在或已过期')
-    if stop is not None:
-        stop.set()
-    _v1_update(task_id, status='cancelling', message='正在取消 v1 测量…')
-    return jsonify(success=True, **_v1_view(task))
+    return _caliber_cancel(task_id)
+
+
+@rfm_bp.route('/c1/cancel/<task_id>', methods=['POST'])
+def c1_cancel(task_id):
+    return _caliber_cancel(task_id)
 
 
 _QA_AUTO_PASS_MAX_STATIONS = 3
@@ -444,18 +505,15 @@ def _build_processor_from_sess(sess):
     return proc
 
 
-def _get_proc(sid, op=None):
-    sess = _require(sid)
-    if op and sess['operation'] != op:
-        raise ValueError('会话类型不匹配')
-    # Rebuild from persisted data: consistent after restart or in another worker.
-    return _build_processor_from_sess(sess)
-
-
 def _init(results, operation, design=None, source=None):
     if operation not in PROCESSOR_MAP:
         raise ValueError('未知操作')
     design = design or {}
+    source_part = ''
+    try:
+        source_part = _design_part(design) if design else ''
+    except ValueError:
+        source_part = ''
     sections = _sections_for_rfm(results)
     rows = design.get('centerline_perimeter_data') or results.get('centerline_perimeter_data') or results.get('wall_thickness_data') or []
     if not rows and sections:
@@ -487,12 +545,22 @@ def _init(results, operation, design=None, source=None):
             'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
             'sections_full': sections, 'perimeter_data': rows,
             'analysis_quality': results.get('analysis_quality', {}),
+            'source_part': source_part,
             'generated': False, 'cavity_generated': False, 'mandrel_generated': False,
             'part_label': _part_label({'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
                                         'design_id': design.get('id')})}
     _save_sess(sid, sess)
+    default_entity_route = 'pipe'
+    if operation == 'shaping':
+        default_entity_route = 'c1'
+        if source_part:
+            from core.entity import contracts
+            if contracts.uses_reference_route(source_part, '成型_外径形腔'):
+                default_entity_route = '121'
     return jsonify(success=True, session_id=sid, operation=operation, design_params=params,
-                   part_label=sess['part_label'],
+                   part_label=sess['part_label'], source_part=source_part,
+                   default_entity_route=default_entity_route,
+                   reference_part=(default_entity_route == '121'),
                    pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
                    centerline_length=length, num_sections=len(sections), wall_thickness_data_rows=len(rows),
                    config=config, analysis_quality=sess['analysis_quality'])
@@ -566,8 +634,8 @@ def _v1_121_shape(sess, log):
     """用该件的 v1 测量缓存导出成型外径形腔，再跑 121 保形。"""
     from core.entity import checks, giant_adapter, rfm_bridge
 
-    part, _source, _design = _v1_source(sess)
-    cache = _v1_cache(part)
+    part, _source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, 'v1')
     if not os.path.isfile(cache):
         raise ValueError('该件还没有 v1 测量缓存，请先准备 v1 口径（后台测量约 5–30 分钟）')
     root = os.path.join(str(DATA_DIR), 'rfm_v1', uuid.uuid4().hex[:10])
@@ -590,6 +658,64 @@ def _v1_121_shape(sess, log):
         'caliber': 'v1', 'source_part': part,
         'measured_path': cache,
     })
+    return shape, info
+
+
+def _c1_caliber_shape(sess, log):
+    """用该件的 c1 测量缓存，按与流水线完全相同的 c1 路线实体化。
+
+    参考件的 c1 在流水线里也是「c1 口径导出的形腔 STEP → 121 保形」，
+    这里同样先导出参考 STEP，再交给 routes.c1 判断参考路线，保证结果一致。
+    """
+    from core.entity import checks, contracts, giant_adapter, settings as entity_settings
+    from core.entity.routes import c1 as c1_route
+
+    part, _source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, 'c1')
+    if not os.path.isfile(cache):
+        raise ValueError('该件还没有 c1 测量缓存，请先准备 c1 口径（后台测量约 5–60 分钟）')
+    key = '成型_外径形腔'
+    work_dir = os.path.join(str(DATA_DIR), 'rfm_caliber', uuid.uuid4().hex[:10])
+    os.makedirs(work_dir, exist_ok=True)
+    step = ''
+    if contracts.uses_reference_route(part, key):
+        models_dir = os.path.join(work_dir, 'models')
+        exported = giant_adapter.export_models(
+            part=part, analysis=cache, out_dir=models_dir,
+            models=[key], log=log, naming='key',
+        ) or {}
+        record = exported.get(key) or {}
+        if record.get('status') != 'ok' or not record.get('step'):
+            raise ValueError('c1 口径形腔导出失败：' + str(record.get('reason') or '未知原因'))
+        step = record['step']
+        log('c1 参考形腔：' + os.path.basename(step))
+    spec = contracts.ModelSpec(
+        part=part, key=key, step=step, end_treatment='c1',
+        out_dir=work_dir, measured_path=cache,
+    )
+    ctx = contracts.PipelineContext(
+        src_dir=work_dir, out_root=work_dir, parts=[part], routes=('c1',),
+        models=(key,),
+        options={'half_samples': entity_settings.HALF_SAMPLES,
+                 'smooth_passes': entity_settings.SMOOTH_PASSES},
+        log=log,
+    )
+    result = c1_route.run(spec, ctx)
+    if result.status != 'ok' or not result.step:
+        raise ValueError('c1 路线未产出 4 面实体：' + str(result.error or result.status))
+    shape = checks.read_step(result.step)
+    info = {
+        'route': 'c1', 'requested_route': 'c1', 'applied': True,
+        'caliber': 'c1', 'source_part': part,
+        'measured_path': cache,
+        'faces': result.faces, 'edges': result.edges, 'solids': result.solids,
+        'free_edges': result.free_edges, 'parting_edges': result.parting_edges,
+        'valid': result.valid,
+        'volume_after': result.volume_mm3,
+        'direction': result.direction, 'direction_label': result.direction_label,
+        'sections_used': result.sections_used, 'sections_total': result.sections_total,
+        'problems': list(result.problems or []),
+    }
     return shape, info
 
 
@@ -639,6 +765,15 @@ def _generate(kind):
             quality = inspect_solid(shape)
             from core.entity import rfm_bridge
             logger.info('v1+121 实体化完成：%s', rfm_bridge.describe(entity_info))
+        elif op == 'shaping' and not kind and requested in ('c1', 'extrapolate', '外推'):
+            # 成型页选 c1 = c1 口径测量 + C1 外推，与流水线 c1 路线完全一致。
+            shape, entity_info = _c1_caliber_shape(
+                sess, lambda msg: logger.info('[c1] %s', msg)
+            )
+            mesh = mesh_from_shape(shape)
+            quality = inspect_solid(shape)
+            from core.entity import rfm_bridge
+            logger.info('c1 口径实体化完成：%s', rfm_bridge.describe(entity_info))
         else:
             try:
                 from core.entity import rfm_bridge

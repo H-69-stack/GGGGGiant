@@ -1,7 +1,6 @@
 """STEP tube analysis using native boundary-representation plane intersections."""
 from __future__ import annotations
 
-import copy
 import logging
 import os
 import time
@@ -16,6 +15,7 @@ from .brep_sections import read_shape, shape_points, section_shape
 from .geometry import pca_long_axis, orthonormal_basis, sparse_indices_by_arc_length
 from .section_pool import measurement_workers, section_pool, section_task
 from .station_plan import (
+    MAX_STRAIGHT_PROBES,
     coarse_step_mm,
     correction_rounds,
     correction_tolerance_mm,
@@ -24,11 +24,7 @@ from .station_plan import (
     refine_positions,
     station_grid_mm,
     station_step_mm,
-    straight_curvature_radius_mm,
-    straight_end_fine_mm,
-    straight_fill_mode,
-    straight_probe_count,
-    straight_tolerances,
+    straight_options,
 )
 
 logger = logging.getLogger(__name__)
@@ -366,8 +362,12 @@ def _frame_from_reference(ref_row, normal):
 
 
 def _filled_section(row_a, row_b, weight, *, cumulative_length, position, normal):
-    """等截面段内的一行填充读数：标量按两端（恒定/线性），轮廓按平均形状重建。"""
-    entry = copy.deepcopy(row_a)
+    """等截面段内的一行填充读数：标量按两端（恒定/线性），轮廓按平均形状重建。
+
+    用浅拷贝 + 全新列表构造：填充行只是「读数占位」，不继承两端实测行的对象状态。
+    ``fill_from_mm``/``fill_to_mm`` 这类坐标缓存会随端部舍弃/翻转失效，已不再写入。
+    """
+    entry = dict(row_a)
     normal = np.asarray(normal, dtype=float)
     normal = normal / max(float(np.linalg.norm(normal)), 1e-12)
     basis_u, basis_v = _frame_from_reference(row_a, normal)
@@ -398,21 +398,34 @@ def _filled_section(row_a, row_b, weight, *, cumulative_length, position, normal
         'outline_3d': (position + outer[:, :1] * basis_u + outer[:, 1:] * basis_v).tolist(),
         'inner_outline_3d': (position + inner[:, :1] * basis_u + inner[:, 1:] * basis_v).tolist(),
         'cumulative_length': float(cumulative_length),
-        'fill_from_mm': float(row_a['cumulative_length']),
-        'fill_to_mm': float(row_b['cumulative_length']),
     })
-    for stale in ('refined_station', 'recovered_station', 'contour_inherited_from_mm'):
+    for stale in ('refined_station', 'recovered_station', 'contour_inherited_from_mm',
+                  'fill_from_mm', 'fill_to_mm'):
         entry.pop(stale, None)
     return entry
 
 
-def _plan_straight_fill(rows_by_index, probe_idx, stations, spline, arc, dense_t, tolerances, radius_min):
-    """逐段判定：中心线曲率 + 周长/壁厚/轮廓径向差。返回 {(左,右): 是否等截面}。"""
+def _plan_straight_fill(rows_by_index, probe_idx, stations, spline, arc, dense_t, options):
+    """逐段判定：中心线曲率 + 周长/壁厚/轮廓径向差 + 段长上限。返回 {(左,右): 是否等截面}。
+
+    ``options`` 是 :func:`station_plan.straight_options` 的结果（阈值/半径/span）。
+    段长超过 ``span_mm`` 的判定区间一律不填充（硬上限，避免长段合成截面误差累积）。
+    """
+    options = dict(options or {})
+    span_mm = float(options.get('span_mm') or 0.)
+    tolerances = {'perimeter_mm': float(options.get('perim_tol_mm', 0.) or 0.),
+                  'wall_mm': float(options.get('wall_tol_mm', 0.) or 0.),
+                  'radial_mm': float(options.get('radial_tol_mm', 0.) or 0.)}
+    radius_min = float(options.get('curvature_radius_mm') or 0.)
     result = {}
     for left, right in zip(probe_idx[:-1], probe_idx[1:]):
         left, right = int(left), int(right)
         row_a, row_b = rows_by_index.get(left), rows_by_index.get(right)
         if right <= left + 1 or row_a is None or row_b is None:
+            result[(left, right)] = False
+            continue
+        interval_mm = float(stations[right]) - float(stations[left])
+        if span_mm > 0 and interval_mm > span_mm + 1e-9:
             result[(left, right)] = False
             continue
         curvature = _max_curvature(spline, float(stations[left]), float(stations[right]), arc, dense_t)
@@ -425,6 +438,197 @@ def _plan_straight_fill(rows_by_index, probe_idx, stations, spline, arc, dense_t
             and abs(row_a['wall_thickness'] - row_b['wall_thickness']) <= tolerances['wall_mm']
             and radial <= tolerances['radial_mm'])
     return result
+
+
+def _end_treatment_fit_window(end_treatment):
+    """端部拟合窗口（mm）：与 :func:`end_treatment.end_options` 的默认值/取值范围一致。"""
+    raw = end_treatment.get('fit_window_mm') if isinstance(end_treatment, dict) else None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 10.0
+    if not np.isfinite(value):
+        return 10.0
+    return max(2.0, min(100.0, value))
+
+
+def auto_straight_probe_count(arc_length, span_mm):
+    """自动判定站数：``ceil(弧长/span)+1``，夹在 [4, MAX_STRAIGHT_PROBES]。"""
+    try:
+        span = float(span_mm)
+    except (TypeError, ValueError):
+        span = 0.
+    if not np.isfinite(span) or span <= 0:
+        return 4
+    raw = int(np.ceil(max(float(arc_length), 0.) / span)) + 1
+    return int(max(4, min(MAX_STRAIGHT_PROBES, raw)))
+
+
+def resolve_probe_plan(step_mm, n_stations, arc_length, options, fit_window_mm, stations=None):
+    """决定是否进入「粗测判定 + 等截面填充」模式，并给出判定站规划。
+
+    纯函数（只读 ``options``，不读环境变量），便于单测：
+    返回 dict 键：enabled / reason / probes / probe_count / probe_idx / probe_spacing_mm /
+    end_mm（端点强制精测的有效长度）/ user_end_mm / fit_window_mm / span_mm / fill_mode /
+    planned_stations / arc_length_mm / forced_stations。
+
+    ``end_mm`` 取 ``max(用户值, fit_window+2)``：complete_ends 端部拟合要求窗口内至少有
+    若干连续实测站，端部强制精测太短会直接触发「找不到连续可靠的端部拟合区间」。
+    """
+    options = dict(options or {})
+    fill_mode = str(options.get('fill_mode') or 'off')
+    span_mm = float(options.get('span_mm') or 0.)
+    user_end = float(options.get('end_mm') or 0.)
+    try:
+        fit_window = float(fit_window_mm)
+    except (TypeError, ValueError):
+        fit_window = 10.0
+    if not np.isfinite(fit_window) or fit_window <= 0:
+        fit_window = 10.0
+    effective_end = max(user_end, fit_window + 2.)
+    n_stations = int(n_stations)
+    plan = {
+        'enabled': False,
+        'reason': None,
+        'probes': options.get('probes'),
+        'probe_count': 0,
+        'probe_idx': np.zeros(0, dtype=int),
+        'probe_spacing_mm': 0.,
+        'end_mm': float(effective_end),
+        'user_end_mm': float(user_end),
+        'fit_window_mm': float(fit_window),
+        'span_mm': float(span_mm),
+        'fill_mode': fill_mode,
+        'planned_stations': n_stations,
+        'arc_length_mm': float(arc_length),
+        'forced_stations': 0,
+    }
+
+    def _off(reason):
+        plan['reason'] = reason
+        return plan
+
+    if fill_mode == 'off':
+        return _off('straight_fill=off')
+    if float(step_mm) > 1. + 1e-9:
+        return _off(f'仅 1 mm 布点可用（当前 {float(step_mm):g} mm）')
+    if n_stations < 8:
+        return _off(f'站位不足（{n_stations} < 8）')
+
+    probes = plan['probes']
+    if isinstance(probes, str) and probes.strip().lower() in ('auto', 'on'):
+        count = auto_straight_probe_count(arc_length, span_mm)
+    else:
+        try:
+            count = int(probes)
+        except (TypeError, ValueError):
+            count = 0
+        count = max(0, min(MAX_STRAIGHT_PROBES, count))
+    plan['probe_count'] = int(count)
+    if count <= 0:
+        return _off('straight_probes=0')
+    if count < 4:
+        return _off(f'判定站数不足（{count} < 4）')
+    if n_stations < count + 8:
+        return _off(f'站位不足（{n_stations} < {count + 8}）')
+
+    if stations is not None and len(stations) == n_stations:
+        pos = np.asarray(stations, dtype=float)
+        forced = int(np.count_nonzero((pos <= effective_end + 1e-9)
+                                      | (pos >= pos[-1] - effective_end - 1e-9)))
+        plan['forced_stations'] = forced
+        if forced >= n_stations - 4:
+            return _off('端部强制精测已覆盖全部站位')
+
+    probe_idx = np.unique(np.rint(np.linspace(0, n_stations - 1, int(count))).astype(int))
+    plan['enabled'] = True
+    plan['probe_idx'] = probe_idx
+    plan['probe_count'] = int(len(probe_idx))
+    if stations is not None and len(stations) == n_stations:
+        plan['probe_spacing_mm'] = (float(np.median(np.diff(np.asarray(stations, float)[probe_idx])))
+                                    if len(probe_idx) > 1 else 0.)
+    elif len(probe_idx) > 1:
+        plan['probe_spacing_mm'] = float(np.median(np.diff(probe_idx * float(step_mm))))
+    return plan
+
+
+def build_straight_summary(plan, options, **stats):
+    """``analysis_quality.straight_fill`` 的固定结构；特性关闭时也返回完整 dict。
+
+    ``stats`` 可含 measured_fine_stations / filled_stations / intervals /
+    passed_intervals / blocked_intervals / max_interval_mm / saved_cuts /
+    suspect_fill_rows，缺省按 0 处理（保证前端可无条件读取字段）。
+    """
+    plan = dict(plan or {})
+    options = dict(options or {})
+    planned = int(plan.get('planned_stations') or 0)
+    measured_fine = int(stats.get('measured_fine_stations', 0) or 0)
+    filled = int(stats.get('filled_stations', 0) or 0)
+    intervals = int(stats.get('intervals', 0) or 0)
+    passed = int(stats.get('passed_intervals', 0) or 0)
+    blocked = int(stats.get('blocked_intervals', max(intervals - passed, 0)) or 0)
+    max_interval = float(stats.get('max_interval_mm', 0.) or 0.)
+    return {
+        'enabled': bool(plan.get('enabled')),
+        'reason': plan.get('reason'),
+        'arc_length_mm': round(float(plan.get('arc_length_mm') or 0.), 3),
+        'probe_count': int(plan.get('probe_count') or 0),
+        'probe_spacing_mm': round(float(plan.get('probe_spacing_mm') or 0.), 3),
+        'end_mm': round(float(plan.get('end_mm') or 0.), 3),
+        'span_mm': round(float(plan.get('span_mm') or 0.), 3),
+        'fill_mode': str(options.get('fill_mode') or plan.get('fill_mode') or 'off'),
+        'thresholds': {
+            'perim_mm': float(options.get('perim_tol_mm', 0.) or 0.),
+            'wall_mm': float(options.get('wall_tol_mm', 0.) or 0.),
+            'radial_mm': float(options.get('radial_tol_mm', 0.) or 0.),
+            'curvature_radius_mm': float(options.get('curvature_radius_mm', 0.) or 0.),
+        },
+        'planned_stations': planned,
+        'measured_fine_stations': measured_fine,
+        'filled_stations': filled,
+        'filled_ratio': (float(filled) / float(planned)) if planned > 0 else 0.,
+        'intervals': intervals,
+        'passed_intervals': passed,
+        'blocked_intervals': blocked,
+        'max_interval_mm': round(max_interval, 3),
+        'saved_cuts': int(stats.get('saved_cuts', filled) or 0),
+        'suspect_fill_rows': int(stats.get('suspect_fill_rows', 0) or 0),
+    }
+
+
+def propagate_fill_review(sections):
+    """把端点复核状态传播到填充行：被 needs_review/缺测站夹住的填充行降级为待复核。
+
+    填充行本身不参与法向复核（不是实测读数），但若它两侧的判定站有一个被标为
+    ``needs_review``（或该侧实测失败、没有真实读数），整段填充值都不可信，必须把
+    填充行也标成 ``needs_review`` 并计入 ``suspect_fill_rows``。返回降级行数。
+    """
+    if not any(section.get('straight_fill') for section in sections):
+        return 0
+    before = [None] * len(sections)
+    status = None
+    for i, row in enumerate(sections):
+        before[i] = status
+        if not row.get('straight_fill'):
+            status = row.get('measurement_status')
+    after = [None] * len(sections)
+    status = None
+    for i in range(len(sections) - 1, -1, -1):
+        after[i] = status
+        if not sections[i].get('straight_fill'):
+            status = sections[i].get('measurement_status')
+    suspect = 0
+    for i, row in enumerate(sections):
+        if not row.get('straight_fill'):
+            continue
+        brackets = (before[i], after[i])
+        if None in brackets or any(value in ('needs_review', 'rejected', 'extrapolated')
+                                   for value in brackets):
+            row['measurement_status'] = 'needs_review'
+            row['straight_fill_bracketed'] = True
+            suspect += 1
+    return suspect
+
 
 
 def recover_missing_sections(shape, sections, step_mm=1.):
@@ -459,18 +663,29 @@ def recover_missing_sections(shape, sections, step_mm=1.):
     return rows, failed, recovered
 
 
-def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None, end_treatment=None):
-    """STEP 管件测量：站位之间并行（见 :mod:`section_pool`），其余步骤与历史一致。"""
+def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
+                     end_treatment=None, straight_probes=None, straight_fill=None,
+                     straight_end_mm=None, straight_span_mm=None):
+    """STEP 管件测量：站位之间并行（见 :mod:`section_pool`），其余步骤与历史一致。
+
+    ``straight_*`` 为请求级直线段预测量参数（None 表示回落到 GTAPP_STRAIGHT_* 环境变量），
+    默认全关时行为与历史完全一致。
+    """
     logger.info('[分片] 站内并行进程数：%d（1 表示串行）', measurement_workers())
     with section_pool(file_path) as pool:
         return _analyze_brep_tube_impl(file_path, algorithm=algorithm,
                                        sparse_step_mm=sparse_step_mm,
                                        progress_callback=progress_callback,
-                                       end_treatment=end_treatment, pool=pool)
+                                       end_treatment=end_treatment, pool=pool,
+                                       straight_probes=straight_probes,
+                                       straight_fill=straight_fill,
+                                       straight_end_mm=straight_end_mm,
+                                       straight_span_mm=straight_span_mm)
 
 
 def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
-                            end_treatment=None, pool=None):
+                            end_treatment=None, pool=None, straight_probes=None, straight_fill=None,
+                            straight_end_mm=None, straight_span_mm=None):
     started = time.monotonic()
     timings, cuts = {}, {}
     clock = {'t': started}
@@ -500,6 +715,9 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
     coarse_mm = coarse_step_mm(step_mm)
     rounds_total = correction_rounds(step_mm)
     converge_tol = correction_tolerance_mm(step_mm)
+    # 直线段预测量：请求级参数 > GTAPP_STRAIGHT_* 环境变量 > 默认值（默认全关）。
+    straight_opts = straight_options(probes=straight_probes, fill=straight_fill,
+                                     end_mm=straight_end_mm, span_mm=straight_span_mm)
     mark('read')
 
     def _seed_grid(step_value):
@@ -584,7 +802,6 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
     target_t = np.interp(stations, arc, dense_t)
     sections = []
     rejected = []
-    straight_info = None
     measured_count = 0
 
     # S5 精测：偏转固定 0.003（进最终读数）。粗测判定模式下先只切「判定站位」，
@@ -608,23 +825,34 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
             rows[int(i)] = entry
         return rows
 
-    probe_count = straight_probe_count()
-    fill_mode = straight_fill_mode()
-    tolerances = straight_tolerances()
-    probe_mode = (step_mm <= 1. + 1e-9 and fill_mode != 'off'
-                  and probe_count >= 4 and len(stations) >= probe_count + 8)
+    # 直线段预测量：只在 1 mm 布点 + 显式打开填充时启用；判定站数（auto/显式）、
+    # 端点强制精测长度与 span 上限都在 resolve_probe_plan 里解析（纯函数，便于单测）。
+    probe_plan = resolve_probe_plan(step_mm, len(stations), float(arc[-1]), straight_opts,
+                                    _end_treatment_fit_window(end_treatment), stations=stations)
+    probe_mode = bool(probe_plan['enabled'])
+    fill_mode = probe_plan['fill_mode']
+    interval_ok = {}
+    fill_indices = []
+    filled_stations = 0
+    intervals = passed = blocked = 0
+    max_interval = 0.
+    fine_cuts = 0
+    suspect_fill = 0
     if probe_mode:
-        probe_idx = np.unique(np.rint(np.linspace(0, len(stations) - 1, probe_count)).astype(int))
-        end_mm = straight_end_fine_mm()
-        forced = (np.where((stations <= end_mm) | (stations >= stations[-1] - end_mm))[0]
+        probe_idx = np.asarray(probe_plan['probe_idx'], dtype=int)
+        end_mm = float(probe_plan['end_mm'])
+        forced = (np.where((stations <= end_mm + 1e-9) | (stations >= stations[-1] - end_mm - 1e-9))[0]
                   if end_mm > 0 else np.zeros(0, dtype=int))
         first = np.unique(np.r_[probe_idx, forced]).astype(int)
         rows = _measure(first, "粗测判定站位", 56., 70.)
-        measured_count += int(len(first))
-        probe_rows = {int(i): rows[int(i)] for i in probe_idx if int(i) in rows}
-        interval_ok = _plan_straight_fill(probe_rows, probe_idx, stations, spline, arc, dense_t,
-                                          tolerances, straight_curvature_radius_mm())
-        measured_set = set(int(i) for i in first)
+        fine_cuts = int(len(first))
+        measured_set = set(int(i) for i in rows)
+        # 判定站测量失败时不能拿它规划填充：只用真实测到的判定站，缺口一律补测。
+        usable_probe = np.asarray([int(i) for i in probe_idx if int(i) in rows], dtype=int)
+        probe_rows = {int(i): rows[int(i)] for i in usable_probe}
+        if len(usable_probe) >= 2:
+            interval_ok = _plan_straight_fill(probe_rows, usable_probe, stations, spline, arc,
+                                              dense_t, straight_opts)
         fill_indices, need_indices = [], []
         for (left, right), ok in interval_ok.items():
             interior = [i for i in range(left + 1, right) if i not in measured_set]
@@ -632,18 +860,22 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
                 fill_indices.extend(interior)
             else:
                 need_indices.extend(interior)
-        remaining = np.array(sorted(set(need_indices)), dtype=int)
+        covered = set(measured_set) | set(int(i) for i in fill_indices) | set(int(i) for i in need_indices)
+        need_indices.extend(i for i in range(len(stations)) if i not in covered)
+        remaining = np.asarray(sorted(set(int(i) for i in need_indices)), dtype=int)
         if len(remaining):
             rows.update(_measure(remaining, "精确截面测量", 70., 96.))
-            measured_count += int(len(remaining))
+            fine_cuts += int(len(remaining))
+        usable_fill = []
         for i in fill_indices:
-            left = int(max(k for k in probe_idx if k < i))
-            right = int(min(k for k in probe_idx if k > i))
+            left = int(max((k for k in usable_probe if k < i), default=-1))
+            right = int(min((k for k in usable_probe if k > i), default=-1))
             row_a, row_b = rows.get(left), rows.get(right)
             if row_a is None or row_b is None:
                 continue
             if fill_mode == 'linear':
-                weight = (float(stations[i]) - float(stations[left])) / max(float(stations[right]) - float(stations[left]), 1e-9)
+                weight = ((float(stations[i]) - float(stations[left]))
+                          / max(float(stations[right]) - float(stations[left]), 1e-9))
             else:
                 weight = 0.5
             t = target_t[i]
@@ -651,28 +883,24 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
                                             cumulative_length=stations[i],
                                             position=spline(t),
                                             normal=spline(t, 1)))
+            usable_fill.append(int(i))
         sections.extend(rows[i] for i in sorted(rows))
         sections.sort(key=lambda s: s['cumulative_length'])
-        straight_info = {
-            'enabled': True, 'probe_stations': int(len(probe_idx)),
-            'probe_spacing_mm': (float(np.median(np.diff(stations[probe_idx])))
-                                 if len(probe_idx) > 1 else 0.),
-            'fill_mode': fill_mode, 'thresholds': tolerances,
-            'curvature_radius_mm': float(straight_curvature_radius_mm()),
-            'planned_stations': int(len(stations)),
-            'measured_fine_stations': int(measured_count),
-            'filled_stations': int(len(fill_indices)),
-            'intervals': int(len(interval_ok)),
-            'passed_intervals': int(sum(1 for value in interval_ok.values() if value)),
-            'saved_cuts': int(len(fill_indices)),
-        }
+        filled_stations = int(len(usable_fill))
+        intervals = int(len(interval_ok))
+        passed = int(sum(1 for value in interval_ok.values() if value))
+        blocked = intervals - passed
+        if interval_ok:
+            max_interval = max(float(stations[right]) - float(stations[left])
+                               for left, right in interval_ok)
     else:
         rows = _measure(np.arange(len(stations)), "精确截面测量", 56., 98.)
         sections = list(rows.values())
         sections.sort(key=lambda s: s['cumulative_length'])
-        measured_count = len(sections)
-    cuts['fine'] = int(measured_count)
-    if len(sections) < 4:
+        fine_cuts = int(len(stations))
+    measured_count = int(len(rows))
+    cuts['fine'] = int(fine_cuts)
+    if sum(1 for s in sections if not s.get('straight_fill')) < 4:
         raise ValueError("法向截面测量失败：有效截面不足")
     mark('fine')
 
@@ -720,6 +948,8 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         if section.get('straight_fill'):
             continue  # 填充行不是实测读数，保留 interpolated 标记
         section['measurement_status'] = 'needs_review' if _section_needs_review(section) else 'measured'
+    # 端点复核状态传播给填充行：被 needs_review / 缺测站夹住的填充段不可信。
+    suspect_fill = propagate_fill_review(sections)
     from .end_treatment import complete_ends, planar_end_faces
     planes = planar_end_faces(shape, axis)
     if planes is None:
@@ -734,7 +964,14 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
             s["basis_v"] = (-np.array(s["basis_v"])).tolist()
             for key in ("outer_2d", "inner_2d"):
                 s[key] = [[x, -y] for x, y in s[key]]
-    sections, end_info = complete_ends(sections, planes, end_treatment)
+    try:
+        sections, end_info = complete_ends(sections, planes, end_treatment)
+    except ValueError as exc:
+        if not probe_mode:
+            raise
+        raise ValueError(
+            f"{exc}（直线段预测量已把端部精测长度提高到 {probe_plan['end_mm']:g} mm 仍不足；"
+            f"可增大 straight_end_mm、提高端部拟合窗口，或关闭该特性重试）") from exc
     mark('ends')
 
     # 网格：先把实测层铺成 1 mm 计算层（计算层永远 1 mm），再按 GTAPP_STATION_GRID 抽稀成归档层。
@@ -776,16 +1013,34 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
     BRepGProp.VolumeProperties_s(shape, prop)
     bbox = Bnd_Box()
     BRepBndLib.AddOptimal_s(shape, bbox)
-    wt = np.array([s["wall_thickness"] for s in sections])
+    # 顶层壁厚统计保留历史口径（含外推端），但填充行是合成读数，不计入；analysis_quality
+    # 里另给一份「实测口径」统计（排除 straight_fill 与 extrapolated），供缓存校验/报表使用。
+    wt = np.array([s["wall_thickness"] for s in sections if not s.get("straight_fill")])
+    measured_wt = np.array([s["wall_thickness"] for s in measured])
     residual = max(s["centroid_residual_mm"] for s in measured)
     excluded = [e['trim_length_mm'] for e in end_info['ends']]
+    straight_summary = build_straight_summary(
+        probe_plan, straight_opts, measured_fine_stations=int(measured_count),
+        filled_stations=int(filled_stations), intervals=intervals, passed_intervals=passed,
+        blocked_intervals=blocked, max_interval_mm=max_interval,
+        suspect_fill_rows=int(suspect_fill))
     warnings = [f"两端舍弃并线性外推 {excluded[0]:.2f} / {excluded[1]:.2f} mm，补齐 {end_info['extrapolated_station_count']} 个站位；长度坐标保持完整，外推值已单独标记。"]
-    if straight_info:
-        mode_text = '两端平均后恒定' if straight_info['fill_mode'] == 'const' else '按弧长线性插值'
-        warnings.insert(0, f"粗测判定：{straight_info['probe_stations']} 个判定站位、"
-                           f"{straight_info['passed_intervals']}/{straight_info['intervals']} 段判为等截面，"
-                           f"{straight_info['filled_stations']} 个 1 mm 站位按{mode_text}填充（非实测读数，已单独标记）；"
-                           f"实际精测 {straight_info['measured_fine_stations']}/{straight_info['planned_stations']} 站。")
+    if straight_summary['enabled']:
+        mode_text = '两端平均后恒定' if straight_summary['fill_mode'] == 'const' else '按弧长线性插值'
+        warnings.insert(0, f"粗测判定：{straight_summary['probe_count']} 个判定站位（中位间距 "
+                           f"{straight_summary['probe_spacing_mm']:g} mm）、"
+                           f"{straight_summary['passed_intervals']}/{straight_summary['intervals']} 段判为等截面，"
+                           f"{straight_summary['filled_stations']} 个 1 mm 站位按{mode_text}填充"
+                           f"（非实测读数，已单独标记）；实际精测 {straight_summary['measured_fine_stations']}/"
+                           f"{straight_summary['planned_stations']} 站，端部 "
+                           f"{straight_summary['end_mm']:g} mm 内强制精测。")
+        if straight_summary['blocked_intervals'] > 0:
+            warnings.insert(1, f"另有 {straight_summary['blocked_intervals']} 段未通过等截面判据"
+                               f"（含超过 span {straight_summary['span_mm']:g} mm 的区间，最长 "
+                               f"{straight_summary['max_interval_mm']:g} mm），已退化为逐站精测。")
+    if straight_summary['suspect_fill_rows'] > 0:
+        warnings.insert(0, f"{straight_summary['suspect_fill_rows']} 个等截面填充站两侧端点需复核，"
+                           f"已标记为 needs_review，不能直接用于工艺计算。")
     if grid_info and grid_info.get('interpolated'):
         warnings.insert(0, f"实测站位按 {step_mm:g} mm 布点、过渡段补 1 mm：{grid_info['interpolated']} 个 1 mm 站位由 PCHIP 插值（周长/壁厚），其截面轮廓沿用最近实测站，不能当作独立读数点。")
     if grid_step > 1. + 1e-9:
@@ -806,7 +1061,7 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         "centroid_method": "CAD_intersection_contour_area_at_0.003mm_deflection",
         "thickness_definition": "section_plane_shortest_distance_outer_to_inner",
         "thickness_summary": "median_of_192_uniform_outer_arc_samples",
-        "contour_deflection_mm": .003, "station_step_mm": 1.,
+        "contour_deflection_mm": .003, "station_step_mm": float(step_mm),
         "measurement_station_step_mm": float(step_mm),
         "station_grid_step_mm": float(grid_step),
         "station_grid": grid_info,
@@ -818,15 +1073,21 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         "corrections": corrections,
         "stage_timings": timings,
         "cuts": cuts,
-        "straight_fill": straight_info,
+        "straight_fill": straight_summary,
+        "measured_station_count": int(len(measured)),
+        "wall_thickness_stats": {"median_mm": float(np.median(measured_wt)),
+                                 "mean_mm": float(measured_wt.mean()),
+                                 "min_mm": float(measured_wt.min()),
+                                 "max_mm": float(measured_wt.max()),
+                                 "count": int(len(measured_wt))},
         "extrapolated_end_lengths_mm": excluded, "axial_span_mm": hi - lo,
-        "coverage_ratio": 1., "rejected_sections": rejected,
+        "coverage_ratio": float(min(1., measured_count / max(1, int(probe_plan['planned_stations'])))),
+        "rejected_sections": rejected,
         "excluded_end_rejections": excluded_rejections,
         "recovered_stations": recovered,
         "rejection_counts": dict(Counter(s["reason"] for s in rejected)),
         "max_centroid_residual_mm": residual, "iteration_max_shift_mm": iteration_shift,
         "warnings": warnings, "requires_review": bool(review_count or rejected),
-        "unreliable_end_stations_removed": 0,
         "extrapolated_station_count": end_info['extrapolated_station_count'],
         "geometric_centerline_length_mm": float(_arc(centerline)[-1]),
         "review_station_count": review_count,

@@ -868,3 +868,92 @@ def test_uploads_clear_only_removes_finished(client, auth_headers, clean_entity_
             entity._UPLOAD_TASKS.pop('up_done', None)
             entity._UPLOAD_TASKS.pop('up_live', None)
 
+
+# ------------------------------- 直段预测量：统计口径 / 缓存签名 / 单次解析 (memo)
+
+
+def _write_straight_fill_cache(out_root, part='FillPart'):
+    """造一份带 ``straight_fill`` 虚拟行的测量缓存（1 实测填充 1 实测 1 外推）。"""
+    cache = Path(out_root) / '_cache' / f'{part}_measured.json'
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            'cumulative_length': 0.0, 'perimeter': 200.0, 'wall_thickness': 1.2,
+            'measurement_status': 'measured',
+        },
+        {
+            'cumulative_length': 1.0, 'perimeter': 200.0, 'wall_thickness': 1.4,
+            'measurement_status': 'interpolated', 'station_source': 'straight_fill',
+            'straight_fill': True,
+        },
+        {
+            'cumulative_length': 2.0, 'perimeter': 201.0, 'wall_thickness': 1.6,
+            'measurement_status': 'measured',
+        },
+        {
+            'cumulative_length': 3.0, 'perimeter': 201.0, 'wall_thickness': None,
+            'measurement_status': 'extrapolated',
+        },
+    ]
+    cache.write_text(json.dumps({
+        'sections_full': rows,
+        'center_line_length': 3.0,
+        'wall_thickness_stats': {'median_mm': 1.4, 'mean_mm': 1.4},
+        'analysis_quality': {'straight_fill': {'enabled': True, 'fill_mode': 'const'}},
+    }), encoding='utf-8')
+    return cache
+
+
+def test_profile_excludes_straight_fill_stations(tmp_out):
+    """直段填充行只服务几何：站点数 / 壁厚统计 / 序列都只算真实测量行。"""
+    import api.entity as entity
+
+    measured = _write_straight_fill_cache(tmp_out)
+    profile = entity._profile_for('FillPart', 'c1', tmp_out, measured)
+
+    assert profile['station_count'] == 3          # straight_fill 行被排除
+    assert profile['fill_station_count'] == 1
+    assert profile['status_counts'] == {'measured': 2, 'extrapolated': 1}
+    assert profile['series']['s_mm'] == [0.0, 2.0, 3.0]
+    # 引擎 wall_thickness_stats 计入填充值；有填充行时必须按全部非填充行重算。
+    assert profile['wall']['median_mm'] == 1.4
+    assert profile['wall']['mean_mm'] == 1.4
+    assert profile['straight_fill']['enabled'] is True
+    assert (tmp_out / '_cache' / 'FillPart_profile.json').is_file()
+
+
+def test_profile_cache_name_tracks_measurement_signature(tmp_out, monkeypatch):
+    """打开直线段预测量后型线小缓存必须换名，不能命中旧口径结果。"""
+    import api.entity as entity
+    from core.entity import settings
+
+    measured = _write_straight_fill_cache(tmp_out)
+    entity._profile_for('FillPart', 'c1', tmp_out, measured)
+    assert (tmp_out / '_cache' / 'FillPart_profile.json').is_file()
+
+    monkeypatch.setenv('GTAPP_STRAIGHT_PROBES', '20')
+    monkeypatch.setenv('GTAPP_STRAIGHT_FILL', 'const')
+    signature = settings.measurement_signature()
+    assert signature.startswith('p')             # 例：p20fconste15sp0
+    entity._profile_for('FillPart', 'c1', tmp_out, measured)
+    assert (tmp_out / '_cache' / f'FillPart_profile_{signature}.json').is_file()
+
+    removed = entity._clear_measured_cache('FillPart')
+    names = {Path(item).name for item in removed}
+    assert 'FillPart_measured.json' in names
+    assert 'FillPart_profile.json' in names
+    assert f'FillPart_profile_{signature}.json' in names
+
+
+def test_measured_data_memo_reuses_parsed_json(tmp_out):
+    """同一请求内 memo 命中时不再重复解析 60–154 MB 的 measured JSON。"""
+    import api.entity as entity
+
+    measured = _write_straight_fill_cache(tmp_out)
+    memo = {}
+    first = entity._measured_data(measured, memo)
+    measured.unlink()                            # 文件删掉也不影响 memo 命中
+    assert entity._measured_data(measured, memo) is first
+    assert memo['measured_path'] == str(measured)
+
+

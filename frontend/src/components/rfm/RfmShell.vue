@@ -46,16 +46,16 @@
       <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
       <div class="entity-route-row">
         <span class="entity-route-label">实体化路线</span>
-        <el-select v-model="entityRoute" size="small" style="width: 230px">
+        <el-select v-model="entityRoute" size="small" style="width: 230px" @change="onRouteChange">
           <el-option v-for="opt in routeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
         <span class="entity-route-hint">{{ routeHint }}</span>
         <el-button
-          v-if="props.operation === 'shaping' && entityRoute === '121'"
+          v-if="props.operation === 'shaping' && (entityRoute === '121' || entityRoute === 'c1')"
           size="small"
           text
-          @click="remeasureV1"
-        >重新测量 v1</el-button>
+          @click="remeasureCaliber"
+        >重新测量 {{ entityRoute === '121' ? 'v1' : 'c1' }}</el-button>
       </div>
       <div v-if="v1Task && v1Task.status !== 'cached'" class="v1-status">
         <el-progress
@@ -64,7 +64,7 @@
           :status="v1Task.status === 'error' ? 'exception' : undefined"
           style="width: 220px"
         />
-        <span class="v1-status-text">{{ v1Task.message || '准备 v1 口径…' }}</span>
+        <span class="v1-status-text">{{ v1Task.message || '准备测量口径…' }}</span>
         <el-button
           v-if="v1Task.status === 'running'"
           size="small"
@@ -87,7 +87,7 @@
 
     <!-- Result -->
     <el-card v-if="sessionReady" class="section-card">
-      <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span></span></template>
+      <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span><span v-if="sourcePart"> · 源件 {{ sourcePart }}</span></span></template>
       <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
       <el-alert
         v-if="entityInfo && entityInfo.applied"
@@ -210,7 +210,7 @@ const cutaway = ref(true)
 const generatedConfig = ref('')
 const routeOptions = computed(() => (props.operation === 'shaping'
   ? [
-    { value: 'c1', label: 'c1 外推（默认）' },
+    { value: 'c1', label: 'c1 外推（c1 口径）' },
     { value: '121', label: '121 保形（v1 口径）' },
     { value: 'pipe', label: 'pipe 重蒙皮' },
   ]
@@ -220,11 +220,13 @@ const routeOptions = computed(() => (props.operation === 'shaping'
     { value: '121', label: '121 保形（当前口径）' },
   ]))
 const routeHint = computed(() => (props.operation === 'shaping'
-  ? '121 = v1 测量口径 + 121 保形：有 v1 缓存直接复用，没有会后台测量（显示进度，可取消）。'
+  ? 'c1 = c1 测量口径 + C1 外推；121 = v1 测量口径 + 121 保形。与流水线同一条路线；缺缓存时后台测量（显示进度，可取消）。'
   : 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'))
 const defaultEntityRoute = () => (props.operation === 'shaping' ? 'c1' : 'pipe')
 const entityRoute = ref(defaultEntityRoute())
 const generatedRoute = ref(defaultEntityRoute())
+const sourcePart = ref('')
+const userPickedRoute = ref(false)
 const entityInfo = ref(null)
 const entityMandrelInfo = ref(null)
 const entityCavityInfo = ref(null)
@@ -239,6 +241,8 @@ function fmtVolume(value) {
 function entityDetail(info) {
   if (!info) return ''
   const bits = []
+  if (info.caliber) bits.push(`口径 ${info.caliber}`)
+  if (info.source_part) bits.push(`源件 ${info.source_part}`)
   if (info.direction) bits.push(`分型方向 ${Array.isArray(info.direction) ? info.direction.map(v => Number(v).toFixed(2)).join(', ') : info.direction}`)
   if (info.sections_used) bits.push(`参与重建 ${info.sections_used}/${info.sections_total ?? '?'} 个截面`)
   if (info.fallback) bits.push(`回退原因：${info.fallback}`)
@@ -259,6 +263,8 @@ watch(
   () => {
     if (!rfmStore.hasSession) return
     sessionReady.value = false
+    userPickedRoute.value = false
+    sourcePart.value = ''
     entityRoute.value = defaultEntityRoute()
     generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
@@ -301,13 +307,14 @@ function stopV1Polling() {
   }
 }
 
-function pollV1(taskId) {
+function pollCaliber(taskId, route) {
+  const isV1 = route === '121'
   return new Promise((resolve, reject) => {
     const started = Date.now()
     stopV1Polling()
     v1Timer = setInterval(async () => {
       try {
-        const res = await rfmApi.v1Status(taskId)
+        const res = isV1 ? await rfmApi.v1Status(taskId) : await rfmApi.c1Status(taskId)
         const task = res.data || {}
         v1Task.value = { ...v1Task.value, ...task }
         if (task.status === 'done') {
@@ -315,13 +322,13 @@ function pollV1(taskId) {
           resolve(task)
         } else if (task.status === 'error') {
           stopV1Polling()
-          reject(new Error(task.message || task.error || 'v1 测量失败'))
+          reject(new Error(task.message || task.error || '测量失败'))
         } else if (task.status === 'cancelled') {
           stopV1Polling()
-          reject(new Error('已取消 v1 测量'))
+          reject(new Error('已取消测量'))
         } else if (Date.now() - started > 2 * 3600 * 1000) {
           stopV1Polling()
-          reject(new Error('v1 测量超时'))
+          reject(new Error('测量超时'))
         }
       } catch (e) {
         stopV1Polling()
@@ -331,27 +338,29 @@ function pollV1(taskId) {
   })
 }
 
-async function ensureV1(sid, force = false) {
-  if (props.operation !== 'shaping' || entityRoute.value !== '121') return
+async function ensureCaliber(sid, route, force = false) {
+  if (props.operation !== 'shaping' || (route !== '121' && route !== 'c1')) return
+  const isV1 = route === '121'
+  const label = isV1 ? 'v1' : 'c1'
   stopV1Polling()
   v1Task.value = null
-  generatingStage.value = '正在检查 v1 测量缓存…'
-  const res = await rfmApi.prepareV1(sid, force)
+  generatingStage.value = `正在检查 ${label} 测量缓存…`
+  const res = isV1 ? await rfmApi.prepareV1(sid, force) : await rfmApi.prepareC1(sid, force)
   const task = res.data || {}
   v1Task.value = task
   if (task.status === 'cached') {
-    ElMessage.info('已复用该件的 v1 测量缓存')
+    ElMessage.info(`已复用该件的 ${label} 测量缓存`)
     return
   }
   if (task.status !== 'running' && task.status !== 'cancelling') {
-    throw new Error(task.message || 'v1 测量启动失败')
+    throw new Error(task.message || `${label} 测量启动失败`)
   }
   // 测量期间放开 loading 遮罩，进度条和「取消」才点得到。
   generating.value = false
-  generatingStage.value = '正在测量 v1 口径…'
+  generatingStage.value = `正在测量 ${label} 口径…`
   try {
-    await pollV1(task.task_id)
-    ElMessage.success('v1 口径已就绪，继续生成 121 实体')
+    await pollCaliber(task.task_id, route)
+    ElMessage.success(`${label} 口径已就绪，继续生成实体`)
   } finally {
     generating.value = true
   }
@@ -360,34 +369,44 @@ async function ensureV1(sid, force = false) {
 async function cancelV1() {
   const task = v1Task.value
   if (!task?.task_id) return
+  const isV1 = (task.end_treatment || 'v1') === 'v1'
   try {
-    await rfmApi.v1Cancel(task.task_id)
-    v1Task.value = { ...task, status: 'cancelling', message: '正在取消 v1 测量…' }
+    if (isV1) await rfmApi.v1Cancel(task.task_id)
+    else await rfmApi.c1Cancel(task.task_id)
+    v1Task.value = { ...task, status: 'cancelling', message: '正在取消测量…' }
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '取消失败')
   }
 }
 
-async function remeasureV1() {
+async function remeasureCaliber() {
   const sid = rfmSessionId.value
   if (!sid) {
-    ElMessage.warning('请先生成一次模型，再重新测量 v1 口径')
+    ElMessage.warning('请先生成一次模型，再重新测量口径')
     return
   }
-  if (entityRoute.value !== '121') {
-    ElMessage.warning('请先把实体化路线切到 121')
+  const route = entityRoute.value
+  if (route !== '121' && route !== 'c1') {
+    ElMessage.warning('请先把实体化路线切到 c1 或 121')
     return
   }
+  const label = route === '121' ? 'v1' : 'c1'
   try {
     generating.value = false
-    await ensureV1(sid, true)
-    ElMessage.success('v1 口径已更新，请点击「生成模型」')
+    await ensureCaliber(sid, route, true)
+    ElMessage.success(`${label} 口径已更新，请点击「生成模型」`)
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || e.message || 'v1 测量失败')
+    ElMessage.error(e.response?.data?.message || e.message || `${label} 测量失败`)
   } finally {
     generating.value = false
     generatingStage.value = '正在生成模型，请稍候…'
   }
+}
+
+function onRouteChange() {
+  userPickedRoute.value = true
+  v1Task.value = null
+  stopV1Polling()
 }
 
 onBeforeUnmount(stopV1Polling)
@@ -415,6 +434,10 @@ async function handleGenerate() {
       return
     }
     const sid = initRes.data.session_id
+    sourcePart.value = initRes.data.source_part || ''
+    if (!userPickedRoute.value && initRes.data.default_entity_route) {
+      entityRoute.value = initRes.data.default_entity_route
+    }
     analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
     generatingStage.value = '正在应用操作参数…'
     const effectiveConfig = { ...initRes.data.config, ...config }
@@ -422,7 +445,7 @@ async function handleGenerate() {
     const processRes = await rfmApi.process(sid, effectiveConfig)
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
-    await ensureV1(sid)
+    await ensureCaliber(sid, entityRoute.value)
     generatingStage.value = '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
     const genRes = await rfmApi.generate(sid, { entity_route: entityRoute.value })
     if (!genRes.data.success) {

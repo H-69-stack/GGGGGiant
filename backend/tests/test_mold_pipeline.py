@@ -112,6 +112,30 @@ def test_fractional_sampling_does_not_create_zero_width_end_face():
     assert p.mesh.is_watertight
 
 
+def test_flatten_stations_have_no_sliver_bands():
+    """实测站位（~1mm）与强制网格交错时不能留下 0.001–0.2mm 的窄带。
+
+    窄带放样照样成功，但那条带的曲面法向会翻转，肉眼看到的是「某一段突然折一下」
+    （大径端口附近最明显）。合并窄带后体积变化 < 1e-6，几何才连续。
+    """
+    # 真实站距：1mm；总长刻意不是整数，让网格与实测站错开
+    length = 200.37
+    data = [{'中心线长度(mm)': float(z),
+             '外径周长(mm)': float(ellipse_perimeter(15. - 0.02 * z / 200, 10.)),
+             'x_length': float(2 * (15. - 0.02 * z / 200)), 'y_length': 20.,
+             '壁厚(mm)': 2.}
+            for z in np.arange(0., length, 1.)]
+    data.append({'中心线长度(mm)': length,
+                 '外径周长(mm)': float(ellipse_perimeter(14.98, 10.)),
+                 'x_length': 29.96, 'y_length': 20., '壁厚(mm)': 2.})
+    p = FlatteningProcessor(); p.set_session_data(None, data); p.num_sections = 152
+    p.flattening_length = 100.; p.transition_length = 50.
+    p.generate_model()
+    gaps = np.diff(p.generated_stations)
+    assert gaps.min() >= 0.2 - 1e-9, "最小站距 %.6f mm 会产生窄带" % gaps.min()
+    valid_solid(p.shape)
+
+
 def test_tp_clips_axial_interval_and_revolves_closed_material(tmp_path):
     data=[{'中心线长度(mm)':z,'外径周长(mm)':d*np.pi} for z,d in [(0,60),(10,50),(20,45),(30,47),(40,30),(80,20)]]
     segment=select_tp_segment(data,10,40,50,30)

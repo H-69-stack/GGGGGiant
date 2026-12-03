@@ -134,6 +134,7 @@ if str(BACKEND_DIR) not in sys.path:
 os.chdir(BACKEND_DIR)
 
 from app import create_app, socketio  # noqa: E402
+from config import ensure_directories  # noqa: E402
 
 DEFAULT_PORT = 5890
 
@@ -155,6 +156,7 @@ if __name__ == '__main__':
         pid_file.write_text(str(os.getpid()), encoding='utf-8')
     except OSError:
         pass
+    ensure_directories()
     app = create_app()
     if os.environ.get('GTAPP_OPEN_BROWSER', '1') == '1':
         threading.Timer(1.5, _open_browser_once, args=(port,)).start()

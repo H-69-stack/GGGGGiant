@@ -9,11 +9,30 @@ import pickle
 import hashlib
 import json
 import logging
+import threading
 import traceback
 from datetime import datetime, timedelta, timezone
 from config import PP_TUBE_DB as DEFAULT_DB_PATH
 
 logger = logging.getLogger(__name__)
+
+# init_database() is called by every DB helper (13 call sites) and used to
+# re-run table creation / schema migration on every call.  The migration work
+# is idempotent but wasteful, so remember which DB paths were already
+# initialised and only open a fresh connection for later calls.
+_init_lock = threading.Lock()
+_initialized_paths = set()
+
+
+def _init_key(db_path) -> str:
+    """Return a stable cache key for one database file path."""
+    return os.path.normcase(os.path.abspath(db_path))
+
+
+def _reset_init_state() -> None:
+    """Forget the per-path initialisation cache (test hook)."""
+    with _init_lock:
+        _initialized_paths.clear()
 
 try:
     from zoneinfo import ZoneInfo
@@ -170,46 +189,59 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
 
 def init_database(db_path=DEFAULT_DB_PATH):
     db_dir = os.path.dirname(db_path)
-    if not os.path.exists(db_dir):
+    if db_dir and not os.path.exists(db_dir):
         os.makedirs(db_dir, exist_ok=True)
-    # Run schema upgrade for older DBs *before* opening our own connection.
-    try:
-        check_and_upgrade_database(db_path)
-    except Exception as _exc:  # pragma: no cover
-        logger.warning("数据库升级检查失败: %s", _exc)
-    try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute('''
-        CREATE TABLE IF NOT EXISTS tube_analysis (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_name TEXT,
-            file_hash TEXT,
-            centerline_points TEXT,
-            smoothed_centerline TEXT,
-            centerline_length REAL,
-            actual_z_length REAL,
-            wall_thickness_data TEXT,
-            centerline_perimeter_data TEXT,
-            segments TEXT,
-            volume REAL,
-            processed_mesh TEXT,
-            display_name TEXT,
-            source_file_path TEXT,
-            source_file_type TEXT,
-            analysis_payload BLOB,
-            sections_count INTEGER,
-            algorithm TEXT,
-            origin TEXT DEFAULT 'pp',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        ''')
-        conn.commit()
-        _ensure_created_at_local(conn)
-        return conn
-    except Exception as e:
-        logger.error(f"初始化数据库失败: {e}")
-        raise
+    key = _init_key(db_path)
+    with _init_lock:
+        if key in _initialized_paths:
+            # Schema/migration already done for this file: just hand out a
+            # fresh connection (the returned-connection contract is unchanged).
+            try:
+                return sqlite3.connect(db_path)
+            except Exception as e:
+                logger.error(f"初始化数据库失败: {e}")
+                raise
+        # First call for this path: run the original schema upgrade + creation
+        # work exactly once.
+        # Run schema upgrade for older DBs *before* opening our own connection.
+        try:
+            check_and_upgrade_database(db_path)
+        except Exception as _exc:  # pragma: no cover
+            logger.warning("数据库升级检查失败: %s", _exc)
+        try:
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS tube_analysis (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name TEXT,
+                file_hash TEXT,
+                centerline_points TEXT,
+                smoothed_centerline TEXT,
+                centerline_length REAL,
+                actual_z_length REAL,
+                wall_thickness_data TEXT,
+                centerline_perimeter_data TEXT,
+                segments TEXT,
+                volume REAL,
+                processed_mesh TEXT,
+                display_name TEXT,
+                source_file_path TEXT,
+                source_file_type TEXT,
+                analysis_payload BLOB,
+                sections_count INTEGER,
+                algorithm TEXT,
+                origin TEXT DEFAULT 'pp',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            conn.commit()
+            _ensure_created_at_local(conn)
+            _initialized_paths.add(key)
+            return conn
+        except Exception as e:
+            logger.error(f"初始化数据库失败: {e}")
+            raise
 
 
 def get_file_hash(file_obj):
@@ -381,52 +413,6 @@ def delete_multiple_tube_data(tube_ids, db_path=DEFAULT_DB_PATH):
     except Exception as e:
         logger.error(f"批量删除管件数据失败: {e}")
         return 0
-
-
-def get_tube_by_id(tube_id, db_path=DEFAULT_DB_PATH):
-    try:
-        conn = init_database(db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM tube_analysis WHERE id = ?", (tube_id,))
-        record = cursor.fetchone()
-        if not record:
-            conn.close()
-            return None
-        result = {
-            'id': record[0],
-            'file_name': record[1],
-            'file_hash': record[2] if len(record) > 2 else '',
-            'centerline_length': record[5] if len(record) > 5 else 0.0,
-            'actual_z_length': record[6] if len(record) > 6 else 0.0,
-            'volume': record[10] if len(record) > 10 else 0.0,
-        }
-        def pickle_loads(data):
-            """Deserialize pickled data back to original object."""
-            if data is None:
-                return None
-            try:
-                return pickle.loads(data)
-            except Exception:
-                return None
-
-        if len(record) > 3:
-            result['centerline_points'] = pickle_loads(record[3])
-        if len(record) > 4:
-            result['smoothed_centerline'] = pickle_loads(record[4])
-        if len(record) > 7:
-            result['wall_thickness_data'] = pickle_loads(record[7])
-        if len(record) > 8:
-            result['centerline_perimeter_data'] = pickle_loads(record[8])
-        if len(record) > 9:
-            result['segments'] = pickle_loads(record[9]) or {}
-        if len(record) > 11:
-            result['processed_mesh'] = pickle_loads(record[11])
-        conn.close()
-        return result
-    except Exception as e:
-        logger.error(f"查询管件数据失败: {e}")
-        logger.error(traceback.format_exc())
-        return None
 
 
 def list_database_tubes(db_path=DEFAULT_DB_PATH, origin=None):

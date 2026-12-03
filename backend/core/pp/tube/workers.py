@@ -166,6 +166,6 @@ def stl_secondary_cut_chunk(args) -> List[dict]:
 
 
 # ─────────────────────────── STP workers ───────────────────────────
-# STP processing is delegated to `section_worker.py` via subprocess.
-# The functions below are placeholders so future in-process workers can
-# share the same dispatcher.
+# STP measurement runs in-process through core/pp/tube/brep_engine.py
+# (section workers are pooled by section_pool.py). The functions below are
+# placeholders so future in-process workers can share the same dispatcher.

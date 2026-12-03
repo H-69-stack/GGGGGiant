@@ -670,6 +670,11 @@
           <span>中心线 {{ profile.length_mm }} mm</span>
           <span>壁厚 {{ profile.wall.min_mm }}–{{ profile.wall.max_mm }} mm（中位 {{ profile.wall.median_mm }}）</span>
           <span>周长 {{ profile.perimeter.min_mm }}–{{ profile.perimeter.max_mm }} mm</span>
+          <el-tag v-if="profileStraightFill" size="small" type="info" class="seg-tag">
+            直线段预测量：判定 {{ profileStraightFill.probe_count }} 站 / 填充
+            {{ profileStraightFill.filled_stations }} 站（非实测）/ 节省
+            {{ profileStraightFill.saved_cuts }} 次切面
+          </el-tag>
         </div>
         <div class="chart-row">
           <div class="chart-box">
@@ -925,6 +930,11 @@ const measurementLabel = computed(() => {
   const parts = [`${step} mm 布点`]
   if (Number.isFinite(grid) && grid > step + 1e-9) parts.push(`归档 ${grid} mm`)
   return parts.join(' / ')
+})
+/** 直线段预测量摘要：来自 /api/entity/profile 的 straight_fill 字段；旧接口没有该字段时为空。 */
+const profileStraightFill = computed(() => {
+  const stats = profile.value?.straight_fill || profile.value?.analysis_quality?.straight_fill
+  return stats && stats.enabled ? stats : null
 })
 const routePref = reactive({
   impl: 'c1',

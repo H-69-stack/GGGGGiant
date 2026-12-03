@@ -83,6 +83,7 @@ import { reactive, ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
+import { signup } from '@/api/auth'
 
 const router = useRouter()
 const loading = ref(false)
@@ -128,12 +129,12 @@ async function handleSignup() {
 
   loading.value = true
   try {
-    const res = await axios.post('/api/auth/signup', {
+    const res = await signup({
       id: form.id,
       name: form.name,
       password: form.password,
       workrole: form.workrole,
-    }, { withCredentials: true })
+    })
     if (res.data.success) {
       ElMessage.success(res.data.message || '注册已提交，请等待管理员审批')
       router.push('/login')
