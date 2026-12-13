@@ -79,6 +79,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
+import { getMe, updateUser } from '@/api/auth'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
@@ -128,9 +129,7 @@ async function loadServerLicense() {
 
 async function loadUser() {
   try {
-    const res = await axios.get('/api/auth/me', {
-      params: { id: authStore.user?.id }
-    })
+    const res = await getMe(authStore.user?.id)
     if (res.data.success) {
       user.value = res.data.user
       authStore.setUser(res.data.user)
@@ -152,7 +151,7 @@ async function handleChangePassword() {
 
   loadingPassword.value = true
   try {
-    const res = await axios.put(`/api/auth/users/${authStore.user.id}`, {
+    const res = await updateUser(authStore.user.id, {
       old_password: passwordForm.oldPassword,
       password: passwordForm.newPassword
     })

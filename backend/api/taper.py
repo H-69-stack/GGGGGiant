@@ -155,30 +155,6 @@ def load_tube():
         os.unlink(tmp_path)
 
 
-@taper_bp.route('/compute-profile', methods=['POST'])
-def compute_profile():
-    """Compute Taper line_data from centerline-perimeter data."""
-    data = request.get_json(silent=True) or {}
-    centerline_data = data.get('centerline_perimeter_data') or []
-    tube_params = data.get('tube_params') or []
-    if not centerline_data:
-        return jsonify({'success': False, 'message': '缺少中心线周长数据'}), 400
-    result = compute_taper_profile(centerline_data, tube_params)
-    if not result.get('success'):
-        return jsonify({'success': False, 'message': result.get('message', '形线计算失败')}), 400
-    tp_length = data.get('tp_length')
-    if tp_length is None:
-        tp_length = 25
-    return jsonify({
-        'success': True,
-        'profile_ready': True,
-        'line_data': result.get('line_data', []),
-        'm_D_length': result.get('m_D_length'),
-        'B_D_length': result.get('B_D_length'),
-        'tp_length_suggested': tp_length,
-    })
-
-
 @taper_bp.route('/analyze-stl', methods=['POST'])
 def analyze_stl():
     """Analyze uploaded STL and compute Taper line_data."""

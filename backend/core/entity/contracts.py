@@ -94,6 +94,7 @@ class ModelDef:
 
 MODELS: tuple[ModelDef, ...] = (
     ModelDef("成型_外径形腔", "shaping", "成型", "外径形腔", "outer", "shaping_cavity", "measured_outer"),
+    ModelDef("成型_芯轴", "shaping", "成型", "芯轴", "solid", "shaping_mandrel", "mandrel"),
     ModelDef("扩口_扩口腔体", "belling", "扩口", "扩口腔体", "solid", "belling_cavity", "selfref"),
     ModelDef("扩口_扩口芯轴", "belling", "扩口", "扩口芯轴", "solid", "belling_mandrel", "selfref"),
     ModelDef("压扁_压扁模型", "flattening", "压扁", "压扁模型", "solid", "flattening_model", "selfref"),
@@ -115,10 +116,10 @@ def model_def(key: str) -> ModelDef:
 
 # ---------------------------------------------------------------- 默认路线
 
-#: 默认路线：外径形腔只走 c1（C1 外推 / 2052-2 口径保形），其余四类只走 pipe。
+#: 默认路线：成型外径形腔与成型芯轴只走 c1，其余四类只走 pipe。
 #: 显式传 ``--routes c1,pipe`` 时仍可双跑对照（计划翻倍）。
 DEFAULT_ROUTE_BY_KEY: dict[str, str] = {
-    key: ("c1" if key == "成型_外径形腔" else "pipe") for key in MODEL_KEYS
+    key: ("c1" if key in ("成型_外径形腔", "成型_芯轴") else "pipe") for key in MODEL_KEYS
 }
 
 

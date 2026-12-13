@@ -28,7 +28,6 @@ rfm_bp = Blueprint('rfm', __name__, url_prefix='/api/rfm')
 logger = logging.getLogger(__name__)
 _SESS_DIR = os.path.join(DATA_DIR, 'rfm_sessions')
 os.makedirs(_SESS_DIR, exist_ok=True)
-_processor_cache = {}
 
 
 def _sess_file(sid):
@@ -71,22 +70,53 @@ def _part_label(sess):
     return f'design{design_id}' if design_id else '管件'
 
 
+def _shaping_mode_tag(sess):
+    cfg = sess.get('config') or {}
+    mode = str(cfg.get('parting_mode') or 'ab').lower()
+    topo = str(cfg.get('parting_topology') or 'four').lower()
+    if mode == 'none':
+        return '外壁实体'
+    if mode == 'cd':
+        ang = cfg.get('parting_angle', 45)
+        try:
+            ang_f = float(ang)
+            ang_str = str(int(ang_f)) if ang_f.is_integer() else f'{ang_f:g}'
+        except (TypeError, ValueError):
+            ang_str = '45'
+        head = f'C-D{ang_str}°'
+    else:
+        head = '1-2'
+    tail = '四面' if topo == 'four' else '原曲面'
+    return f'{head}{tail}'
+
+
 def _download_name(sess, kind='', preview=False):
     """`件号_工序_模型__路线.step`；反切模具为 `件号_工序_反切模具.step`。"""
     part = _part_label(sess)
     op = sess.get('operation') or ''
     label = _RFM_OP_LABELS.get(op, op or '模型')
     ext = '.stl' if preview else '.step'
+    bend_suffix = ''
+    if op == 'bending':
+        bp = (sess.get('config') or {}).get('bend_percent')
+        if bp is not None:
+            bp_int = int(round(float(bp)))
+            if bp_int != 100:
+                bend_suffix = f'_弯度{bp_int}%'
+    if op == 'shaping' and kind == 'mandrel':
+        return f'{part}_{label}_芯轴{ext}'
     if sess.get('mold_info'):
-        return f'{part}_{label}_反切模具{ext}'
+        return f'{part}_{label}_反切模具{bend_suffix}{ext}'
     if kind == 'mandrel' or (not kind and op == 'belling'):
         model = '扩口芯轴'
     else:
         model = _RFM_MODEL_NAMES.get(op, '模型')
+    if op == 'shaping' and not kind:
+        return f'{part}_{label}_{model}_{_shaping_mode_tag(sess)}{ext}'
     entity = sess.get((kind + '_' if kind else '') + 'entity') or {}
     route = entity.get('route') if isinstance(entity, dict) else None
     suffix = f'__{route}' if entity.get('applied') and route in ('c1', 'pipe') else ''
-    return f'{part}_{label}_{model}{suffix}{ext}'
+    return f'{part}_{label}_{model}{bend_suffix}{suffix}{ext}'
 
 def _write_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
@@ -124,49 +154,70 @@ def _require(sid):
 
 
 # ---------------------------------------------------------------------------
-# v1 口径：成型页选 121 时，先确保该件有 v1 测量缓存（没有就后台测）
+# 端部口径（c1 / v1）：成型外径形腔要实体化，先确保该件有对应口径的测量缓存。
+# 121 保形用 v1 口径，c1 外推用 c1 口径；缺缓存时后台测量，缓存与流水线共用。
 # ---------------------------------------------------------------------------
-_V1_TASKS = {}
-_V1_LOCK = threading.Lock()
-_V1_KEEP = 30
+_CALIBER_TASKS = {}
+_CALIBER_LOCK = threading.Lock()
+_CALIBER_KEEP = 30
+_CALIBER_END_TREATMENTS = ('c1', 'v1')
 
 
-def _v1_source(sess):
+def _design_part(design):
+    """设计记录 → 源管件件号：优先 source_file_name，退回源文件 basename。"""
+    name = str((design or {}).get('source_file_name') or '').strip()
+    src = str((design or {}).get('source_file_path') or '').strip()
+    stem = os.path.splitext(os.path.basename(name))[0].strip()
+    if not stem and src:
+        stem = os.path.splitext(os.path.basename(src))[0].strip()
+    if not stem:
+        raise ValueError('工艺设计缺少原始管件文件名，无法确定源管件')
+    return stem
+
+
+def _caliber_source(sess):
+    """会话关联的设计 → (源管件件号, 源 STP 路径, 设计记录)。"""
     design = get_pp_design(int(sess.get('design_id') or 0), PP_DESIGN_DB)
     if not design:
-        raise ValueError('工艺设计不存在，无法准备 v1 口径')
+        raise ValueError('工艺设计不存在，无法准备测量口径')
     src = design.get('source_file_path') or ''
     if not src or not os.path.isfile(src):
-        raise ValueError('工艺设计缺少原始管件文件，无法测量 v1 口径')
-    name = design.get('source_file_name') or os.path.basename(src)
-    part = os.path.splitext(os.path.basename(name))[0] or os.path.splitext(os.path.basename(src))[0]
-    return str(part), src, design
+        raise ValueError('工艺设计缺少原始管件文件，无法测量 c1/v1 口径')
+    return _design_part(design), src, design
 
 
-def _v1_cache(part):
+def _measured_cache(part, end_treatment):
     from core.entity import settings as entity_settings
-    return str(entity_settings.measured_path(part, 'v1'))
+    treatment = str(end_treatment or '').strip().lower()
+    if treatment not in _CALIBER_END_TREATMENTS:
+        raise ValueError(f'未知端部口径：{end_treatment}（可选：c1 / v1）')
+    return str(entity_settings.measured_path(part, treatment))
 
 
-def _v1_view(task):
+def _caliber_label(end_treatment):
+    return 'c1' if str(end_treatment or '').strip().lower() == 'c1' else 'v1'
+
+
+def _caliber_view(task):
     return {k: task.get(k) for k in (
         'task_id', 'status', 'progress', 'message', 'seconds', 'part',
-        'cached', 'error', 'started_at', 'measured_path',
+        'cached', 'error', 'started_at', 'measured_path', 'end_treatment',
     )}
 
 
-def _v1_update(task_id, **fields):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
+def _caliber_update(task_id, **fields):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
         if task is not None:
             task.update(fields)
 
 
-def _v1_worker(task_id, part, source, cache, force):
+def _caliber_worker(task_id, part, source, cache, force, end_treatment):
     from core.entity import prepare_proc, settings as entity_settings
+    treatment = _caliber_label(end_treatment)
     stop = threading.Event()
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
         if task is not None:
             task['_stop'] = stop
     state = {'pct': 0}
@@ -188,14 +239,14 @@ def _v1_worker(task_id, part, source, cache, force):
             state['pct'] = min(99, pct)
             fields['progress'] = state['pct']
         if fields:
-            _v1_update(task_id, **fields)
+            _caliber_update(task_id, **fields)
 
     started = time.time()
     try:
         result = prepare_proc.run_prepare(
             part=part,
             step=source,
-            end_treatment='v1',
+            end_treatment=treatment,
             out_root=str(entity_settings.OUT_ROOT),
             models=(),
             force=bool(force),
@@ -204,83 +255,124 @@ def _v1_worker(task_id, part, source, cache, force):
             timeout=7200.0,
             measure_only=True,
         )
-        _v1_update(
+        _caliber_update(
             task_id, status='done', progress=100,
             seconds=round(time.time() - started, 1),
             measured_path=result.get('measured_path'),
             cached=bool(result.get('cached')),
-            message='v1 测量完成',
+            message=f'{treatment} 测量完成',
         )
     except Exception as exc:  # noqa: BLE001 - 任务状态里报告
         cancelled = type(exc).__name__ == 'PrepareCancelled'
-        _v1_update(
+        _caliber_update(
             task_id,
             status='cancelled' if cancelled else 'error',
             seconds=round(time.time() - started, 1),
             error=None if cancelled else str(exc),
-            message='已取消' if cancelled else f'v1 测量失败：{exc}',
+            message='已取消' if cancelled else f'{treatment} 测量失败：{exc}',
         )
 
 
-def _start_v1(sess, force=False):
+def _start_caliber(sess, end_treatment, force=False):
+    treatment = _caliber_label(end_treatment)
     if sess.get('operation') != 'shaping':
-        raise ValueError('只有成型/外径形腔需要 v1 口径')
-    part, source, _design = _v1_source(sess)
-    cache = _v1_cache(part)
+        raise ValueError('只有成型/外径形腔需要准备测量口径')
+    part, source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, treatment)
     if os.path.isfile(cache) and not force:
         return {
             'status': 'cached', 'cached': True, 'progress': 100,
-            'part': part, 'measured_path': cache,
-            'message': '已有 v1 测量缓存，直接复用',
+            'part': part, 'measured_path': cache, 'end_treatment': treatment,
+            'message': f'已有 {treatment} 测量缓存，直接复用',
         }
-    with _V1_LOCK:
-        for existing in _V1_TASKS.values():
+    with _CALIBER_LOCK:
+        for existing in _CALIBER_TASKS.values():
             if existing.get('status') in ('running', 'cancelling'):
-                raise ValueError('已有 v1 测量在进行，请等它结束或先取消')
-        task_id = 'v1_' + uuid.uuid4().hex[:12]
+                running = _caliber_label(existing.get('end_treatment'))
+                raise ValueError(f'已有 {running} 测量在进行，请等它结束或先取消')
+        task_id = treatment + '_' + uuid.uuid4().hex[:12]
         task = {
             'task_id': task_id, 'status': 'running', 'progress': 0,
-            'message': '正在启动 v1 测量…', 'part': part, 'cached': False,
+            'message': f'正在启动 {treatment} 测量…', 'part': part, 'cached': False,
+            'end_treatment': treatment,
             'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
-        _V1_TASKS[task_id] = task
-        finished = [k for k, v in _V1_TASKS.items()
+        _CALIBER_TASKS[task_id] = task
+        finished = [k for k, v in _CALIBER_TASKS.items()
                     if v.get('status') in ('done', 'error', 'cancelled')]
-        for key in finished[:-_V1_KEEP]:
-            _V1_TASKS.pop(key, None)
+        for key in finished[:-_CALIBER_KEEP]:
+            _CALIBER_TASKS.pop(key, None)
     threading.Thread(
-        target=_v1_worker, args=(task_id, part, source, cache, force), daemon=True,
+        target=_caliber_worker,
+        args=(task_id, part, source, cache, force, treatment),
+        daemon=True,
     ).start()
-    return _v1_view(task)
+    return _caliber_view(task)
+
+
+def _caliber_prepare(treatment):
+    data = _body()
+    sess = _require(data.get('session_id'))
+    return jsonify(success=True, **_start_caliber(sess, treatment, bool(data.get('force'))))
+
+
+def _caliber_status(task_id):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
+    if task is None:
+        raise ValueError('测量任务不存在或已过期')
+    return jsonify(success=True, **_caliber_view(task))
+
+
+def _caliber_cancel(task_id):
+    with _CALIBER_LOCK:
+        task = _CALIBER_TASKS.get(task_id)
+        stop = task.get('_stop') if task else None
+    if task is None:
+        raise ValueError('测量任务不存在或已过期')
+    if stop is not None:
+        stop.set()
+    treatment = _caliber_label(task.get('end_treatment'))
+    _caliber_update(task_id, status='cancelling', message=f'正在取消 {treatment} 测量…')
+    return jsonify(success=True, **_caliber_view(task))
+
+
+# 旧名字（v1 口径）保留，供既有调用方/测试使用
+_v1_source = _caliber_source
+
+
+def _v1_cache(part):
+    return _measured_cache(part, 'v1')
 
 
 @rfm_bp.route('/v1/prepare', methods=['POST'])
 def v1_prepare():
-    data = _body()
-    sess = _require(data.get('session_id'))
-    return jsonify(success=True, **_start_v1(sess, bool(data.get('force'))))
+    return _caliber_prepare('v1')
+
+
+@rfm_bp.route('/c1/prepare', methods=['POST'])
+def c1_prepare():
+    return _caliber_prepare('c1')
 
 
 @rfm_bp.route('/v1/status/<task_id>')
 def v1_status(task_id):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
-    if task is None:
-        raise ValueError('v1 测量任务不存在或已过期')
-    return jsonify(success=True, **_v1_view(task))
+    return _caliber_status(task_id)
+
+
+@rfm_bp.route('/c1/status/<task_id>')
+def c1_status(task_id):
+    return _caliber_status(task_id)
 
 
 @rfm_bp.route('/v1/cancel/<task_id>', methods=['POST'])
 def v1_cancel(task_id):
-    with _V1_LOCK:
-        task = _V1_TASKS.get(task_id)
-        stop = task.get('_stop') if task else None
-    if task is None:
-        raise ValueError('v1 测量任务不存在或已过期')
-    if stop is not None:
-        stop.set()
-    _v1_update(task_id, status='cancelling', message='正在取消 v1 测量…')
-    return jsonify(success=True, **_v1_view(task))
+    return _caliber_cancel(task_id)
+
+
+@rfm_bp.route('/c1/cancel/<task_id>', methods=['POST'])
+def c1_cancel(task_id):
+    return _caliber_cancel(task_id)
 
 
 _QA_AUTO_PASS_MAX_STATIONS = 3
@@ -403,6 +495,9 @@ def _config(config):
         'total_length': (.01, 100000), 'num_sections': (2, 1000),
         'section_points': (32, 512), 'loft_axial_subdiv': (1, 4),
         'ellipse_x': (.01, 1000), 'ellipse_y': (.01, 1000),
+        'flattening_ratio': (.1, 10),
+        'bend_percent': (0, 120),
+        'parting_angle': (-89.999, 89.999),
         'mold_margin': (1, 500), 'mold_size_x': (.01, 100000),
         'mold_size_y': (.01, 100000), 'mold_size_z': (.01, 100000),
     }
@@ -412,11 +507,26 @@ def _config(config):
             if value not in ('data', 'constant'):
                 raise ValueError('芯轴壁厚来源必须是 data 或 constant')
             result[key] = value
-        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed'):
+        elif key == 'parting_mode':
+            mode = str(value or 'ab').strip().lower()
+            if mode not in ('ab', 'cd', 'none'):
+                raise ValueError('分型模式仅支持 ab（1–2 最长竖直线段）、cd（C–D 斜对角）或 none（仅外壁实体）')
+            result[key] = mode
+        elif key == 'parting_topology':
+            topo = str(value or 'four').strip().lower()
+            if topo not in ('four', 'exact'):
+                raise ValueError('输出结构仅支持 four（四面实体）或 exact（保留原曲面）')
+            result[key] = topo
+        elif key == 'press_axis':
+            axis = str(value or 'y').strip().lower()
+            if axis not in ('x', 'y', 'z'):
+                raise ValueError('压板方向必须是 x / y / z')
+            result[key] = axis
+        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
             result[key] = value
-        elif key in ('ellipse_x', 'ellipse_y', 'total_length') and value is None:
+        elif key in ('ellipse_x', 'ellipse_y', 'total_length', 'flattening_ratio') and value is None:
             result[key] = None
         elif key in ranges and value is not None and value != '':
             if isinstance(value, bool):
@@ -428,7 +538,11 @@ def _config(config):
             lo, hi = ranges[key]
             if not np.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f'{key} 必须在 {lo}–{hi} 范围内')
-            result[key] = int(v) if key in ('num_sections', 'section_points', 'loft_axial_subdiv', 'revolve_segments') else v
+            if key == 'parting_angle' and abs(v) <= 0:
+                raise ValueError('斜对角角度绝对值必须大于 0° 且小于 90°')
+            if key == 'bend_percent' and not v.is_integer():
+                raise ValueError('bend_percent 必须是 0–120 范围内的整数')
+            result[key] = int(v) if key in ('num_sections', 'section_points', 'loft_axial_subdiv', 'revolve_segments', 'bend_percent') else v
     if bool(result.get('ellipse_x')) != bool(result.get('ellipse_y')):
         raise ValueError('椭圆 X/Y 全轴长必须一起填写')
     return result
@@ -444,55 +558,140 @@ def _build_processor_from_sess(sess):
     return proc
 
 
-def _get_proc(sid, op=None):
-    sess = _require(sid)
-    if op and sess['operation'] != op:
-        raise ValueError('会话类型不匹配')
-    # Rebuild from persisted data: consistent after restart or in another worker.
-    return _build_processor_from_sess(sess)
+def _resolve_shaping_step(sess):
+    """解析成型工序所需的原始 STEP 路径；若为 STL 或缺失则明确报错，不回退旧算法。"""
+    candidates = []
+    override = str(sess.get('override_step_path') or '').strip()
+    if override:
+        candidates.append(override)
+    sess_src = str(sess.get('source_file_path') or '').strip()
+    if sess_src:
+        candidates.append(sess_src)
+
+    design_id = sess.get('design_id')
+    if design_id:
+        design = get_pp_design(int(design_id), PP_DESIGN_DB)
+        if design:
+            if design.get('source_file_path'):
+                candidates.append(str(design['source_file_path']).strip())
+            tube_id = design.get('source_tube_id')
+            if tube_id:
+                tube_rec = get_full_analysis(int(tube_id), PP_TUBE_DB)
+                if tube_rec and tube_rec.get('source_file_path'):
+                    candidates.append(str(tube_rec['source_file_path']).strip())
+
+    src_meta = sess.get('source') or {}
+    if isinstance(src_meta, dict) and src_meta.get('tube_id'):
+        tube_rec = get_full_analysis(int(src_meta['tube_id']), PP_TUBE_DB)
+        if tube_rec and tube_rec.get('source_file_path'):
+            candidates.append(str(tube_rec['source_file_path']).strip())
+
+    src_name = str(sess.get('source_file_name') or '').strip()
+    if src_name:
+        try:
+            from core.entity import settings as entity_settings
+            src_root = str(entity_settings.SRC_PARTS_DIR)
+        except Exception:  # noqa: BLE001
+            src_root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'gnt管件')
+        base = os.path.basename(src_name)
+        stem = os.path.splitext(base)[0]
+        for folder in (os.path.join(src_root, 'uploads'), src_root):
+            for ext in ('.stp', '.step'):
+                candidates.append(os.path.join(folder, base if base.lower().endswith(('.stp', '.step')) else stem + ext))
+
+    seen = set()
+    saw_stl = False
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        low = cand.lower()
+        if low.endswith('.stl'):
+            saw_stl = True
+            continue
+        if low.endswith(('.stp', '.step')) and os.path.isfile(cand):
+            return os.path.abspath(cand)
+
+    if saw_stl or src_name.lower().endswith('.stl'):
+        raise ValueError('当前管件源格式为 STL（不支持外壁实体成型），请在「成型」页面上传对应的 .stp / .step 原始模型')
+    raise ValueError('未找到该工艺设计对应的原始 STEP 文件，请在「成型」页面上传 .stp / .step 原始模型')
+
+
+def _inspect_shaping_source(sess):
+    try:
+        path = _resolve_shaping_step(sess)
+        return path, os.path.basename(path), None
+    except ValueError as exc:
+        return None, str(sess.get('source_file_name') or ''), str(exc)
 
 
 def _init(results, operation, design=None, source=None):
     if operation not in PROCESSOR_MAP:
         raise ValueError('未知操作')
     design = design or {}
+    source_part = ''
+    try:
+        source_part = _design_part(design) if design else ''
+    except ValueError:
+        source_part = ''
     sections = _sections_for_rfm(results)
     rows = design.get('centerline_perimeter_data') or results.get('centerline_perimeter_data') or results.get('wall_thickness_data') or []
-    if not rows and sections:
-        rows = [{'中心线长度(mm)': s['cumulative_length'], '外径周长(mm)': s['perimeter'],
-                 '壁厚(mm)': s.get('wall_thickness')} for s in sections]
-    if len(rows) < 2:
-        raise ValueError('缺少工艺周长数据')
-    if operation in ('shaping', 'bending') and not sections:
-        raise ValueError('缺少原始截面坐标，请重新读取并保存管件')
+    if operation != 'shaping':
+        if len(rows) < 2:
+            raise ValueError('缺少工艺周长数据')
+        if operation == 'bending' and not sections:
+            raise ValueError('缺少原始截面坐标，请重新读取并保存管件')
     centerline = [s['position'] for s in sections] if sections else results.get('center_line', {}).get('points', [])
     config = {}
     params = design.get('params') or {}
-    length = rfm_process_length(results, rows, design)
+    length = rfm_process_length(results, rows, design) if rows else 0.0
     if length <= 0:
         length = float(rows[-1]['中心线长度(mm)']) if rows else 0.0
+    if operation == 'shaping':
+        config['parting_mode'] = 'ab'
+        config['parting_topology'] = 'four'
+        config['parting_angle'] = 45.0
     if operation == 'belling':
         config['belling_length'] = min(float(params.get('L1') or 200), length)
         config['wall_thickness'] = float(params.get('T3') or 2)
         config['wall_thickness_source'] = 'constant' if params.get('T3') else 'data'
+        config['match_cavity_length'] = True
     if operation in ('flattening', 'bending'):
         config['flattening_length'] = min(float(params.get('L1') or 200), length)
         config['transition_length'] = min(150., max(0., length-config['flattening_length']))
         config['total_length'] = length
+        config['flattening_ratio'] = 1.0
+        config['press_axis'] = 'y'
+        config['canonical_align'] = True
+    if operation == 'bending':
+        config['bend_percent'] = 100
+    src_file_path = design.get('source_file_path') or ((source or {}).get('source_file_path') if isinstance(source, dict) else '') or ''
+    src_file_name = design.get('source_file_name') or ((source or {}).get('source_file_name') if isinstance(source, dict) else '') or design.get('display_name') or ''
     sid = 'rfm_'+uuid.uuid4().hex
     sess = {'operation': operation, 'config': config, 'source': source,
             'design_id': design.get('id'), 'design_params': params,
             'pp_method': design.get('pp_method', ''), 'vehicle_spec': design.get('vehicle_spec', ''),
             'tube_number': design.get('tube_number', ''), 'centerline': centerline,
-            'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
+            'source_file_path': src_file_path,
+            'source_file_name': src_file_name,
             'sections_full': sections, 'perimeter_data': rows,
             'analysis_quality': results.get('analysis_quality', {}),
+            'source_part': source_part,
             'generated': False, 'cavity_generated': False, 'mandrel_generated': False,
-            'part_label': _part_label({'source_file_name': design.get('source_file_name') or design.get('display_name') or '',
+            'part_label': _part_label({'source_file_name': src_file_name,
                                         'design_id': design.get('id')})}
     _save_sess(sid, sess)
+    default_entity_route = 'outer_envelope' if operation == 'shaping' else 'pipe'
+    shaping_step_path, shaping_step_name, shaping_step_error = (
+        _inspect_shaping_source(sess) if operation == 'shaping' else (None, '', None)
+    )
     return jsonify(success=True, session_id=sid, operation=operation, design_params=params,
-                   part_label=sess['part_label'],
+                   part_label=sess['part_label'], source_part=source_part,
+                   default_entity_route=default_entity_route,
+                   reference_part=False,
+                   source_step_available=bool(shaping_step_path),
+                   source_step_name=shaping_step_name,
+                   source_step_error=shaping_step_error,
                    pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
                    centerline_length=length, num_sections=len(sections), wall_thickness_data_rows=len(rows),
                    config=config, analysis_quality=sess['analysis_quality'])
@@ -507,7 +706,16 @@ def init_from_design():
     tube = get_full_analysis(int(design.get('source_tube_id') or 0), PP_TUBE_DB)
     if not tube:
         raise ValueError('工艺设计缺少关联管件，请重新保存工艺设计')
-    return _init(tube.get('results') or {}, data.get('operation', 'belling'), design, {'tube_id': tube['id']})
+    return _init(
+        tube.get('results') or {},
+        data.get('operation', 'belling'),
+        design,
+        {
+            'tube_id': tube['id'],
+            'source_file_path': tube.get('source_file_path') or '',
+            'source_file_name': tube.get('file_name') or '',
+        },
+    )
 
 
 @rfm_bp.route('/init-from-pp', methods=['POST'])
@@ -527,7 +735,15 @@ def load_db_tube():
     record = get_full_analysis(int(data.get('tube_id') or 0), PP_TUBE_DB)
     if not record:
         raise ValueError('管件记录不存在')
-    return _init(record.get('results') or {}, data.get('operation', 'flattening'), source={'tube_id': data.get('tube_id')})
+    return _init(
+        record.get('results') or {},
+        data.get('operation', 'flattening'),
+        source={
+            'tube_id': data.get('tube_id'),
+            'source_file_path': record.get('source_file_path') or '',
+            'source_file_name': record.get('file_name') or '',
+        },
+    )
 
 
 @rfm_bp.route('/db-tubes')
@@ -548,6 +764,7 @@ def _clear_outputs(sess):
             sess.pop(key)
     for key in ('generated', 'cavity_generated', 'mandrel_generated'):
         sess[key] = False
+    sess.pop('shaping_preview_path', None)
 
 
 @rfm_bp.route('/process', methods=['POST'])
@@ -566,8 +783,8 @@ def _v1_121_shape(sess, log):
     """用该件的 v1 测量缓存导出成型外径形腔，再跑 121 保形。"""
     from core.entity import checks, giant_adapter, rfm_bridge
 
-    part, _source, _design = _v1_source(sess)
-    cache = _v1_cache(part)
+    part, _source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, 'v1')
     if not os.path.isfile(cache):
         raise ValueError('该件还没有 v1 测量缓存，请先准备 v1 口径（后台测量约 5–30 分钟）')
     root = os.path.join(str(DATA_DIR), 'rfm_v1', uuid.uuid4().hex[:10])
@@ -593,11 +810,406 @@ def _v1_121_shape(sess, log):
     return shape, info
 
 
+def _c1_caliber_shape(sess, log):
+    """用该件的 c1 测量缓存，按与流水线完全相同的 c1 路线实体化。
+
+    参考件的 c1 在流水线里也是「c1 口径导出的形腔 STEP → 121 保形」，
+    这里同样先导出参考 STEP，再交给 routes.c1 判断参考路线，保证结果一致。
+    """
+    from core.entity import checks, contracts, giant_adapter, settings as entity_settings
+    from core.entity.routes import c1 as c1_route
+
+    part, _source, _design = _caliber_source(sess)
+    cache = _measured_cache(part, 'c1')
+    if not os.path.isfile(cache):
+        raise ValueError('该件还没有 c1 测量缓存，请先准备 c1 口径（后台测量约 5–60 分钟）')
+    key = '成型_外径形腔'
+    work_dir = os.path.join(str(DATA_DIR), 'rfm_caliber', uuid.uuid4().hex[:10])
+    os.makedirs(work_dir, exist_ok=True)
+    step = ''
+    if contracts.uses_reference_route(part, key):
+        models_dir = os.path.join(work_dir, 'models')
+        exported = giant_adapter.export_models(
+            part=part, analysis=cache, out_dir=models_dir,
+            models=[key], log=log, naming='key',
+        ) or {}
+        record = exported.get(key) or {}
+        if record.get('status') != 'ok' or not record.get('step'):
+            raise ValueError('c1 口径形腔导出失败：' + str(record.get('reason') or '未知原因'))
+        step = record['step']
+        log('c1 参考形腔：' + os.path.basename(step))
+    spec = contracts.ModelSpec(
+        part=part, key=key, step=step, end_treatment='c1',
+        out_dir=work_dir, measured_path=cache,
+    )
+    ctx = contracts.PipelineContext(
+        src_dir=work_dir, out_root=work_dir, parts=[part], routes=('c1',),
+        models=(key,),
+        options={'half_samples': entity_settings.HALF_SAMPLES,
+                 'smooth_passes': entity_settings.SMOOTH_PASSES},
+        log=log,
+    )
+    result = c1_route.run(spec, ctx)
+    if result.status != 'ok' or not result.step:
+        raise ValueError('c1 路线未产出 4 面实体：' + str(result.error or result.status))
+    shape = checks.read_step(result.step)
+    info = {
+        'route': 'c1', 'requested_route': 'c1', 'applied': True,
+        'caliber': 'c1', 'source_part': part,
+        'measured_path': cache,
+        'faces': result.faces, 'edges': result.edges, 'solids': result.solids,
+        'free_edges': result.free_edges, 'parting_edges': result.parting_edges,
+        'valid': result.valid,
+        'volume_after': result.volume_mm3,
+        'direction': result.direction, 'direction_label': result.direction_label,
+        'sections_used': result.sections_used, 'sections_total': result.sections_total,
+        'problems': list(result.problems or []),
+    }
+    return shape, info
+
+
+_SHAPING_UPLOAD_DIR = os.path.join(DATA_DIR, 'rfm_shaping_uploads')
+os.makedirs(_SHAPING_UPLOAD_DIR, exist_ok=True)
+
+
+def _lookup_shaping_upload(upload_id):
+    if not isinstance(upload_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', upload_id):
+        raise ValueError('无效的上传标识')
+    meta_path = os.path.join(_SHAPING_UPLOAD_DIR, upload_id + '.json')
+    if not os.path.isfile(meta_path):
+        raise ValueError('上传的 STEP 文件已过期或不存在，请重新上传')
+    with open(meta_path, encoding='utf-8') as stream:
+        meta = json.load(stream)
+    step_path = str(meta.get('path') or '')
+    if not step_path or not os.path.isfile(step_path):
+        raise ValueError('上传的 STEP 文件已丢失，请重新上传')
+    return step_path, str(meta.get('name') or os.path.basename(step_path))
+
+
+@rfm_bp.route('/shaping/upload-step', methods=['POST'])
+def shaping_upload_step():
+    """在「成型」页直接上传 .stp / .step 原始管件文件（支持覆盖已加载设计或免加载直接成型）。"""
+    from core.rfm.outer_envelope import EnvelopeError, read_step_buffer
+
+    uploaded = request.files.get('file')
+    if uploaded is None or not uploaded.filename:
+        raise ValueError('请选择要上传的 .stp 或 .step 文件')
+    orig_name = os.path.basename(uploaded.filename.strip())
+    if not orig_name.lower().endswith(('.stp', '.step')):
+        raise ValueError('仅支持上传 .stp 或 .step 格式的三维管件文件')
+    raw = uploaded.read()
+    if not raw:
+        raise ValueError('上传的 STEP 文件内容为空')
+    try:
+        read_step_buffer(raw)
+    except EnvelopeError as exc:
+        raise ValueError(str(exc)) from exc
+
+    upload_id = uuid.uuid4().hex[:16]
+    safe_name = re.sub(r'[^A-Za-z0-9._\-\u4e00-\u9fff]', '_', orig_name) or 'part.step'
+    step_path = os.path.join(_SHAPING_UPLOAD_DIR, f'{upload_id}_{safe_name}')
+    with open(step_path, 'wb') as stream:
+        stream.write(raw)
+    _write_json(
+        os.path.join(_SHAPING_UPLOAD_DIR, upload_id + '.json'),
+        {'upload_id': upload_id, 'path': step_path, 'name': orig_name},
+    )
+
+    sid = str(request.form.get('session_id') or '').strip()
+    if sid:
+        sess = _require(sid)
+        sess['override_step_path'] = step_path
+        sess['shaping_upload_id'] = upload_id
+        sess['source_file_name'] = orig_name
+        sess['part_label'] = os.path.splitext(orig_name)[0]
+        _clear_outputs(sess)
+        _save_sess(sid, sess)
+    else:
+        sid = 'rfm_' + uuid.uuid4().hex
+        config = {'parting_mode': 'ab', 'parting_topology': 'four', 'parting_angle': 45.0}
+        sess = {
+            'operation': 'shaping',
+            'config': config,
+            'source': {'upload_id': upload_id},
+            'design_id': None,
+            'design_params': {},
+            'pp_method': '',
+            'vehicle_spec': '',
+            'tube_number': '',
+            'centerline': [],
+            'source_file_path': '',
+            'override_step_path': step_path,
+            'shaping_upload_id': upload_id,
+            'source_file_name': orig_name,
+            'sections_full': [],
+            'perimeter_data': [],
+            'analysis_quality': {},
+            'source_part': os.path.splitext(orig_name)[0],
+            'generated': False,
+            'cavity_generated': False,
+            'mandrel_generated': False,
+            'part_label': os.path.splitext(orig_name)[0],
+        }
+        _save_sess(sid, sess)
+
+    return jsonify(
+        success=True,
+        upload_id=upload_id,
+        session_id=sid,
+        source_step_available=True,
+        source_step_name=orig_name,
+        config=sess.get('config') or {'parting_mode': 'ab', 'parting_topology': 'four', 'parting_angle': 45.0},
+    )
+
+
+@rfm_bp.route('/shaping-preview/<session_id>')
+def shaping_preview(session_id):
+    sess = _require(session_id)
+    if sess.get('operation') != 'shaping' or not sess.get('generated'):
+        raise ValueError('请先生成成型外径型腔模型')
+    preview_path = sess.get('shaping_preview_path')
+    if not preview_path or not os.path.isfile(preview_path):
+        raise ValueError('当前模型无分型实体预览数据（反切模具或旧会话）')
+    with open(preview_path, encoding='utf-8') as stream:
+        data = json.load(stream)
+    return jsonify(success=True, preview=data)
+
+
+@rfm_bp.route('/shaping-mandrel-preview/<session_id>')
+def shaping_mandrel_preview(session_id):
+    sess = _require(session_id)
+    if sess.get('operation') != 'shaping' or not sess.get('mandrel_generated'):
+        raise ValueError('当前会话尚未生成成型芯轴模型')
+    preview_path = sess.get('shaping_mandrel_preview_path')
+    if not preview_path or not os.path.isfile(preview_path):
+        raise ValueError('当前成型芯轴无三维预览数据')
+    with open(preview_path, encoding='utf-8') as stream:
+        data = json.load(stream)
+    return jsonify(success=True, preview=data)
+
+
+def _generate_shaping_outer_envelope(sess, sid, data):
+    """硬模成型 → 成型：采用「外壁实体Demo」与「芯轴实体Demo」同轴输出（固定对齐坐标）。"""
+    from core.rfm.mandrel import MandrelError, build_mandrel_solid
+    from core.rfm.outer_envelope import EnvelopeError, build_outer_cavity
+
+    upload_id = str(data.get('shaping_upload_id') or '').strip()
+    if upload_id:
+        up_path, up_name = _lookup_shaping_upload(upload_id)
+        sess['override_step_path'] = up_path
+        sess['shaping_upload_id'] = upload_id
+        sess['source_file_name'] = up_name
+        sess['part_label'] = os.path.splitext(up_name)[0]
+
+    cfg = sess.get('config') or {}
+    parting_mode = str(cfg.get('parting_mode') or 'ab').strip().lower()
+    parting_topology = str(cfg.get('parting_topology') or 'four').strip().lower()
+    parting_angle = float(cfg.get('parting_angle') if cfg.get('parting_angle') is not None else 45.0)
+    step_path = _resolve_shaping_step(sess)
+
+    sess['generated'] = False
+    sess['mandrel_generated'] = False
+    for key in (
+        'mesh_bytes_b64',
+        'step_bytes_b64',
+        'mandrel_mesh_bytes_b64',
+        'mandrel_step_bytes_b64',
+        'mandrel_entity',
+    ):
+        sess.pop(key, None)
+    sess.pop('shaping_preview_path', None)
+    sess.pop('shaping_mandrel_preview_path', None)
+    _save_sess(sid, sess)
+
+    try:
+        res = build_outer_cavity(
+            step_path,
+            parting=parting_mode,
+            angle=parting_angle,
+            parting_topology=parting_topology,
+            coordinates='aligned',
+            include_preview=not bool(cfg.get('mold_enabled')),
+        )
+    except EnvelopeError as exc:
+        raise ValueError(str(exc)) from exc
+
+    shape = res.shape
+    quality = inspect_solid(shape)
+    if quality.get('status') == 'reject':
+        # exact / none 保留原始 STEP 外壁曲面，允许原件端面或倒角处 >45° 棱角
+        quality = dict(quality)
+        quality['status'] = 'warning'
+
+    mold_info = None
+    preview_path = None
+    preview_data = None
+    out_shaping_dir = os.path.join(DATA_DIR, 'rfm_shaping')
+    os.makedirs(out_shaping_dir, exist_ok=True)
+    if cfg.get('mold_enabled'):
+        shape, mold_info = cut_mold(shape, cfg)
+        mesh = mesh_from_shape(shape)
+        step = step_bytes(shape)
+        entity_info = {'applied': False, 'reason': '反切模具不展示分型预览'}
+    else:
+        mesh = mesh_from_shape(shape)
+        step = res.step_bytes
+        preview_data = res.preview_data
+        preview_path = os.path.join(out_shaping_dir, f'{sid}_envelope_preview.json')
+        if preview_data is not None:
+            _write_json(preview_path, preview_data)
+        mode_labels = {
+            'ab': '1–2 截面最长竖直线段',
+            'cd': f'C–D 斜对角 ({parting_angle:g}°)',
+            'none': '仅外壁实体',
+        }
+        topo_labels = {'four': '四面实体', 'exact': '保留原曲面'}
+        dir_label = mode_labels.get(parting_mode, parting_mode)
+        if parting_mode != 'none':
+            dir_label += f' · {topo_labels.get(parting_topology, parting_topology)}'
+        entity_info = {
+            'applied': True,
+            'route': 'outer_envelope',
+            'model_key': '成型_外径形腔',
+            'parting_mode': res.parting_mode,
+            'parting_topology': res.parting_topology,
+            'parting_angle_deg': res.parting_angle_deg,
+            'coordinates': 'aligned',
+            'faces': res.output_faces,
+            'edges': res.output_edges,
+            'solids': 1,
+            'free_edges': 0,
+            'parting_edges': res.parting_edges,
+            'parting_wires': res.parting_wires,
+            'valid': True,
+            'volume_before': round(float(res.source_volume_mm3), 3),
+            'volume_after': round(float(res.output_volume_mm3), 3),
+            'direction': dir_label + '（对齐坐标）',
+            'alignment': res.alignment,
+            'trim_cuts': res.trim_cuts,
+            'parting_measurements': res.parting_measurements,
+            'problems': [],
+        }
+
+    # 同步生成 3 面整面芯轴（与外径型腔共享同一套对齐刚体变换；若为无内腔实心件则保留外径型腔并附带提示）
+    mandrel_entity = None
+    mandrel_preview_data = None
+    mandrel_preview_path = None
+    mandrel_download_name = None
+    mandrel_error = None
+    mandrel_vertices = 0
+    mandrel_faces = 0
+    try:
+        mres = build_mandrel_solid(
+            step_path,
+            coordinates='aligned',
+            alignment_trsf=res.alignment_trsf,
+            alignment_info=res.alignment,
+            include_preview=True,
+        )
+        mandrel_mesh = mesh_from_shape(mres.shape)
+        mandrel_stl = mandrel_mesh.export(file_type='stl')
+        mandrel_step = mres.step_bytes
+        mandrel_preview_data = mres.preview_data
+        mandrel_preview_path = os.path.join(out_shaping_dir, f'{sid}_mandrel_preview.json')
+        if mandrel_preview_data is not None:
+            _write_json(mandrel_preview_path, mandrel_preview_data)
+        for fmt, content in (('stl', mandrel_stl), ('step', mandrel_step)):
+            with open(os.path.join(out_shaping_dir, f'{sid}_mandrel.{fmt}'), 'wb') as stream:
+                stream.write(content)
+        mandrel_download_name = _download_name(sess, 'mandrel')
+        mandrel_entity = {
+            'applied': True,
+            'route': 'mandrel',
+            'model_key': '成型_芯轴',
+            'coordinates': 'aligned',
+            'side_faces': mres.side_faces,
+            'faces': mres.faces,
+            'edges': mres.edges,
+            'solids': 1,
+            'free_edges': 0,
+            'parting_edges': 0,
+            'valid': True,
+            'volume_after': round(float(mres.volume_mm3), 3),
+            'cap_types': list(mres.cap_types),
+            'fit_max_mm': mres.fit_max_mm,
+            'fit_max_outward_mm': mres.fit_max_outward_mm,
+            'fit_sample_count': mres.fit_sample_count,
+            'fit_unmatched_rays': mres.fit_unmatched_rays,
+            'source_inner_faces': mres.source_inner_faces,
+            'direction': '整面芯轴 · 3面连续侧壁（对齐坐标）',
+            'alignment': mres.alignment,
+            'download_name': mandrel_download_name,
+            'problems': [],
+        }
+        mandrel_vertices = len(mandrel_mesh.vertices)
+        mandrel_faces = len(mandrel_mesh.faces)
+        sess['mandrel_mesh_bytes_b64'] = base64.b64encode(mandrel_stl).decode()
+        sess['mandrel_step_bytes_b64'] = base64.b64encode(mandrel_step).decode()
+        sess['mandrel_entity'] = mandrel_entity
+        sess['shaping_mandrel_preview_path'] = mandrel_preview_path
+        sess['mandrel_generated'] = True
+    except (MandrelError, ValueError, RuntimeError) as exc:
+        mandrel_error = str(exc)
+
+    stl = mesh.export(file_type='stl')
+    sess['mesh_bytes_b64'] = base64.b64encode(stl).decode()
+    sess['step_bytes_b64'] = base64.b64encode(step).decode()
+    sess['entity'] = entity_info
+    sess['mold_info'] = mold_info
+    sess['shaping_preview_path'] = preview_path
+    sess['generated'] = True
+    _save_sess(sid, sess)
+
+    paths = {}
+    for fmt, content in (('stl', stl), ('step', step)):
+        path = os.path.join(out_shaping_dir, f'{sid}.{fmt}')
+        with open(path, 'wb') as stream:
+            stream.write(content)
+        paths[fmt + '_path'] = path
+
+    download_name = _download_name(sess)
+    if isinstance(entity_info, dict):
+        entity_info = dict(entity_info, download_name=download_name)
+    return jsonify(
+        success=True,
+        vertices=len(mesh.vertices),
+        faces=len(mesh.faces),
+        mold_info=mold_info,
+        entity=entity_info,
+        envelope_preview=preview_data,
+        download_name=download_name,
+        has_mandrel=bool(mandrel_entity),
+        mandrel_entity=mandrel_entity,
+        mandrel_preview=mandrel_preview_data,
+        mandrel_download_name=mandrel_download_name,
+        mandrel_vertices=mandrel_vertices,
+        mandrel_faces=mandrel_faces,
+        mandrel_error=mandrel_error,
+        part_label=_part_label(sess),
+        source_step_name=os.path.basename(step_path),
+        model_kind='mold' if mold_info else 'shaping',
+        quality=quality,
+        section_summary={
+            'source': f'原始 STEP 外壁与内腔实体重建（{os.path.basename(step_path)}）',
+            'parting_mode': res.parting_mode,
+            'parting_topology': res.parting_topology,
+            'parting_angle': res.parting_angle_deg,
+            'coordinates': 'aligned',
+            'trim_cuts': res.trim_cuts,
+        },
+        **paths,
+    )
+
+
 def _generate(kind):
     data = _body()
     sid = data.get('session_id')
     sess = _require(sid)
     op = sess['operation']
+    if op == 'shaping':
+        if kind in ('cavity', 'mandrel'):
+            raise ValueError('此工序不支持所选模型')
+        return _generate_shaping_outer_envelope(sess, sid, data)
     proc = _build_processor_from_sess(sess)
     if kind in ('cavity', 'mandrel') and op != 'belling':
         raise ValueError('此工序不支持所选模型')
@@ -620,43 +1232,83 @@ def _generate(kind):
     quality = inspect_solid(shape)
     if quality['status'] == 'reject':
         raise ValueError(quality['warnings'][0] if quality['warnings'] else '生成曲面未通过几何自检')
+    bend_warning = getattr(proc, 'bend_warning', None)
+    if bend_warning:
+        quality = dict(quality)
+        quality['warnings'] = list(quality.get('warnings') or []) + [bend_warning]
+        if quality.get('status') == 'ok':
+            quality['status'] = 'warn'
     mold_info = None
     if not kind and sess['config'].get('mold_enabled'):
         shape, mold_info = cut_mold(shape, sess['config'])
         mesh = mesh_from_shape(shape)
 
-    # 实体化：把刚生成的 shape 直接送进流水线，用 4 面实体替换预览/体积/下载。
-    # 反切模具是整块切出来的，不做 4 面化。
+    # 实体化：原生双弧光滑 4 面实体（压扁/压弯标准坐标系预处理）直接复用原 4 面实体，
+    # 完整保留 xOy 两侧镜像分型线，不再走 FreeCAD pipe 重蒙皮；其余工序照常走流水线。
     entity_info = None
     if mold_info is None:
-        requested = str(data.get('entity_route') or data.get('route') or '').strip().lower()
-        # 成型页选 121 = v1 测量口径 + 121 保形；扩口/压扁/压弯仍按当前工序外形。
-        if op == 'shaping' and not kind and requested in ('121', 'selfref', 'reference', '保形'):
-            shape, entity_info = _v1_121_shape(
-                sess, lambda msg: logger.info('[v1] %s', msg)
-            )
-            mesh = mesh_from_shape(shape)
-            quality = inspect_solid(shape)
-            from core.entity import rfm_bridge
-            logger.info('v1+121 实体化完成：%s', rfm_bridge.describe(entity_info))
-        else:
+        if getattr(proc, 'native_four_face', False):
             try:
-                from core.entity import rfm_bridge
-                conversion = rfm_bridge.convert_shape(
-                    shape, op,
-                    sections=sess.get('sections_full'),
-                    kind=kind,
-                    entity_route=data.get('entity_route') or data.get('route'),
-                    log=lambda msg: logger.info('[entity] %s', msg),
-                )
-                shape = conversion['shape']
-                mesh = mesh_from_shape(shape)
-                entity_info = conversion['info']
-                quality = inspect_solid(shape)
-                logger.info('实体化完成：%s', rfm_bridge.describe(entity_info))
-            except Exception as exc:  # noqa: BLE001 - 实体化失败不拖垮原流程
+                from core.entity import checks as entity_checks
+                rec = entity_checks.inspect_shape(shape)
+                stations_arr = getattr(proc, 'generated_stations', None)
+                entity_info = {
+                    'applied': True,
+                    'route': 'native',
+                    'model_key': '压扁_压扁模型' if op == 'flattening' else '压弯_压弯模型',
+                    'faces': rec.faces,
+                    'edges': rec.edges,
+                    'solids': rec.solids,
+                    'free_edges': rec.free_edges,
+                    'parting_edges': rec.parting_edges,
+                    'valid': rec.valid,
+                    'volume_before': rec.volume_mm3,
+                    'volume_after': rec.volume_mm3,
+                    'direction': 'xOy两侧镜像(±Z)',
+                    'sections_used': int(len(stations_arr)) if stations_arr is not None else 0,
+                    'sections_total': len(sess.get('sections_full') or sess['perimeter_data']),
+                    'problems': [],
+                }
+            except Exception as exc:  # noqa: BLE001 - 体检异常不阻断出图
                 entity_info = {'applied': False, 'error': str(exc)}
-                logger.warning('实体化失败，保留原模型：%s', exc)
+        else:
+            requested = str(data.get('entity_route') or data.get('route') or '').strip().lower()
+            # 成型页选 121 = v1 测量口径 + 121 保形；扩口仍按当前工序外形。
+            if op == 'shaping' and not kind and requested in ('121', 'selfref', 'reference', '保形'):
+                shape, entity_info = _v1_121_shape(
+                    sess, lambda msg: logger.info('[v1] %s', msg)
+                )
+                mesh = mesh_from_shape(shape)
+                quality = inspect_solid(shape)
+                from core.entity import rfm_bridge
+                logger.info('v1+121 实体化完成：%s', rfm_bridge.describe(entity_info))
+            elif op == 'shaping' and not kind and requested in ('c1', 'extrapolate', '外推'):
+                # 成型页选 c1 = c1 口径测量 + C1 外推，与流水线 c1 路线完全一致。
+                shape, entity_info = _c1_caliber_shape(
+                    sess, lambda msg: logger.info('[c1] %s', msg)
+                )
+                mesh = mesh_from_shape(shape)
+                quality = inspect_solid(shape)
+                from core.entity import rfm_bridge
+                logger.info('c1 口径实体化完成：%s', rfm_bridge.describe(entity_info))
+            else:
+                try:
+                    from core.entity import rfm_bridge
+                    conversion = rfm_bridge.convert_shape(
+                        shape, op,
+                        sections=sess.get('sections_full'),
+                        kind=kind,
+                        entity_route=data.get('entity_route') or data.get('route'),
+                        log=lambda msg: logger.info('[entity] %s', msg),
+                    )
+                    shape = conversion['shape']
+                    mesh = mesh_from_shape(shape)
+                    entity_info = conversion['info']
+                    quality = inspect_solid(shape)
+                    logger.info('实体化完成：%s', rfm_bridge.describe(entity_info))
+                except Exception as exc:  # noqa: BLE001 - 实体化失败不拖垮原流程
+                    entity_info = {'applied': False, 'error': str(exc)}
+                    logger.warning('实体化失败，保留原模型：%s', exc)
     else:
         entity_info = {'applied': False, 'reason': '反切模具不转 4 面实体'}
 
@@ -694,6 +1346,12 @@ def _generate(kind):
                    section_summary={
                        'source': '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
                        'stations': len(sess.get('sections_full') or sess['perimeter_data']),
+                       'bend_percent': int(getattr(proc, 'bend_percent', 100)) if op == 'bending' else None,
+                       'flattening_ratio': float(proc.flattening_ratio) if (
+                           (op == 'flattening' or (op == 'bending' and getattr(proc, 'flattening_executed', False)))
+                           and getattr(proc, 'flattening_ratio', None) is not None
+                       ) else None,
+                       'press_axis': getattr(proc, 'press_axis', None) if op in ('flattening', 'bending') else None,
                        'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
                        'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
                    }, **paths)

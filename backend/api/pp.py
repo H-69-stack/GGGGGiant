@@ -12,7 +12,7 @@ import numpy as np
 from flask import Blueprint, request, jsonify, send_file
 from werkzeug.utils import secure_filename
 from config import PP_UPLOADS_DIR, PP_TUBE_DB, PP_MESH_CACHE_DIR, PP_TUBE_SAVED_DIR
-from core.pp.tube import analyze_tube
+from core.pp.tube import analyze_tube, get_gpu_tube_status, set_gpu_tube_enabled
 from core.pp.step_analyzer import OCP_AVAILABLE
 from core.pp.if_bended import is_tube_bended, calculate_bend_angle
 from core.pp.formline_conclude import analyze_formline_from_data
@@ -24,7 +24,7 @@ from core.pp.wall_thickness_segments import (
 from core.pp.process_length import process_length
 from core.pp.grind_allowance import apply_grind_allowance
 from core.pp.thickness_db import (
-    init_database, list_database_tubes, get_tube_by_id,
+    init_database, list_database_tubes,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
     save_full_analysis, get_full_analysis, rename_tube, get_source_file_path,
     update_centerline_length, acknowledge_review,
@@ -272,6 +272,119 @@ def _next_session_id(filename):
     return sid
 
 
+#: POST /upload 里直线段预测量（等截面免精测填充）的可选表单字段。
+_MEASUREMENT_FORM_KEYS = ('straight_probes', 'straight_fill', 'straight_end_mm', 'straight_span_mm')
+
+
+def _measurement_number(value, name, low, high):
+    """把表单值解析成 [low, high] 区间内的有限浮点数。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} 必须是数字')
+    if not math.isfinite(number):
+        raise ValueError(f'{name} 必须是有限数字')
+    if number < low - 1e-9 or number > high + 1e-9:
+        raise ValueError(f'{name} 必须在 {low:g}～{high:g} 之间')
+    return number
+
+
+def parse_measurement_options(form):
+    """解析 upload 表单里的直线段预测量参数（纯函数，便于单测）。
+
+    优先读 ``measurement``（JSON 对象字符串，例如
+    ``{"straight_probes":"auto","straight_fill":"const","straight_end_mm":15,
+    "straight_span_mm":40}``）；没有该字段时才读同名的独立表单字段。
+    返回 ``(kwargs, error)``：kwargs 只包含显式给出的键（None 表示沿用
+    ``GTAPP_STRAIGHT_*`` 环境变量），error 是给用户看的中文错误文案。
+    """
+    raw = form.get('measurement') if hasattr(form, 'get') else None
+    if raw is not None and str(raw).strip() != '':
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            return {}, f'measurement 不是合法 JSON：{exc}'
+        if not isinstance(payload, dict):
+            return {}, 'measurement 必须是 JSON 对象'
+        source = payload
+    else:
+        source = {key: form.get(key) for key in _MEASUREMENT_FORM_KEYS
+                  if hasattr(form, 'get') and form.get(key) not in (None, '')}
+        if not source:
+            return {}, None
+    kwargs = {}
+    try:
+        if 'straight_probes' in source:
+            value = source['straight_probes']
+            if isinstance(value, bool):
+                raise ValueError('straight_probes 不能是布尔值')
+            if isinstance(value, str) and value.strip().lower() in ('auto', 'on'):
+                kwargs['straight_probes'] = 'auto'
+            else:
+                number = _measurement_number(value, 'straight_probes', 0, 200)
+                if abs(number - round(number)) > 1e-9:
+                    raise ValueError('straight_probes 必须是整数')
+                kwargs['straight_probes'] = int(round(number))
+        if 'straight_fill' in source:
+            value = str(source['straight_fill']).strip().lower()
+            if value in ('off', 'none', '0', 'false', 'no'):
+                value = 'off'
+            elif value in ('linear', 'lerp', 'interp'):
+                value = 'linear'
+            elif value in ('const', 'constant', 'on', 'true', '1'):
+                value = 'const'
+            else:
+                raise ValueError('straight_fill 只能是 const / linear / off')
+            kwargs['straight_fill'] = value
+        if 'straight_end_mm' in source:
+            kwargs['straight_end_mm'] = _measurement_number(
+                source['straight_end_mm'], 'straight_end_mm', 0, 50)
+        if 'straight_span_mm' in source:
+            kwargs['straight_span_mm'] = _measurement_number(
+                source['straight_span_mm'], 'straight_span_mm', 5, 200)
+    except ValueError as exc:
+        return {}, str(exc)
+    return kwargs, None
+
+
+def _resolve_measurement_options(measurement_kwargs):
+    """把请求级直线段预测量参数解析成生效选项（用于 session 展示/缓存口径）。"""
+    if not measurement_kwargs:
+        return None
+    try:
+        from core.pp.tube.station_plan import straight_options
+        return straight_options(
+            probes=measurement_kwargs.get('straight_probes'),
+            fill=measurement_kwargs.get('straight_fill'),
+            end_mm=measurement_kwargs.get('straight_end_mm'),
+            span_mm=measurement_kwargs.get('straight_span_mm'),
+        )
+    except Exception:  # pragma: no cover - 仅展示用，失败时回落到原始参数
+        logger.debug("resolve straight options failed", exc_info=True)
+        return dict(measurement_kwargs)
+
+
+# ─────────────────────────── GPU Plugin Switch ───────────────────────────
+
+@pp_bp.route('/gpu-status', methods=['GET'])
+def pp_gpu_status():
+    probe = (request.args.get('probe') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    return jsonify({'success': True, 'gpu': get_gpu_tube_status(probe=probe)})
+
+
+@pp_bp.route('/gpu-toggle', methods=['POST'])
+def pp_gpu_toggle():
+    data = request.get_json(silent=True) or {}
+    if 'enabled' not in data or not isinstance(data['enabled'], bool):
+        return jsonify({'success': False, 'message': 'enabled 必须是布尔值'}), 400
+    status = set_gpu_tube_enabled(data['enabled'], probe=bool(data.get('probe', True)))
+    return jsonify({
+        'success': True,
+        'gpu': status,
+        'message': '已开启 GPU 加速测量' if status['enabled'] else '已关闭 GPU 加速测量（改用本地 OCP）',
+    })
+
+
 # ─────────────────────────── Upload ───────────────────────────
 
 @pp_bp.route('/upload', methods=['POST'])
@@ -299,28 +412,59 @@ def upload():
     save_path = os.path.join(PP_UPLOADS_DIR, secure_filename(file.filename))
     file.save(save_path)
 
-    # Algorithm selection (A=PCA-rotate-first, B=no-rotation Z-slice)
+    # Algorithm selection (A=PCA-guided, B=fixed +X slice along [1,0,0], C=shorter xOy profile normal)
     algorithm = (request.form.get('algorithm') or 'A').upper()
-    if algorithm not in ('A', 'B'):
+    if algorithm not in ('A', 'B', 'C'):
         algorithm = 'A'
+    if is_stl and algorithm == 'C':
+        return jsonify({'success': False, 'message': '算法 C（型线法向截面）仅支持 STEP 文件，不支持 STL'}), 400
+    try:
+        from core.pp.tube.profile_engine import normalize_profile_reference
+        profile_reference = normalize_profile_reference(request.form.get('profile_reference'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 400
+    raw_trim_straight = (request.form.get('trim_large_straight') or '').strip().lower()
+    if raw_trim_straight in ('0', 'false', 'no', 'off'):
+        trim_large_straight = False
+    else:
+        trim_large_straight = True
     try:
         from core.pp.tube.end_treatment import end_options
         endpoint_options = end_options(json.loads(request.form.get('end_treatment') or '{}'))
     except (ValueError, TypeError) as exc:
         return jsonify({'success': False, 'message': f'端部修正参数无效：{exc}'}), 400
+    # 直线段预测量（等截面免精测填充）：可选字段，缺省 = 沿用环境变量（默认关闭）。
+    measurement_kwargs, measurement_error = parse_measurement_options(request.form)
+    if measurement_error:
+        return jsonify({'success': False, 'message': f'测量选项无效：{measurement_error}'}), 400
+    measurement_effective = _resolve_measurement_options(measurement_kwargs)
     try:
         sparse_step_mm = float(request.form.get('sparse_step_mm', 25.0))
     except (TypeError, ValueError):
         sparse_step_mm = 25.0
+    raw_use_gpu = (request.form.get('use_gpu') or '').strip().lower()
+    if raw_use_gpu in ('1', 'true', 'yes', 'on'):
+        use_gpu_override = True
+    elif raw_use_gpu in ('0', 'false', 'no', 'off'):
+        use_gpu_override = False
+    else:
+        use_gpu_override = None
 
     session_id = _next_session_id(file.filename)
+    canonical_filename = f"canonical_{secure_filename(session_id) or uuid.uuid4().hex[:8]}{ext}"
+    canonical_path = os.path.join(PP_UPLOADS_DIR, canonical_filename)
 
     with _session_lock:
         _pp_sessions[session_id] = {
             'file_path': save_path,
+            'original_file_path': save_path,
+            'canonical_file_path': canonical_path,
             'file_type': 'stp' if is_stp else 'stl',
             'algorithm': algorithm,
+            'trim_large_straight': trim_large_straight,
+            'profile_reference': profile_reference,
             'sparse_step_mm': sparse_step_mm,
+            'straight_options': measurement_effective,
             'original_filename': file.filename,
             'progress': {'pct': 0, 'message': '开始分析...', 'done': False, 'error': None},
             'results': None,
@@ -344,6 +488,11 @@ def upload():
                 sparse_step_mm=sparse_step_mm,
                 progress_callback=progress_cb,
                 end_treatment=endpoint_options,
+                use_gpu=use_gpu_override,
+                canonical_output_path=canonical_path,
+                trim_large_straight=trim_large_straight,
+                profile_reference=profile_reference,
+                **measurement_kwargs,
             )
             stp_elapsed_s = time.perf_counter() - t_stp
 
@@ -354,14 +503,19 @@ def upload():
                     }
                 return
 
+            effective_path = canonical_path if os.path.isfile(canonical_path) else save_path
+            with _session_lock:
+                if session_id in _pp_sessions:
+                    _pp_sessions[session_id]['file_path'] = effective_path
+
             mesh_source = 'stl_file'
             mesh_data = None
             if is_stp:
-                # STP: also tessellate once for the 3D viewer payload
+                # STP: tessellate the canonicalized STEP so 3D preview aligns with measurements
                 try:
                     from core.pp.step_analyzer import read_step
                     from core.pp.mesh_converter import shape_to_mesh
-                    shape = read_step(save_path)
+                    shape = read_step(effective_path)
                     mesh_data = shape_to_mesh(shape, tolerance=0.3)
                     mesh_source = 'generated'
                 except Exception as exc:
@@ -379,6 +533,11 @@ def upload():
                 'sections_full': analysis.get('sections_full', []),
                 'thickness_stats': analysis.get('wall_thickness_stats'),
                 'analysis_quality': analysis.get('analysis_quality'),
+                'canonical_preprocessing': analysis.get('canonical_preprocessing'),
+                'end_straight_segments': analysis.get('end_straight_segments'),
+                'profile_lines': analysis.get('profile_lines'),
+                'trim_large_straight': trim_large_straight,
+                'profile_reference': profile_reference,
                 'bounding_box': analysis.get('bounding_box', []),
                 'mesh_source': mesh_source,
                 'mesh_data': mesh_data,
@@ -524,10 +683,14 @@ def session_info():
     try:
         prepared_wall = analyze_uploaded_wall(r.get('sections_full') or [])
         wall_recommendations = prepared_wall.get('fields')
+        wall_recommended_segments = prepared_wall.get('recommended_segments')
+        wall_recommendations_by_count = prepared_wall.get('by_segment_count') or {}
         wall_curve = prepared_wall.get('curve') or []
     except Exception:
         logger.exception("session_info wall recommendation failed")
         wall_recommendations = None
+        wall_recommended_segments = None
+        wall_recommendations_by_count = {}
         wall_curve = []
 
     return jsonify({
@@ -552,12 +715,21 @@ def session_info():
         'sections_full': r.get('sections_full', []),
         'thickness_stats': r.get('thickness_stats'),
         'analysis_quality': r.get('analysis_quality'),
+        'canonical_preprocessing': r.get('canonical_preprocessing'),
+        'end_straight_segments': r.get('end_straight_segments'),
+        'profile_lines': r.get('profile_lines'),
+        'trim_large_straight': r.get('trim_large_straight', sess.get('trim_large_straight', True)),
+        'profile_reference': r.get('profile_reference', sess.get('profile_reference', 'shorter')),
+        # 直线段预测量：请求级生效选项（None = 沿用环境变量/默认关闭）；统计在 analysis_quality.straight_fill。
+        'straight_options': sess.get('straight_options'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
         'mesh_data': r.get('mesh_data'),
         'manual_segments': r.get('manual_segments'),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
         'qa_summary': _qa_summary_safe(r.get('qa')),
         'wall_recommendations': wall_recommendations,
+        'wall_recommended_segments': wall_recommended_segments,
+        'wall_recommendations_by_count': wall_recommendations_by_count,
         'wall_curve': wall_curve,
     })
 
@@ -942,18 +1114,6 @@ def tubes_list():
             'total': len(df),
             'origin': origin or 'all',
         })
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-
-@pp_bp.route('/tubes/<int:tube_id>', methods=['GET'])
-def tubes_get(tube_id):
-    """Get a single tube by ID (legacy, mostly diagnostic)."""
-    try:
-        result = get_tube_by_id(tube_id, PP_TUBE_DB)
-        if result is None:
-            return jsonify({'success': False, 'message': '未找到记录'}), 404
-        return jsonify({'success': True, 'tube': result})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 
@@ -2652,13 +2812,9 @@ def design_preview():
             except Exception as exc:
                 logger.error("design_preview 按新素材外径重算壁厚失败: %s", exc, exc_info=True)
 
-    # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值。
-    # 勾选 Taper 过渡后，总表 TL 是扣掉 L3 之后的均匀段，与上传页分段无关，不回填。
+    # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值
     segments2 = segments2 or {}
-    skip_upload_lengths = taper_thick and float(solution.get('L3') or 0) > 0
     for key in ('T1', 'T2', 'T3', 'T4', 'TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4'):
-        if skip_upload_lengths and key.startswith('TL'):
-            continue
         try:
             modified = float(segments2.get(key) or 0)
         except (TypeError, ValueError):

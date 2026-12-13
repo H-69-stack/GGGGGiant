@@ -93,10 +93,13 @@ def run_job(job: dict) -> dict:
         wanted = list(contracts.MODEL_KEYS)
     force = bool(job.get("force"))
     measure_only = bool(job.get("measure_only"))
+    algorithm = str(job.get("algorithm") or "A").strip().upper()
+    trim_large_straight = bool(job.get("trim_large_straight", True))
+    profile_reference = str(job.get("profile_reference") or "shorter").strip().lower()
 
     cache_path = str(settings.measured_path(part, end_treatment, out_root))
-    _log("[%s] prepare 开始：%s（口径 %s，%s，force=%s）"
-         % (part, os.path.basename(step), end_treatment,
+    _log("[%s] prepare 开始：%s（算法 %s，直管段识别=%s，型线基准=%s，口径 %s，%s，force=%s）"
+         % (part, os.path.basename(step), algorithm, trim_large_straight, profile_reference, end_treatment,
             "仅测量" if measure_only else "%d 类模型" % len(wanted), force))
     _log("[%s] 测量缓存：%s" % (part, cache_path))
 
@@ -106,6 +109,9 @@ def run_job(job: dict) -> dict:
         end_treatment=end_treatment,
         cache_path=cache_path,
         force=force,
+        algorithm=algorithm,
+        trim_large_straight=trim_large_straight,
+        profile_reference=profile_reference,
         log=_log,
     )
     cached = bool(getattr(measured, "cached", False))
@@ -143,6 +149,21 @@ def run_job(job: dict) -> dict:
             path = os.path.join(str(models_dir), "%s.stp" % key)
         models[key] = os.path.abspath(path)
 
+    # 数据来源留痕：pipe / selfref 路吃的是这里导出的 00_models STEP，
+    # 报告里要能看出那一步用的到底是 QA 修正形线还是原始实测。
+    sources = {}
+    for key, record in exported.items():
+        if not isinstance(record, dict) or record.get("status") != "ok":
+            continue
+        entry = {
+            "data_source": record.get("data_source") or "measured",
+        }
+        if record.get("qa_tube_id") is not None:
+            entry["qa_tube_id"] = record.get("qa_tube_id")
+        if record.get("axis_source"):
+            entry["axis_source"] = record.get("axis_source")
+        sources[str(key)] = entry
+
     skipped = {
         key: record.get("reason")
         for key, record in exported.items()
@@ -162,6 +183,8 @@ def run_job(job: dict) -> dict:
     }
     if skipped:
         result["skipped"] = skipped
+    if sources:
+        result["data_sources"] = sources
     return result
 
 

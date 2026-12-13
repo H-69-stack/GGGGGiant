@@ -26,11 +26,13 @@ orchestrator 由 S7 并行开发，本文件只在函数内部 import，缺失�
 """
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
 import re
 import sqlite3
+import statistics
 import threading
 import time
 import traceback
@@ -40,6 +42,8 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
+
+from core.entity.section_flags import is_fill_section
 
 entity_bp = Blueprint('entity', __name__)
 
@@ -298,6 +302,28 @@ def _normalize_direction(value) -> str:
     return ''
 
 
+def _normalize_shaping_mode(value) -> str:
+    text = str(value or 'ab').strip().lower()
+    return text if text in ('ab', 'cd', 'none') else 'ab'
+
+
+def _normalize_shaping_topology(value) -> str:
+    text = str(value or 'four').strip().lower()
+    return text if text in ('four', 'exact') else 'four'
+
+
+def _normalize_shaping_angle(value) -> float:
+    if value is None or value == '':
+        return 45.0
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 45.0
+    if not math.isfinite(v) or not 0 < abs(v) < 90:
+        return 45.0
+    return v
+
+
 def _normalize_model_pref(raw) -> dict:
     if isinstance(raw, str):
         raw = {'impl': raw}
@@ -308,6 +334,9 @@ def _normalize_model_pref(raw) -> dict:
     return {
         'impl': impl,
         'direction': _normalize_direction(raw.get('direction')) or 'auto',
+        'parting_mode': _normalize_shaping_mode(raw.get('parting_mode')),
+        'parting_topology': _normalize_shaping_topology(raw.get('parting_topology')),
+        'parting_angle': _normalize_shaping_angle(raw.get('parting_angle')),
     }
 
 
@@ -336,6 +365,21 @@ def _part_pref(prefs, part) -> dict:
     except Exception:
         pass
     return _normalize_part_pref((prefs.get('parts') or {}).get(part))
+
+
+def _stored_model_pref(prefs, part, key) -> dict:
+    """只返回磁盘/字典中实际显式存储的模型偏好字段（兼容既有 stored 契约）。"""
+    if not isinstance(prefs, dict):
+        return {'impl': 'default', 'direction': 'auto'}
+    parts = prefs.get('parts')
+    entry = parts.get(part) if isinstance(parts, dict) else None
+    models = entry.get('models') if isinstance(entry, dict) else None
+    raw = models.get(key) if isinstance(models, dict) else None
+    if isinstance(raw, str):
+        raw = {'impl': raw}
+    if not isinstance(raw, dict):
+        return {'impl': 'default', 'direction': 'auto'}
+    return dict(raw)
 
 
 def _model_pref(prefs, part, key) -> dict:
@@ -413,8 +457,18 @@ def _end_treatment_for(part, key=None, prefs=None) -> str:
         return str(contracts.end_treatment_for(part))
 
 
-def _set_model_pref(prefs, part, key, *, impl=None, direction=None) -> dict:
-    """就地写入一条模型偏好（``impl`` / ``direction`` 为 None 时保持原值）。"""
+def _set_model_pref(
+    prefs,
+    part,
+    key,
+    *,
+    impl=None,
+    direction=None,
+    parting_mode=None,
+    parting_topology=None,
+    parting_angle=None,
+) -> dict:
+    """就地写入一条模型偏好（参数为 None 时保持原值）。"""
     prefs = dict(prefs or _prefs_default())
     prefs.setdefault('version', 1)
     parts = prefs.get('parts')
@@ -432,6 +486,12 @@ def _set_model_pref(prefs, part, key, *, impl=None, direction=None) -> dict:
         current['impl'] = impl
     if direction is not None:
         current['direction'] = direction
+    if parting_mode is not None:
+        current['parting_mode'] = parting_mode
+    if parting_topology is not None:
+        current['parting_topology'] = parting_topology
+    if parting_angle is not None:
+        current['parting_angle'] = float(parting_angle)
     models[key] = current
     return prefs
 
@@ -471,6 +531,22 @@ def _validate_route_prefs(prefs) -> str:
             if direction not in (None, ''):
                 if not _normalize_direction(direction):
                     return f'非法方向：{direction}（可选：auto / X / Y / Z / angle:<角度>）'
+            pm = spec.get('parting_mode')
+            if pm not in (None, ''):
+                if str(pm).strip().lower() not in ('ab', 'cd', 'none'):
+                    return f'非法分型模式：{pm}（可选：ab / cd / none）'
+            pt = spec.get('parting_topology')
+            if pt not in (None, ''):
+                if str(pt).strip().lower() not in ('four', 'exact'):
+                    return f'非法输出结构：{pt}（可选：four / exact）'
+            pa = spec.get('parting_angle')
+            if pa not in (None, ''):
+                try:
+                    ang = float(pa)
+                except (TypeError, ValueError):
+                    return f'非法角度：{pa}'
+                if not math.isfinite(ang) or not 0 < abs(ang) < 90:
+                    return f'斜对角角度绝对值必须大于 0° 且小于 90°（当前：{pa}）'
     return ''
 
 
@@ -508,6 +584,16 @@ def _merge_route_prefs(base, override) -> dict:
                 direction = _normalize_direction(spec.get('direction'))
                 if direction:
                     current['direction'] = direction
+                if spec.get('parting_mode') is not None:
+                    pm = str(spec.get('parting_mode')).strip().lower()
+                    if pm in ('ab', 'cd', 'none'):
+                        current['parting_mode'] = pm
+                if spec.get('parting_topology') is not None:
+                    pt = str(spec.get('parting_topology')).strip().lower()
+                    if pt in ('four', 'exact'):
+                        current['parting_topology'] = pt
+                if spec.get('parting_angle') is not None and spec.get('parting_angle') != '':
+                    current['parting_angle'] = _normalize_shaping_angle(spec.get('parting_angle'))
                 slot[str(key)] = current
     return merged
 
@@ -564,13 +650,21 @@ def _prefs_payload(part, prefs=None) -> dict:
         'direction': effective_direction,
         'direction_vector': vector,
         'direction_angle_deg': _direction_angle(vector),
+        'parting_mode': focus['parting_mode'],
+        'parting_topology': focus['parting_topology'],
+        'parting_angle': focus['parting_angle'],
+        'coordinates': 'aligned',
         'impls': list(ROUTE_PREF_IMPLS),
         'directions': list(ROUTE_PREF_DIRECTIONS),
         'effective': {
             'impl': effective_impl,
             'end_treatment': _end_treatment_for(part, ROUTE_PREF_MODEL, pref),
+            'parting_mode': focus['parting_mode'],
+            'parting_topology': focus['parting_topology'],
+            'parting_angle': focus['parting_angle'],
+            'coordinates': 'aligned',
         },
-        'stored': focus,
+        'stored': _stored_model_pref(pref, part, ROUTE_PREF_MODEL),
         'route_pref': _part_pref(pref, part),
         'models': models,
     }
@@ -754,7 +848,17 @@ def _build_items(parts, models, routes):
 # ---------------------------------------------------------------- 任务对象
 
 
-def _new_job(parts, models, routes, force, ensure_design=False):
+def _new_job(
+    parts,
+    models,
+    routes,
+    force,
+    ensure_design=False,
+    *,
+    algorithm='A',
+    trim_large_straight=True,
+    profile_reference='shorter',
+):
     settings = _settings()
     job_id = uuid.uuid4().hex[:12]
     job = {
@@ -766,6 +870,9 @@ def _new_job(parts, models, routes, force, ensure_design=False):
         'seconds': None,
         'force': bool(force),
         'ensure_design': bool(ensure_design),
+        'algorithm': str(algorithm or 'A').strip().upper(),
+        'trim_large_straight': bool(trim_large_straight),
+        'profile_reference': str(profile_reference or 'shorter').strip().lower(),
         'designs': {},
         'parts': list(parts),
         'models': list(models),
@@ -1150,6 +1257,9 @@ def _run_job(job_id: str):
             'job_id': job_id,
             'stop_requested': stop_event.is_set,
             'progress': lambda event: _record_progress(job, event),
+            'algorithm': str(job.get('algorithm') or 'A').upper(),
+            'trim_large_straight': bool(job.get('trim_large_straight', True)),
+            'profile_reference': str(job.get('profile_reference') or 'shorter').strip().lower(),
         })
         # 路线偏好：``/run`` 请求体覆盖磁盘配置，最终合并结果写在这里，
         # orchestrator 若支持会据此改 c1 / 121 与分型方向。
@@ -1463,24 +1573,49 @@ def _route_steps(part, meta, end_treatment, design):
     return steps
 
 
-def _profile_cache_path(out_root, part):
-    return Path(out_root) / '_cache' / f'{_safe_name(part)}_profile.json'
+def _profile_cache_path(out_root, part, signature=''):
+    suffix = f'_{signature}' if signature else ''
+    return Path(out_root) / '_cache' / f'{_safe_name(part)}_profile{suffix}.json'
 
 
-def _profile_for(part, end_treatment, out_root, measured=None):
-    """实测型线与壁厚（读测量缓存，结果按测量文件时间戳做小缓存）。"""
+def _measured_data(measured, memo=None):
+    """读取测量缓存 JSON；同一请求里按 ``memo`` 复用（60–154 MB，避免重复解析）。
+
+    ``memo`` 与 ``core.entity.design_gen`` / ``core.entity.process_summary`` 共用同一
+    ``measured_path`` / ``measured_data`` 键，保证一次请求只解析一份 measured JSON。
+    """
+    path = Path(measured)
+    if isinstance(memo, dict) and memo.get('measured_path') == str(path):
+        cached = memo.get('measured_data')
+        if isinstance(cached, dict):
+            return cached
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if isinstance(memo, dict):
+        memo['measured_path'] = str(path)
+        memo['measured_data'] = data
+    return data
+
+
+def _profile_for(part, end_treatment, out_root, measured=None, memo=None):
+    """实测型线与壁厚（读测量缓存，结果按测量文件时间戳做小缓存）。
+
+    直段预测量插入的 ``straight_fill`` 虚拟截面只服务几何（放样 / 体积），
+    不计入实测统计：站点数、壁厚、周长、状态计数都只统计真实测量行。
+    """
     settings = _settings()
     out_root = Path(out_root)
     measured = Path(measured or settings.measured_path(part, end_treatment, out_root))
-    cache = _profile_cache_path(out_root, part)
+    cache = _profile_cache_path(out_root, part, settings.measurement_signature())
     if cache.is_file() and cache.stat().st_mtime >= measured.stat().st_mtime:
         try:
             return json.loads(cache.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             pass
 
-    data = json.loads(measured.read_text(encoding='utf-8'))
-    sections = data.get('sections_full') or []
+    data = _measured_data(measured, memo)
+    sections_all = data.get('sections_full') or []
+    sections = [item for item in sections_all if not is_fill_section(item)]
+    fill_stations = len(sections_all) - len(sections)
     centerline = data.get('center_line_points') or []
 
     stations = len(sections)
@@ -1521,18 +1656,28 @@ def _profile_for(part, end_treatment, out_root, measured=None):
     perimeters = [float(item['perimeter']) for item in sections
                   if isinstance(item.get('perimeter'), (int, float))]
 
+    wall_stats = data.get('wall_thickness_stats') or {}
+    median_mm = _round(wall_stats.get('median_mm'))
+    mean_mm = _round(wall_stats.get('mean_mm'))
+    if fill_stations and walls:
+        # 引擎的 wall_thickness_stats 含直段填充行；这里按真实测量行重算，
+        # 避免“等截面填充”把壁厚中位数/均值拉向填充值。
+        median_mm = _round(statistics.median(walls))
+        mean_mm = _round(statistics.fmean(walls))
+
     profile = {
         'success': True,
         'part': part,
         'measured': _file_entry(measured, out_root, f'{_safe_name(part)}_测量.json'),
         'station_count': stations,
+        'fill_station_count': fill_stations,
         'length_mm': _round(data.get('center_line_length')),
         'bbox': [_round(v) for v in (data.get('bounding_box') or [])],
         'wall': {
             'min_mm': _round(min(walls)) if walls else None,
             'max_mm': _round(max(walls)) if walls else None,
-            'median_mm': _round((data.get('wall_thickness_stats') or {}).get('median_mm')),
-            'mean_mm': _round((data.get('wall_thickness_stats') or {}).get('mean_mm')),
+            'median_mm': median_mm,
+            'mean_mm': mean_mm,
         },
         'perimeter': {
             'min_mm': _round(min(perimeters)) if perimeters else None,
@@ -1542,6 +1687,14 @@ def _profile_for(part, end_treatment, out_root, measured=None):
         'centerline': line,
         'series': series,
     }
+    analysis_quality = data.get('analysis_quality')
+    straight_fill = (
+        analysis_quality.get('straight_fill')
+        if isinstance(analysis_quality, dict) else None
+    )
+    if isinstance(straight_fill, dict) and straight_fill.get('enabled'):
+        # 单件流程页据此显示“等截面填充（非实测）”提示；关闭时不下发，保持旧响应。
+        profile['straight_fill'] = straight_fill
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(profile, ensure_ascii=False), encoding='utf-8')
@@ -1558,14 +1711,6 @@ def _round(value, digits=4):
 
 
 # ---------------------------------------------------------------- 单件流程
-
-#: 工序中文名（下载文件名用）
-_MODEL_OP_LABELS = {
-    'shaping': '成型',
-    'belling': '扩口',
-    'flattening': '压扁',
-    'bending': '压弯',
-}
 
 
 def _safe_name(text):
@@ -1608,6 +1753,21 @@ def _model_naming(part, model):
 
 def _model_params(model, contracts, settings):
     """该模型默认路线实际用到的参数（页面展示用）。"""
+    if model.key == '成型_外径形腔':
+        return {
+            'engine': 'OCP 原生外壁包络重建（outer_envelope）',
+            'parting_mode': '1–2 截面最长竖直线段 / C–D 斜对角 / 仅外壁',
+            'parting_topology': '四面实体（双三次拟合） / 保留原曲面',
+            'coordinates': '统一对齐坐标（小径端面 yOz · 小径端内法向 +X · 对称面 xOy）',
+            'contour': '原始 STEP 管件外表面',
+        }
+    if model.key == '成型_芯轴':
+        return {
+            'engine': 'OCP 原生整面芯轴重建（mandrel）',
+            'topology': '3 面实体（1 张周期连续侧壁 + 2 个端盖）',
+            'coordinates': '统一对齐坐标（小径端原点 O · 大径端 +X · 对称面 xOy，与外径形腔同轴套合）',
+            'contour': '原始 STEP 管件贯通内腔',
+        }
     route = contracts.default_route(model.key)
     if route == 'c1':
         return {
@@ -1681,7 +1841,7 @@ _ROUTE_GROUPS = (
 )
 
 
-def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
+def _route_plan_for(part, design=None, end_treatment=None, out_root=None, memo=None):
     """默认工艺路线目录（与「工艺参数优化」页同一套）+ 本件推荐值与已登记值。"""
     try:
         from core.pp.optimization import available_pp_methods, recommend_pp_method
@@ -1696,7 +1856,7 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
         contracts = _contracts()
         end_treatment = end_treatment or _end_treatment_for(part, ROUTE_PREF_MODEL)
         out_root = Path(out_root or settings.OUT_ROOT)
-        profile = _profile_for(part, end_treatment, out_root)
+        profile = _profile_for(part, end_treatment, out_root, memo=memo)
         length = float(profile.get('length_mm') or 0)
         per = [
             float(value)
@@ -1722,7 +1882,7 @@ def _route_plan_for(part, design=None, end_treatment=None, out_root=None):
         # 631mm 的弯管误判成 ≥300mm 的长管。
         try:
             from core.entity import design_gen
-            l4 = float(design_gen.straight_length_for(part, out_root))
+            l4 = float(design_gen.straight_length_for(part, out_root, memo=memo))
         except Exception:  # noqa: BLE001
             l4 = 0.0
     line_length = max(0.0, length - l4)
@@ -1810,11 +1970,12 @@ def _c1_impl(part, key=ROUTE_PREF_MODEL, prefs=None):
     return 'C1外推'
 
 
-def _process_summary_for(part, measured, design, route_plan, out_root):
+def _process_summary_for(part, measured, design, route_plan, out_root, memo=None):
     """``core.entity.process_summary.build_process_summary`` 的带缓存包装。
 
     缓存键 = ``(measured mtime, size, design id)``；模块未就绪或生成失败时返回
-    ``(None, 错误文案)``，绝不把异常抛给接口。
+    ``(None, 错误文案)``，绝不把异常抛给接口。``memo`` 命中时复用同一请求里
+    已解析的 measured JSON，避免重复读 60–154 MB 文件。
     """
     try:
         from core.entity import process_summary
@@ -1832,12 +1993,17 @@ def _process_summary_for(part, measured, design, route_plan, out_root):
         if cached and cached[0] == cache_key:
             return cached[1], None
     try:
+        measured_data = _measured_data(measured, memo)
+    except (OSError, ValueError):
+        measured_data = None
+    try:
         summary = process_summary.build_process_summary(
             part=part,
             measured_path=str(measured),
             design=design,
             route_plan=route_plan,
             out_root=str(out_root),
+            measured_data=measured_data,
         )
     except Exception as exc:  # noqa: BLE001
         return None, f'process_summary 生成失败：{type(exc).__name__}: {exc}'
@@ -1871,15 +2037,17 @@ def _part_flow(part, out_root=None):
     measured = Path(settings.measured_path(part, end_treatment, out_root))
     results, report_path = _part_results(out_dir)
     design = _design_for(part)
+    # 同一请求内 measured JSON 只解析一次（60–154 MB），各下游共用 memo。
+    memo = {}
     try:
-        route_plan = _route_plan_for(part, design, end_treatment, out_root)
+        route_plan = _route_plan_for(part, design, end_treatment, out_root, memo=memo)
     except Exception as exc:  # noqa: BLE001
         route_plan = {'error': str(exc)}
 
     prefs = _load_route_prefs()
     try:
         process_summary, process_summary_error = _process_summary_for(
-            part, measured, design, route_plan, out_root)
+            part, measured, design, route_plan, out_root, memo=memo)
     except Exception as exc:  # noqa: BLE001 - 汇总视图永不因摘要失败
         process_summary, process_summary_error = None, f'{type(exc).__name__}: {exc}'
 
@@ -2016,6 +2184,47 @@ def entity_status():
         'reference_parts': list(contracts.REFERENCE_PARTS),
         'upload_parallel': _upload_parallel(),
         'measurement': _measurement_settings_payload(),
+        'gpu_plugin': _gpu_plugin_status(probe=False),
+    })
+
+
+def _gpu_plugin_status(probe: bool = False) -> dict:
+    try:
+        from core.pp.tube import get_gpu_tube_status
+        return get_gpu_tube_status(probe=probe)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            'installed': False,
+            'enabled': False,
+            'source': 'error',
+            'url': '',
+            'has_token': False,
+            'fallback': True,
+            'version': '',
+            'reachable': False,
+            'service_version': None,
+            'slots': [],
+            'health_error': str(exc),
+        }
+
+
+@entity_bp.route('/gpu-status', methods=['GET'])
+def entity_gpu_status():
+    probe = (request.args.get('probe') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    return jsonify({'success': True, 'gpu': _gpu_plugin_status(probe=probe)})
+
+
+@entity_bp.route('/gpu-toggle', methods=['POST'])
+def entity_gpu_toggle():
+    from core.pp.tube import set_gpu_tube_enabled
+    data = request.get_json(silent=True) or {}
+    if 'enabled' not in data or not isinstance(data['enabled'], bool):
+        return _error('enabled 必须是布尔值', 400)
+    status = set_gpu_tube_enabled(data['enabled'], probe=bool(data.get('probe', True)))
+    return jsonify({
+        'success': True,
+        'gpu': status,
+        'message': '已开启 GPU 加速测量' if status['enabled'] else '已关闭 GPU 加速测量（改用本地 OCP）',
     })
 
 
@@ -2079,7 +2288,7 @@ def entity_part_route_pref(part):
         'impl': payload['impl'],
         'end_treatment': _end_treatment_for(part, model, prefs),
     }
-    payload['stored'] = _model_pref(prefs, part, model)
+    payload['stored'] = _stored_model_pref(prefs, part, model)
     return jsonify(payload)
 
 
@@ -2117,12 +2326,45 @@ def entity_part_route_pref_set(part):
         if not direction:
             return _error(f'非法方向：{raw_direction}（可选：auto / X / Y / Z / angle:<角度>）')
 
-    if impl is None and direction is None:
-        return _error('至少需要 impl 或 direction 之一')
+    parting_mode = None
+    if data.get('parting_mode') is not None and str(data.get('parting_mode')).strip():
+        pm = str(data.get('parting_mode')).strip().lower()
+        if pm not in ('ab', 'cd', 'none'):
+            return _error(f'非法分型模式：{data.get("parting_mode")}（可选：ab / cd / none）')
+        parting_mode = pm
+
+    parting_topology = None
+    if data.get('parting_topology') is not None and str(data.get('parting_topology')).strip():
+        pt = str(data.get('parting_topology')).strip().lower()
+        if pt not in ('four', 'exact'):
+            return _error(f'非法输出结构：{data.get("parting_topology")}（可选：four / exact）')
+        parting_topology = pt
+
+    parting_angle = None
+    if data.get('parting_angle') is not None and data.get('parting_angle') != '':
+        try:
+            ang = float(data.get('parting_angle'))
+        except (TypeError, ValueError):
+            return _error(f'非法斜对角角度：{data.get("parting_angle")}')
+        if not math.isfinite(ang) or not 0 < abs(ang) < 90:
+            return _error(f'斜对角角度绝对值必须大于 0° 且小于 90°（当前：{ang}）')
+        parting_angle = ang
+
+    if impl is None and direction is None and parting_mode is None and parting_topology is None and parting_angle is None:
+        return _error('至少需要 parting_mode / parting_topology / parting_angle / impl / direction 之一')
 
     try:
         prefs = _load_route_prefs()
-        prefs = _set_model_pref(prefs, part, model, impl=impl, direction=direction)
+        prefs = _set_model_pref(
+            prefs,
+            part,
+            model,
+            impl=impl,
+            direction=direction,
+            parting_mode=parting_mode,
+            parting_topology=parting_topology,
+            parting_angle=parting_angle,
+        )
         saved = _save_route_prefs(prefs)
     except Exception as exc:  # noqa: BLE001
         return _error(f'保存路线偏好失败：{type(exc).__name__}: {exc}', 500)
@@ -2133,11 +2375,20 @@ def entity_part_route_pref_set(part):
     payload['model'] = model
     payload['impl'] = _resolve_impl(saved, part, model)
     payload['direction'] = _resolve_direction(saved, part, model)
+    stored_model = _model_pref(saved, part, model)
+    payload['parting_mode'] = stored_model['parting_mode']
+    payload['parting_topology'] = stored_model['parting_topology']
+    payload['parting_angle'] = stored_model['parting_angle']
+    payload['coordinates'] = 'aligned'
     payload['effective'] = {
         'impl': payload['impl'],
         'end_treatment': _end_treatment_for(part, model, saved),
+        'parting_mode': stored_model['parting_mode'],
+        'parting_topology': stored_model['parting_topology'],
+        'parting_angle': stored_model['parting_angle'],
+        'coordinates': 'aligned',
     }
-    payload['stored'] = _model_pref(saved, part, model)
+    payload['stored'] = _stored_model_pref(saved, part, model)
 
     plan = None
     plan_error = None
@@ -2210,12 +2461,16 @@ def _measurement_settings_payload() -> dict:
     try:
         step = float(station_step_mm())
         grid = float(station_grid_mm())
+        try:
+            signature = _settings().measurement_signature()
+        except Exception:  # noqa: BLE001 - 旧包没有该函数时退回历史口径
+            signature = f's{step:g}g{grid:g}'
         return {
             'station_step_mm': step,
             'station_grid_mm': grid,
             'coarse_step_mm': float(coarse_step_mm(step)),
             'correction_rounds': int(correction_rounds(step)),
-            'signature': f's{step:g}g{grid:g}',
+            'signature': signature,
         }
     except Exception:  # noqa: BLE001
         return {}
@@ -2252,20 +2507,6 @@ _UPLOAD_PROGRESS_RE = re.compile(r'(\d{1,3})\s*%')
 
 def _uploads_dir() -> Path:
     return Path(_settings().SRC_PARTS_DIR) / _UPLOAD_SUBDIR
-
-
-def _unique_upload_path(directory: Path, filename: str) -> Path:
-    """同名文件加 ``_2`` / ``_3`` … 后缀（不覆盖已有件）。"""
-    stem = Path(filename).stem or 'upload'
-    suffix = Path(filename).suffix or '.stp'
-    candidate = directory / f'{stem}{suffix}'
-    if not candidate.exists():
-        return candidate
-    for index in range(2, 1000):
-        candidate = directory / f'{stem}_{index}{suffix}'
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError('同名上传文件过多（已到 _999），请先清理 uploads/ 目录')
 
 
 def _upload_task_summary(task) -> dict:
@@ -2504,8 +2745,11 @@ def _upload_worker(task_id: str):
         if task.get('cancelled'):
             raise RuntimeError('上传任务已取消')
 
-        # 1.5) 同名重现且缓存仍在 → 不重新测量
-        if task.get('unchanged'):
+        # 1.5) 同名重现且缓存仍在 → 核对算法与直管段开关后决定是否复用
+        algorithm = str(task.get('algorithm') or 'A').upper()
+        trim_large_straight = bool(task.get('trim_large_straight', True))
+        profile_reference = str(task.get('profile_reference') or 'shorter').strip().lower()
+        if task.get('unchanged') and algorithm == 'A' and trim_large_straight:
             ready, _size_mb, _cache_path, _reason = _cache_ready(task['part'], end_treatment)
             if ready:
                 seconds = round(time.time() - started, 1)
@@ -2518,7 +2762,7 @@ def _upload_worker(task_id: str):
 
         # 2) 子进程测量（measure_only：只测量，不导出 5 类模型）
         _upload_set(task, status='measuring', phase='measuring', progress=5.0,
-                    message=f'开始测量截面（端部口径 {end_treatment}）…')
+                    message=f'开始测量截面（算法 {algorithm}，口径 {end_treatment}）…')
         from core.entity import prepare_proc
         try:
             result = prepare_proc.run_prepare(
@@ -2527,6 +2771,9 @@ def _upload_worker(task_id: str):
                 end_treatment=end_treatment,
                 out_root=str(out_root),
                 measure_only=True,
+                algorithm=algorithm,
+                trim_large_straight=trim_large_straight,
+                profile_reference=profile_reference,
                 log=log,
                 stop_event=task.get('stop_event'),
             )
@@ -2594,30 +2841,46 @@ def _clear_measured_cache(part: str) -> list:
     try:
         settings = _settings()
         out_root = Path(settings.OUT_ROOT)
-        for treatment in ('c1', 'v1'):
-            try:
-                path = Path(settings.measured_path(part, treatment, out_root))
-            except Exception:  # noqa: BLE001
-                continue
-            if path.is_file():
-                try:
-                    path.unlink()
-                    removed.append(str(path))
-                except OSError:
-                    pass
-        profile = out_root / '_cache' / f'{part}_profile.json'
-        if profile.is_file():
-            try:
-                profile.unlink()
-                removed.append(str(profile))
-            except OSError:
-                pass
+        cache_dir = out_root / '_cache'
+        # 缓存名可能带测量参数签名（如 `_s2g1` / `_p20fconst...`），按前缀通配清理，
+        # 否则切换口径后旧文件会一直留在磁盘上。
+        for stem in {str(part), _safe_name(part)}:
+            for pattern in (f'{glob.escape(stem)}_measured*.json',
+                            f'{glob.escape(stem)}_profile*.json'):
+                for path in sorted(cache_dir.glob(pattern)):
+                    if not path.is_file():
+                        continue
+                    try:
+                        path.unlink()
+                        removed.append(str(path))
+                    except OSError:
+                        pass
     except Exception:  # noqa: BLE001 - 清缓存失败不影响上传本身
         pass
     return removed
 
 
-def _create_upload_task(file_storage, uploads: Path) -> dict:
+def _parse_bool_flag(raw, *, default: bool = True) -> bool:
+    if raw is None or raw == '':
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in ('0', 'false', 'no', 'off'):
+        return False
+    if text in ('1', 'true', 'yes', 'on'):
+        return True
+    return default
+
+
+def _create_upload_task(
+    file_storage,
+    uploads: Path,
+    *,
+    algorithm: str = 'A',
+    trim_large_straight: bool = True,
+    profile_reference: str = 'shorter',
+) -> dict:
     """保存单个上传文件并登记任务（不负责调度）。
 
     同名规则（2026-11-11 起）：**件名保持 STEP 原文件名**，同名上传覆盖旧文件而不是
@@ -2707,6 +2970,9 @@ def _create_upload_task(file_storage, uploads: Path) -> dict:
         'cancelled': False,
         # 停止开关：POST /uploads/<task_id>/cancel 会 set 它，测量子进程树立刻被杀
         'stop_event': threading.Event(),
+        'algorithm': str(algorithm or 'A').strip().upper(),
+        'trim_large_straight': bool(trim_large_straight),
+        'profile_reference': str(profile_reference or 'shorter').strip().lower(),
         'unchanged': unchanged,
         'overwritten': bool(overwritten or (previous and not unchanged)),
         'cache_cleared': cache_cleared,
@@ -2746,11 +3012,29 @@ def entity_upload():
     if not candidates:
         return _error('缺少上传文件（multipart 字段名 files，兼容 file）')
 
+    raw_alg = (request.form.get('algorithm') or 'A').strip().upper()
+    if raw_alg not in ('A', 'B', 'C'):
+        return _error(f'未知测量算法：{raw_alg}（可选：A / B / C）', 400)
+    trim_large_straight = _parse_bool_flag(request.form.get('trim_large_straight'), default=True)
+    try:
+        from core.pp.tube.profile_engine import normalize_profile_reference
+        profile_reference = normalize_profile_reference(request.form.get('profile_reference'))
+    except ValueError as exc:
+        return _error(str(exc), 400)
+
     uploads = _uploads_dir()
     entries, errors = [], []
     for storage in candidates:
         try:
-            entries.append(_create_upload_task(storage, uploads))
+            entries.append(
+                _create_upload_task(
+                    storage,
+                    uploads,
+                    algorithm=raw_alg,
+                    trim_large_straight=trim_large_straight,
+                    profile_reference=profile_reference,
+                )
+            )
         except Exception as exc:  # noqa: BLE001 - 单个文件失败不拖累其它文件
             errors.append({
                 'file': Path(str(storage.filename or '').replace('\\', '/')).name,
@@ -3381,6 +3665,15 @@ def entity_run():
     force = bool(data.get('force'))
     # 默认不补算设计：设计由人工判断后导入数据库，流水线只输出推荐工艺路线。
     ensure_design = bool(data.get('ensure_design', False))
+    algorithm = str(data.get('algorithm') or 'A').strip().upper()
+    if algorithm not in ('A', 'B', 'C'):
+        return _error(f'未知测量算法：{algorithm}（可选：A / B / C）', 400)
+    trim_large_straight = _parse_bool_flag(data.get('trim_large_straight'), default=True)
+    try:
+        from core.pp.tube.profile_engine import normalize_profile_reference
+        profile_reference = normalize_profile_reference(data.get('profile_reference'))
+    except ValueError as exc:
+        return _error(str(exc), 400)
     busy_upload = _uploads_busy()
     if busy_upload:
         return _error(f'{busy_upload}，请等上传测量完成后再启动流水线（避免 OCP 并发）', 409)
@@ -3388,7 +3681,16 @@ def entity_run():
         active = _active_job_locked()
         if active:
             return _error(f'已有流水线任务在运行（{active["id"]}），请先停止或等待完成', 409)
-        job = _new_job(selected_parts, selected_models, selected_routes, force, ensure_design)
+        job = _new_job(
+            selected_parts,
+            selected_models,
+            selected_routes,
+            force,
+            ensure_design,
+            algorithm=algorithm,
+            trim_large_straight=trim_large_straight,
+            profile_reference=profile_reference,
+        )
         job['route_prefs'] = merged_prefs
         _JOBS[job['id']] = job
         _prune_jobs_locked()

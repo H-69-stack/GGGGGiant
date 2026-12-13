@@ -20,10 +20,26 @@
           <!-- Algorithm selection -->
           <div class="algo-select">
             <el-radio-group v-model="algorithm" size="small">
-              <el-radio-button value="A">A算法</el-radio-button>
-              <el-radio-button value="B">B算法</el-radio-button>
+              <el-radio-button value="A">A：中心线法向</el-radio-button>
+              <el-radio-button value="B">B：纯垂直 X 实测</el-radio-button>
+              <el-radio-button value="C">C：型线法向（仅 STEP）</el-radio-button>
             </el-radio-group>
           </div>
+          <div v-if="algorithm === 'C'" style="margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px">
+            <span style="color:#606266">基准型线：</span>
+            <el-radio-group v-model="profileReference" size="small">
+              <el-radio-button value="shorter">自动较短（默认）</el-radio-button>
+              <el-radio-button value="upper">上型线 (+Y)</el-radio-button>
+              <el-radio-button value="lower">下型线 (-Y)</el-radio-button>
+            </el-radio-group>
+          </div>
+          <label v-if="algorithm !== 'B'" class="straight-toggle" style="margin-bottom:8px;display:flex;align-items:center;gap:6px;font-size:12px">
+            <input type="checkbox" v-model="trimLargeStraight">
+            <span>智能识别并分离大径端直管段（算法 A/C）</span>
+          </label>
+          <div v-if="algorithm === 'A'" class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 A：中心线法向实测，保留端部 C1/v1 外推；支持大径直管切分，主体可优先走 GPU。</div>
+          <div v-else-if="algorithm === 'B'" class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 B：纯垂直 X 轴实测，里程为沿 X 距离；端面不垂直将报错，跳过直管切分与端部外推。</div>
+          <div v-else class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 C：xOy 外壁上/下型线法向切面，默认取较短型线，可手动指定上/下型线；仅支持 STEP，纯实测不做端部外推，保留大径直管切分开关，优先 GPU 批量切面。</div>
 
           <!-- Upload box -->
           <div
@@ -54,7 +70,43 @@
             <label class="label-group">起点舍弃(mm)<input type="number" v-model.number="endTrimStart" min="0" step="1" placeholder="自动识别"></label>
             <label class="label-group">终点舍弃(mm)<input type="number" v-model.number="endTrimEnd" min="0" step="1" placeholder="自动识别"></label>
           </div>
-          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">STP 端部舍弃后按实测形状梯度 C1 外推轮廓，同时线性延拓中心点、壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。</div>
+          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">{{ algorithm === 'A' ? 'STP 端部舍弃后按实测形状梯度 C1 外推轮廓，同时线性延拓中心点、壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。' : '算法 B/C 不做端部 C1/v1 外推，仅输出实测截面；端部舍弃参数不用于端部外推。' }}</div>
+
+          <!-- 直线段预测量（实验）：等截面段只测少量判定站，其余按两端实测混合填充 -->
+          <div class="straight-panel">
+            <label class="straight-toggle">
+              <input type="checkbox" v-model="straightProbeEnabled">
+              <span>直线段预测量（实验）</span>
+            </label>
+            <div class="straight-body" v-if="straightProbeEnabled">
+              <div class="row-2">
+                <label class="label-group">
+                  填充方式
+                  <select v-model="straightFillMode">
+                    <option value="const">等截面恒定</option>
+                    <option value="linear">线性插值</option>
+                    <option value="off">关闭填充</option>
+                  </select>
+                </label>
+                <label class="label-group">
+                  判定站数
+                  <select v-model="straightProbeMode">
+                    <option value="auto">自动</option>
+                    <option value="manual">手动</option>
+                  </select>
+                </label>
+              </div>
+              <label class="label-group" v-if="straightProbeMode === 'manual'">
+                判定站数量（4～200）
+                <input type="number" v-model.number="straightProbes" min="4" max="200" step="1">
+              </label>
+              <div class="row-2">
+                <label class="label-group">端部精测(mm)<input type="number" v-model.number="straightEndMm" min="0" max="50" step="1"></label>
+                <label class="label-group">最大填充跨度(mm)<input type="number" v-model.number="straightSpanMm" min="5" max="200" step="5"></label>
+              </div>
+              <div class="upload-hint" style="margin:2px 0 0;line-height:1.6">仅 1 mm 布点时生效。判定站实测后，等截面区间用两端读数混合填充（标记为非实测）；超过最大跨度或未通过周长/壁厚/径向/曲率判据的区间仍逐站精测。端部精测长度会按端部拟合窗口自动提高。</div>
+            </div>
+          </div>
 
           <button class="analyze-btn" :disabled="!selectedFile || analyzing" @click="handleAnalyze">
             {{ analyzing ? '分析中...' : '开始分析' }}
@@ -119,7 +171,10 @@
       </div>
 
       <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" style="flex-shrink: 0">
-        可靠区间采用法向截面外轮廓面积质心与截面内壁厚中位数；端部按实测形状梯度 C1 外推，并标记为外推值。
+        可靠区间采用截面外轮廓面积质心与截面内壁厚中位数；算法 A 保留端部 C1/v1 外推，算法 B/C 均为纯实测、不做端部外推。
+        <div v-if="analysisQuality.profile_lines">
+          算法 C 型线基准：上型线 {{ Number(analysisQuality.profile_lines.upper_length_mm).toFixed(2) }} mm，下型线 {{ Number(analysisQuality.profile_lines.lower_length_mm).toFixed(2) }} mm；{{ analysisQuality.profile_lines.reference_mode && analysisQuality.profile_lines.reference_mode !== 'shorter' ? '手动指定' : '自动取较短侧' }}（{{ analysisQuality.profile_lines.reference_side === 'upper' ? '上型线 +Y' : '下型线 -Y' }}，{{ Number(analysisQuality.profile_lines.reference_length_mm).toFixed(2) }} mm）法向切面。
+        </div>
         <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
       </el-alert>
       <!-- Metrics -->
@@ -127,7 +182,9 @@
         <div class="stats-card">
           <h3>中心线</h3>
           <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}）</template></span></div>
+          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount || straightFillCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}<template v-if="straightFillCount"> / 填充 {{ straightFillCount }}</template>）</template></span></div>
+          <div class="metric-row" v-if="straightFillStats"><span class="metric-label">直线段预测量</span><span class="metric-value">判定 {{ straightFillStats.probe_count }} 站 · 填充 {{ straightFillStats.filled_stations }} 站 · 节省 {{ straightFillStats.saved_cuts }} 次切面<template v-if="Number.isFinite(straightFillStats.filled_ratio)">（填充比 {{ (straightFillStats.filled_ratio * 100).toFixed(1) }}%）</template></span></div>
+          <div class="metric-row" v-if="straightFillStats && straightFillStats.intervals"><span class="metric-label">填充区间</span><span class="metric-value">{{ straightFillStats.passed_intervals }} / {{ straightFillStats.intervals }} 通过<template v-if="straightFillStats.blocked_intervals">（{{ straightFillStats.blocked_intervals }} 段退化精测）</template><template v-if="straightFillStats.suspect_fill_rows">（{{ straightFillStats.suspect_fill_rows }} 填充站待复核）</template></span></div>
           <div class="metric-row" v-if="analysisQuality?.stage_timings?.total_seconds"><span class="metric-label">分析耗时</span><span class="metric-value">{{ Number(analysisQuality.stage_timings.total_seconds).toFixed(1) }} s<template v-if="analysisQuality?.measurement_station_step_mm">（步距 {{ analysisQuality.measurement_station_step_mm }} mm / {{ cutCount }} 次切面）</template></span></div>
         </div>
         <div class="stats-card">
@@ -173,7 +230,7 @@
                 <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
                 <td
                   :title="sectionSourceHint(sec)"
-                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
+                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.straight_fill || sec.station_source === 'straight_fill') ? '#0f766e' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
                 >{{ sectionSourceLabel(sec) }}</td>
               </tr>
             </tbody>
@@ -237,11 +294,22 @@
         <!-- 壁厚确认 + 壁厚曲线 -->
         <section class="confirm-row" v-if="infoReady">
           <div class="manual-panel">
-            <div class="manual-title">壁厚分段确认</div>
-            <p class="manual-hint">按工程分段手填壁厚与图纸长度。单段时 TL1 即为图纸总长，必须填写；多段时图纸总长为各填写长度之和。不再用 STP 读取长度自动填充。</p>
+            <div class="manual-title-row">
+              <div class="manual-title">壁厚分段确认</div>
+              <button
+                v-if="recommendedSegmentCount"
+                class="rec-reset-btn"
+                type="button"
+                @click="restoreAutoRecommendations"
+              >恢复自动推荐</button>
+            </div>
+            <p class="manual-hint">已按实测壁厚曲线自动推荐并填入分段数、各段壁厚与图纸长度，可按图纸核对修改后确认。单段时 TL1 即为图纸总长；多段时图纸总长为各填写长度之和。</p>
 
             <div class="manual-row">
-              <span class="manual-label">壁厚段数</span>
+              <div class="manual-label-row">
+                <span class="manual-label">壁厚段数</span>
+                <span v-if="recommendedSegmentCount" class="seg-rec-summary">推荐 {{ recommendedSegmentCount }} 段</span>
+              </div>
               <div class="seg-choice">
                 <button
                   v-for="n in [1, 2, 3, 4]"
@@ -249,7 +317,10 @@
                   class="seg-btn"
                   :class="{ active: manualSegmentCount === n }"
                   @click="setSegmentCount(n)"
-                >{{ n }} 段</button>
+                >
+                  <span>{{ n }} 段</span>
+                  <span v-if="recommendedSegmentCount === n" class="seg-rec-badge">推荐</span>
+                </button>
               </div>
             </div>
 
@@ -371,7 +442,6 @@
                   按分配修正形线
                 </button>
               </div>
-              <p v-if="profileLengthCorrected" class="profile-corrected-flag">形线已修正</p>
             </div>
             <el-alert
               v-if="lengthAlertText"
@@ -562,10 +632,19 @@ const qaShowRaw = ref(true)
 const qaShowPreview = ref(false)
 const loadMode = ref('upload')
 const algorithm = ref('A')
+const profileReference = ref('shorter')
+const trimLargeStraight = ref(true)
 const endTrimStart = ref('')
 const endTrimEnd = ref('')
 const subdivisionLevel = ref(2)
 const sampleInterval = ref(1.0)
+// 直线段预测量（实验特性，默认关闭；关闭时不上送 measurement 字段，后端行为不变）
+const straightProbeEnabled = ref(false)
+const straightFillMode = ref('const')
+const straightProbeMode = ref('auto')
+const straightProbes = ref(40)
+const straightEndMm = ref(15)
+const straightSpanMm = ref(40)
 const selectedFile = ref(null)
 const isDragOver = ref(false)
 const analyzing = ref(false)
@@ -637,13 +716,18 @@ let thickChart = null
 // ── Manual wall-thickness segmentation ──
 // We use N segments (1..4) with 2*(N-1) movable boundaries between
 // stable thickness zones; transitions linearly interpolate.
-const manualSegmentCount = ref(2)
+const manualSegmentCount = ref(1)
 const manualThicknesses = ref([])
 const drawingLengths = ref({ TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null })
-const wallRecommendations = ref({
+const recommendedSegmentCount = ref(null)
+const wallRecommendationsByCount = ref({})
+const baseWallRecommendations = ref({
   T1: null, T2: null, T3: null, T4: null,
   TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
 })
+const wallRecommendations = computed(
+  () => wallRecommendationsByCount.value?.[String(manualSegmentCount.value)] || baseWallRecommendations.value,
+)
 const lengthBusy = ref(false)
 const lengthHint = ref('')
 const needsTrimSide = ref(false)
@@ -686,17 +770,28 @@ const perimMax = computed(() => {
   return Math.max(...sectionsFull.value.map(s => s.perimeter || 0)).toFixed(1)
 })
 
-// 站位来源：实测 / 过渡段加密实测 / 1 mm 插值 / 端部外推
-const interpolatedCount = computed(() => sectionsFull.value.filter(
-  s => s.measurement_status === 'interpolated' || s.station_source === 'interpolated',
+// 站位来源：实测 / 过渡段加密实测 / 1 mm 插值 / 等截面填充 / 端部外推
+const straightFillCount = computed(() => sectionsFull.value.filter(
+  s => s.straight_fill || s.station_source === 'straight_fill',
 ).length)
-const measuredCount = computed(() => sectionsFull.value.length - interpolatedCount.value)
+const interpolatedCount = computed(() => sectionsFull.value.filter(
+  s => !s.straight_fill && (s.measurement_status === 'interpolated' || s.station_source === 'interpolated'),
+).length)
+const measuredCount = computed(() => sectionsFull.value.length - interpolatedCount.value - straightFillCount.value)
+// 直线段预测量统计（后端 analysis_quality.straight_fill 始终存在，enabled=false 时不展示）
+const straightFillStats = computed(() => {
+  const stats = analysisQuality.value?.straight_fill
+  return stats && stats.enabled ? stats : null
+})
 // 切面总数（种子 + 3 轮校正 + 精测 + 过渡段加密），看速度时比站数直观
 const cutCount = computed(() => Object.values(analysisQuality.value?.cuts || {})
   .reduce((sum, v) => sum + (Number(v) || 0), 0))
 
 function sectionSourceLabel(sec) {
   if (sec.measurement_status === 'extrapolated') return '外推'
+  if (sec.straight_fill || sec.station_source === 'straight_fill') {
+    return sec.measurement_status === 'needs_review' ? '等截面填充（待复核）' : '等截面填充（非实测）'
+  }
   if (sec.measurement_status === 'needs_review') return '待复核'
   if (sec.measurement_status === 'interpolated' || sec.station_source === 'interpolated') return '插值'
   if (sec.station_source === 'refined') return '加密实测'
@@ -705,6 +800,9 @@ function sectionSourceLabel(sec) {
 
 function sectionSourceHint(sec) {
   if (sec.measurement_status === 'extrapolated') return '端部按实测形状梯度 C1 外推，长度坐标完整但数值非实测'
+  if (sec.straight_fill || sec.station_source === 'straight_fill') {
+    return '等截面段内由两端实测站混合出的合成截面（非实测读数），仅参与放样；两侧判定站需复核时也会标红'
+  }
   if (sec.measurement_status === 'needs_review') return '截面法向偏差 >2°、最薄壁 <10% 平均壁厚或形心残差 >0.2 mm，需人工复核'
   if (sec.contour_inherited_from_mm != null) {
     return `周长/壁厚由 PCHIP 插值；截面轮廓沿用 ${Number(sec.contour_inherited_from_mm).toFixed(1)} mm 处实测站`
@@ -800,18 +898,110 @@ function applyPreparedWallCurve(sections, curve) {
   }
 }
 
-function applyWallRecommendations(values) {
-  const next = {
+function emptyWallFieldsMap() {
+  return {
     T1: null, T2: null, T3: null, T4: null,
     TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
   }
+}
+
+function normalizeWallRec(values) {
+  const next = emptyWallFieldsMap()
   if (values && typeof values === 'object') {
     Object.keys(next).forEach((key) => {
       const n = Number(values[key])
       next[key] = Number.isFinite(n) && n > 0 ? n : null
     })
   }
-  wallRecommendations.value = next
+  return next
+}
+
+function inferSegmentCountFromRec(rec) {
+  if (!rec || typeof rec !== 'object') return null
+  let count = 0
+  for (let k = 1; k <= 4; k += 1) {
+    const t = Number(rec[`T${k}`])
+    const tl = Number(rec[`TL${k}`])
+    if (Number.isFinite(t) && t > 0 && Number.isFinite(tl) && tl > 0) {
+      count = k
+    } else {
+      break
+    }
+  }
+  return count >= 1 ? count : null
+}
+
+function applyWallRecommendations(values, recommendedCount = null, byCount = null) {
+  const normalizedBase = normalizeWallRec(values)
+  baseWallRecommendations.value = normalizedBase
+
+  const nextByCount = {}
+  if (byCount && typeof byCount === 'object') {
+    for (const k of ['1', '2', '3', '4']) {
+      if (byCount[k] && typeof byCount[k] === 'object') {
+        nextByCount[k] = normalizeWallRec(byCount[k])
+      }
+    }
+  }
+  wallRecommendationsByCount.value = nextByCount
+
+  const rawCount = Number(recommendedCount)
+  if (Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 4) {
+    recommendedSegmentCount.value = rawCount
+  } else {
+    recommendedSegmentCount.value = inferSegmentCountFromRec(normalizedBase)
+  }
+}
+
+function getRecommendationSet(n) {
+  const key = String(n)
+  if (wallRecommendationsByCount.value?.[key]) {
+    return wallRecommendationsByCount.value[key]
+  }
+  if (recommendedSegmentCount.value === n) {
+    return baseWallRecommendations.value
+  }
+  const fallback = emptyWallFieldsMap()
+  const rawMedian = Number(thicknessStats.value?.median_mm ?? 1.0)
+  const median1 = Number((Number.isFinite(rawMedian) && rawMedian > 0 ? rawMedian : 1.0).toFixed(1))
+  for (let i = 1; i <= n; i += 1) {
+    fallback[`T${i}`] = median1
+  }
+  const totalInt = Math.round(Number(centerlineLength.value) || 0)
+  if (totalInt > 0) {
+    const target = Math.max(n, totalInt)
+    const baseLen = Math.floor(target / n)
+    const rem = target % n
+    for (let i = 1; i <= n; i += 1) {
+      fallback[`TL${i}`] = baseLen + (i <= rem ? 1 : 0)
+    }
+  }
+  return fallback
+}
+
+function fillFromRecommendations(n) {
+  const count = Math.min(4, Math.max(1, Number(n) || 1))
+  manualSegmentCount.value = count
+  const rec = getRecommendationSet(count)
+  const rawMedian = Number(thicknessStats.value?.median_mm ?? 1.0)
+  const fallbackT = Number((Number.isFinite(rawMedian) && rawMedian > 0 ? rawMedian : 1.0).toFixed(1))
+
+  manualThicknesses.value = Array.from({ length: count }, (_, i) => {
+    const tVal = Number(rec[`T${i + 1}`])
+    return Number.isFinite(tVal) && tVal > 0 ? Number(tVal.toFixed(1)) : fallbackT
+  })
+
+  const nextDraw = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
+  drawingKeysForCount(count).forEach((key) => {
+    const lVal = Number(rec[key])
+    nextDraw[key] = Number.isFinite(lVal) && lVal > 0 ? Math.round(lVal) : null
+  })
+  drawingLengths.value = nextDraw
+}
+
+function restoreAutoRecommendations() {
+  fillFromRecommendations(recommendedSegmentCount.value || 1)
+  nextTick(() => updateManualOverlay())
 }
 
 function recommendationText(key) {
@@ -850,11 +1040,6 @@ const lengthAlertText = computed(() => lengthValidation.value?.message || '')
 const lengthNeedsCorrection = computed(() => {
   const s = lengthValidation.value?.status
   return s === 'trimmed' || s === 'extended'
-})
-const profileLengthCorrected = computed(() => {
-  const lv = lengthValidation.value
-  return lv?.correction_split_source === 'engineer_small_end'
-    && (lv.status === 'trimmed' || lv.status === 'extended')
 })
 const smallEndLabel = computed(() => {
   const side = lengthValidation.value?.small_end?.side || lengthValidation.value?.correction_side
@@ -918,8 +1103,11 @@ function profileSpans() {
   let cursor = 0
   for (const key of drawingKeysForCount(manualSegmentCount.value)) {
     const length = Number(drawingLengths.value[key])
-    if (!Number.isFinite(length) || length <= 0) break
     const transition = key.startsWith('TLM')
+    if (!Number.isFinite(length) || length <= 0) {
+      if (transition) continue
+      break
+    }
     const index = Number(key.replace(/\D/g, '')) - 1
     const tStart = Number(manualThicknesses.value[index])
     const tEnd = transition ? Number(manualThicknesses.value[index + 1]) : tStart
@@ -963,20 +1151,7 @@ function sectionThicknessForDisplay(sec) {
 }
 
 function setSegmentCount(n) {
-  manualSegmentCount.value = n
-
-  // Pre-fill thicknesses from analysis median, preserving any
-  // user-edited values from a previous segment count.
-  const fallback = Number(((thicknessStats.value?.median_mm) ?? 1.0).toFixed(2))
-  const old = manualThicknesses.value
-  manualThicknesses.value = Array.from({ length: n }, (_, i) =>
-    (old && old[i] != null && Number.isFinite(old[i])) ? old[i] : fallback
-  )
-  const nextDraw = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
-  drawingKeysForCount(n).forEach((key) => {
-    nextDraw[key] = drawingLengths.value[key]
-  })
-  drawingLengths.value = nextDraw
+  fillFromRecommendations(n)
 }
 
 function updateThickness(i, v) {
@@ -1107,7 +1282,13 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
       const info = await ppApi.sessionInfo(sessionId.value)
       if (info.data?.success) {
         if (info.data.sections_full?.length) applyPreparedWallCurve(info.data.sections_full, info.data.wall_curve)
-        if (info.data.wall_recommendations) applyWallRecommendations(info.data.wall_recommendations)
+        if (info.data.wall_recommendations || info.data.wall_recommendations_by_count) {
+          applyWallRecommendations(
+            info.data.wall_recommendations,
+            info.data.wall_recommended_segments,
+            info.data.wall_recommendations_by_count,
+          )
+        }
         if (Number(info.data.centerline_length) > 0) {
           centerlineLength.value = Number(info.data.centerline_length)
         }
@@ -1352,10 +1533,10 @@ function resetWorkspace() {
   analysisQuality.value = null
   hoveredSectionIdx.value = -1
   sectionTableExpanded.value = false
-  manualSegmentCount.value = 2
+  manualSegmentCount.value = 1
   manualThicknesses.value = []
   drawingLengths.value = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
-  applyWallRecommendations(null)
+  applyWallRecommendations(null, null, null)
   lengthHint.value = ''
   needsTrimSide.value = false
   keyLength.value = null
@@ -1715,6 +1896,23 @@ function handleDrop(e) {
 }
 
 // ── Analyze ──
+// 直线段预测量参数：仅勾选时随表单上送 measurement JSON（后端校验 400 会回显 message）。
+function straightMeasurementPayload() {
+  const clampNumber = (value, low, high, fallback) => {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return fallback
+    return Math.min(high, Math.max(low, n))
+  }
+  return {
+    straight_probes: straightProbeMode.value === 'manual'
+      ? Math.round(clampNumber(straightProbes.value, 4, 200, 40))
+      : 'auto',
+    straight_fill: straightFillMode.value || 'const',
+    straight_end_mm: clampNumber(straightEndMm.value, 0, 50, 15),
+    straight_span_mm: clampNumber(straightSpanMm.value, 5, 200, 40),
+  }
+}
+
 async function handleAnalyze() {
   if (!selectedFile.value) return
   analyzing.value = true
@@ -1726,9 +1924,16 @@ async function handleAnalyze() {
   const formData = new FormData()
   formData.append('file', selectedFile.value)
   formData.append('algorithm', algorithm.value)
+  if (algorithm.value === 'C') {
+    formData.append('profile_reference', profileReference.value)
+  }
+  formData.append('trim_large_straight', trimLargeStraight.value ? '1' : '0')
   formData.append('end_treatment', JSON.stringify({ start_trim_mm: endTrimStart.value, end_trim_mm: endTrimEnd.value }))
   formData.append('subdivision_level', subdivisionLevel.value)
   formData.append('sample_interval', sampleInterval.value)
+  if (straightProbeEnabled.value) {
+    formData.append('measurement', JSON.stringify(straightMeasurementPayload()))
+  }
 
   try {
     const res = await ppApi.upload(formData)
@@ -1773,21 +1978,49 @@ async function loadSessionInfo() {
     centerlineLength.value = d.centerline_length || d.actual_z_length || 0
     thicknessStats.value = d.thickness_stats || null
     applyPreparedWallCurve(d.sections_full || [], d.wall_curve)
-    applyWallRecommendations(d.wall_recommendations)
+    applyWallRecommendations(
+      d.wall_recommendations,
+      d.wall_recommended_segments,
+      d.wall_recommendations_by_count,
+    )
     analysisQuality.value = d.analysis_quality || null
 
-    // Stash any previously-saved manual segmentation so the watcher on
-    // ``infoReady`` re-applies it after the chart is built.
+    // Restore DB-saved manual_segments when available; backfill missing
+    // lengths (or fresh uploads) from recommendations for the active count.
     const ms = d.manual_segments
-    if (ms && Array.isArray(ms.thicknesses)) {
-      manualSegmentCount.value = Number(ms.count) || ms.thicknesses.length || 2
-      manualThicknesses.value = ms.thicknesses.map(Number)
-    }
-    if (ms && ms.drawing_lengths && typeof ms.drawing_lengths === 'object') {
-      drawingLengths.value = {
-        TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null,
-        ...ms.drawing_lengths,
-      }
+    if (ms && Array.isArray(ms.thicknesses) && ms.thicknesses.length > 0) {
+      const savedCount = Math.min(4, Math.max(1, Number(ms.count) || ms.thicknesses.length))
+      const rec = getRecommendationSet(savedCount)
+      const rawMedian = Number(thicknessStats.value?.median_mm ?? 1.0)
+      const fallbackT = Number((Number.isFinite(rawMedian) && rawMedian > 0 ? rawMedian : 1.0).toFixed(1))
+      manualSegmentCount.value = savedCount
+      manualThicknesses.value = Array.from({ length: savedCount }, (_, i) => {
+        const val = Number(ms.thicknesses[i])
+        if (Number.isFinite(val) && val > 0) return val
+        const recVal = Number(rec[`T${i + 1}`])
+        return Number.isFinite(recVal) && recVal > 0 ? Number(recVal.toFixed(1)) : fallbackT
+      })
+
+      const savedDraw = (ms.drawing_lengths && typeof ms.drawing_lengths === 'object') ? ms.drawing_lengths : null
+      const keys = drawingKeysForCount(savedCount)
+      const hasAnySavedLength = !!savedDraw && keys.some(k => Number(savedDraw[k]) > 0)
+      const nextDraw = { TL1: null, TLM1: null, TL2: null, TLM2: null, TL3: null, TLM3: null, TL4: null }
+      keys.forEach((key) => {
+        const savedVal = savedDraw ? Number(savedDraw[key]) : NaN
+        const recVal = Number(rec[key])
+        if (hasAnySavedLength) {
+          if (Number.isFinite(savedVal) && savedVal > 0) {
+            nextDraw[key] = savedVal
+          } else if (!key.startsWith('TLM') && Number.isFinite(recVal) && recVal > 0) {
+            nextDraw[key] = Math.round(recVal)
+          }
+        } else if (Number.isFinite(recVal) && recVal > 0) {
+          nextDraw[key] = Math.round(recVal)
+        }
+      })
+      drawingLengths.value = nextDraw
+    } else {
+      fillFromRecommendations(recommendedSegmentCount.value || 1)
     }
 
     infoReady.value = true
@@ -2562,13 +2795,13 @@ watch(loadMode, (mode) => {
 // using the analyzed median thickness.
 watch(infoReady, (ready) => {
   if (ready) {
-    const n = manualSegmentCount.value || 2
+    const n = manualSegmentCount.value || recommendedSegmentCount.value || 1
     if (manualThicknesses.value.length !== n) {
-      setSegmentCount(n)
+      fillFromRecommendations(n)
     }
     nextTick(() => updateManualOverlay())
   } else {
-    manualSegmentCount.value = 2
+    manualSegmentCount.value = 1
     manualThicknesses.value = []
   }
 })
@@ -2680,6 +2913,26 @@ watch(
 .upload-icon { font-size: 22px; color: #409eff; }
 .upload-label { margin-top: 4px; font-size: 12px; color: #303133; }
 .upload-hint { font-size: 10px; color: #909399; margin-top: 2px; }
+
+/* 直线段预测量（实验） */
+.straight-panel {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: #fafbfc;
+}
+.straight-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #606266; cursor: pointer; }
+.straight-body { display: grid; gap: 6px; margin-top: 6px; }
+.straight-body select {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  background: #f5f7fa;
+  color: #000;
+  -webkit-text-fill-color: #000;
+  font-size: 12px;
+}
 
 .analyze-btn {
   width: 100%;
@@ -2951,11 +3204,33 @@ watch(
   gap: 16px;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
 }
+.manual-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
 .manual-title {
   font-size: 16px;
   font-weight: 700;
   color: #303133;
   letter-spacing: 0.2px;
+}
+.rec-reset-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #409eff;
+  background: #ecf5ff;
+  border: 1px solid #b3d8ff;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rec-reset-btn:hover {
+  background: #409eff;
+  border-color: #409eff;
+  color: #fff;
 }
 .manual-hint {
   margin: -8px 0 0;
@@ -2963,22 +3238,26 @@ watch(
   color: #606266;
   line-height: 1.5;
 }
-.profile-corrected-flag {
-  margin: 10px 0 0;
-  font-size: 14px;
-  font-weight: 700;
-  color: #67c23a;
-  line-height: 1.5;
-}
 .manual-row {
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+.manual-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 .manual-label {
   font-size: 13px;
   color: #606266;
   font-weight: 600;
+}
+.seg-rec-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: #409eff;
 }
 .seg-choice { display: flex; gap: 8px; }
 .seg-btn {
@@ -2991,11 +3270,28 @@ watch(
   color: #606266;
   cursor: pointer;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
 }
 .seg-btn:hover { background: #f0f2f5; }
 .seg-btn.active {
   background: #409eff;
   border-color: #409eff;
+  color: #fff;
+}
+.seg-rec-badge {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #ecf5ff;
+  color: #409eff;
+  font-weight: 700;
+}
+.seg-btn.active .seg-rec-badge {
+  background: rgba(255, 255, 255, 0.25);
   color: #fff;
 }
 

@@ -13,13 +13,30 @@
         <el-form-item label="分析算法">
           <el-radio-group v-model="algorithm">
             <el-radio-button value="A">A：轴向判定 + 中心线法向截面（推荐）</el-radio-button>
-            <el-radio-button value="B">B：Z向切片质心中心线</el-radio-button>
+            <el-radio-button value="B">B：纯垂直 X 轴实测</el-radio-button>
+            <el-radio-button value="C">C：型线法向截面（仅 STEP）</el-radio-button>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="algorithm === 'C'" label="基准型线">
+          <el-radio-group v-model="profileReference">
+            <el-radio-button value="shorter">自动较短（默认）</el-radio-button>
+            <el-radio-button value="upper">上型线 (+Y)</el-radio-button>
+            <el-radio-button value="lower">下型线 (-Y)</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="端直管段智能识别">
+          <el-switch v-model="trimLargeStraight" active-text="开启（识别并分离大径端直管段）" inactive-text="关闭" />
         </el-form-item>
       </el-form>
       <el-alert v-if="algorithm === 'B'" type="info" :closable="false" style="margin-bottom: 12px">
-        B算法不旋转模型、不使用PCA；要求模型本身已对齐（主轴基本沿Z轴）。
+        模型导入后自动预处理至规范坐标系（小径端面位于 x=0 的 yOz 平面，端面内法向为 +X）。B算法从大径端向小径端以法向 [-1, 0, 0] 纯垂直 X 轴实测，里程为沿 X 距离；端面不垂直将报错，并跳过直管切分与端部外推。
       </el-alert>
+      <el-alert v-if="algorithm === 'C'" type="info" :closable="false" style="margin-bottom: 12px">
+        C算法在规范坐标系下用 xOy 平面切出外表面上/下型线，默认自动选取较短型线，也可手动指定上型线 (+Y) 或下型线 (-Y) 作为切面基准；仅支持 STEP，纯实测、不做端部外推，优先 GPU 批量切面，失败自动回退本地 OCP。
+      </el-alert>
+
+      <!-- GPU 切管加速插件开关 -->
+      <GpuPluginBar scope="pp" />
 
       <!-- File upload -->
       <el-upload
@@ -132,9 +149,26 @@
       <el-divider />
 
       <el-alert v-if="analysisQuality" :type="analysisQuality.requires_review ? 'warning' : 'success'"
-                :closable="false" style="margin-bottom: 16px" title="STP 原生截面测量">
-        可靠区间采用法向截面外轮廓的面积质心与截面内壁厚中位数；端部按实测形状梯度 C1 外推并单独标记。
+                :closable="false" style="margin-bottom: 16px" :title="measurementEngineTitle">
+        可靠区间采用截面外轮廓面积质心与截面内壁厚中位数；算法 A 保留端部 C1/v1 外推，算法 B/C 均为纯实测、不做端部外推。
         非圆截面的周长等效直径为周长 ÷ π。
+        <div v-if="analysisQuality.canonical_preprocessing?.applied">
+          坐标系预处理：小径端面中心位于原点 (0,0,0)，端面与 yOz（x=0）重合，端面内法向为 +X，弯管平面位于 xOy（拱向 +Y）；测量表起点仍保留大周长端。
+        </div>
+        <div v-if="analysisQuality.end_straight_segments?.large_end?.trimmed">
+          大径端直管段分离测量：已识别 {{ Number(analysisQuality.end_straight_segments.large_end.length_mm).toFixed(2) }} mm 等截面直管段并单独沿轴实测合并（{{ analysisQuality.end_straight_segments.large_end.merged_straight_stations }} 站，0～{{ Number(analysisQuality.end_straight_segments.large_end.length_mm).toFixed(2) }} mm）。
+        </div>
+        <div v-if="analysisQuality.end_straight_segments?.small_end?.tip">
+          {{ analysisQuality.end_straight_segments.small_end.tip }}
+        </div>
+        <div v-if="analysisQuality.profile_lines">
+          算法 C 型线基准：上型线 {{ Number(analysisQuality.profile_lines.upper_length_mm).toFixed(2) }} mm，下型线 {{ Number(analysisQuality.profile_lines.lower_length_mm).toFixed(2) }} mm；{{ analysisQuality.profile_lines.reference_mode && analysisQuality.profile_lines.reference_mode !== 'shorter' ? '手动指定' : '已取较短侧' }}（{{ analysisQuality.profile_lines.reference_side === 'upper' ? '上型线 +Y' : '下型线 -Y' }}，{{ Number(analysisQuality.profile_lines.reference_length_mm).toFixed(2) }} mm）法向切面。
+        </div>
+        <div v-if="analysisQuality.backend === 'gpu_service' && analysisQuality.gpu_service">
+          测量引擎：GPU 云端加速（v{{ analysisQuality.gpu_service.service_version || '1.0.0' }}
+          <template v-if="analysisQuality.gpu_service.elapsed_s != null">，服务耗时 {{ Number(analysisQuality.gpu_service.elapsed_s).toFixed(2) }} s</template>
+          ）。
+        </div>
         <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
       </el-alert>
 
@@ -327,6 +361,7 @@ import Pp3dViewer from '../../components/Pp3dViewer.vue'
 import PpChart from '../../components/PpChart.vue'
 import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
 import PpQaPanel from '../../components/PpQaPanel.vue'
+import GpuPluginBar from '../../components/GpuPluginBar.vue'
 
 const emit = defineEmits(['ready'])
 const isDevBuild = import.meta.env.DEV
@@ -337,6 +372,8 @@ const loadMode = ref('upload')
 
 // ── Upload mode state ──
 const algorithm = ref('A')
+const profileReference = ref('shorter')
+const trimLargeStraight = ref(true)
 const endTrimStart = ref(undefined)
 const endTrimEnd = ref(undefined)
 const selectedFile = ref(null)
@@ -374,6 +411,13 @@ const sparseSections = ref([])
 const thicknessSamples = ref([])
 const thicknessStats = ref(null)
 const analysisQuality = ref(null)
+const measurementEngineTitle = computed(() => {
+  const q = analysisQuality.value
+  if (!q) return 'STP 原生截面测量'
+  if (q.backend === 'gpu_service') return 'STP 原生截面测量 · GPU 云端加速'
+  if (q.gpu_fallback_reason) return 'STP 原生截面测量（已自动回退本地 OCP）'
+  return 'STP 原生截面测量（本地 OCP）'
+})
 const hoveredSectionIdx = ref(-1)
 const viewer3dRef = ref(null)
 
@@ -471,6 +515,10 @@ async function handleAnalyze() {
   const formData = new FormData()
   formData.append('file', selectedFile.value)
   formData.append('algorithm', algorithm.value)
+  if (algorithm.value === 'C') {
+    formData.append('profile_reference', profileReference.value)
+  }
+  formData.append('trim_large_straight', trimLargeStraight.value ? '1' : '0')
   formData.append('end_treatment', JSON.stringify({ start_trim_mm: endTrimStart.value ?? null, end_trim_mm: endTrimEnd.value ?? null }))
 
   try {

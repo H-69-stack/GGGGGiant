@@ -414,18 +414,54 @@ DEFAULT_STRAIGHT_WALL_TOL_MM = 0.005
 DEFAULT_STRAIGHT_RADIAL_TOL_MM = 0.01
 #: 端部强制 1 mm 实测的长度（端部拟合窗口要 ≥6 个实测站）。
 DEFAULT_STRAIGHT_END_MM = 15.0
+#: 自动判定站的最大间距（弧长，mm）：超过该长度的判定区间不填充（硬上限）。
+DEFAULT_STRAIGHT_SPAN_MM = 40.0
+MIN_STRAIGHT_SPAN_MM = 5.0
+MAX_STRAIGHT_SPAN_MM = 200.0
 
 
-def _env_flag(raw):
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+def _explicit_text(explicit):
+    """请求级显式值：非 ``None`` 且非空串时优先于环境变量。"""
+    if explicit is None:
+        return None
+    text = str(explicit).strip()
+    return text or None
 
 
-def straight_probe_count(default=DEFAULT_STRAIGHT_PROBES):
-    """粗测判定的精测站位个数：``GTAPP_STRAIGHT_PROBES``；0/off 关闭，夹在 [0, 200]。"""
-    raw = os.environ.get("GTAPP_STRAIGHT_PROBES")
+def _env_text(name):
+    raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
+        return None
+    return str(raw).strip()
+
+
+def _reader_text(explicit, env_name):
+    """显式参数 > 环境变量；两者都为空时返回 ``None``。"""
+    return _explicit_text(explicit) or _env_text(env_name)
+
+
+def _number(text, default, low, high):
+    """文本 → 有限浮点数并夹在 [low, high]；非法值退回默认。"""
+    if text is None:
+        return float(default)
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return float(default)
+    if not np.isfinite(value):
+        return float(default)
+    return max(float(low), min(float(high), value))
+
+
+def straight_probe_count(default=DEFAULT_STRAIGHT_PROBES, explicit=None):
+    """粗测判定的精测站位个数：``GTAPP_STRAIGHT_PROBES``；0/off 关闭，夹在 [0, 200]。
+
+    ``explicit``（请求级值）优先于环境变量，便于上传接口按次覆盖。
+    """
+    text = _reader_text(explicit, "GTAPP_STRAIGHT_PROBES")
+    if text is None:
         return int(default)
-    text = str(raw).strip().lower()
+    text = text.lower()
     if text in ("off", "false", "no", "none"):
         return 0
     try:
@@ -435,12 +471,12 @@ def straight_probe_count(default=DEFAULT_STRAIGHT_PROBES):
     return max(0, min(MAX_STRAIGHT_PROBES, value))
 
 
-def straight_fill_mode(default=DEFAULT_STRAIGHT_FILL):
+def straight_fill_mode(default=DEFAULT_STRAIGHT_FILL, explicit=None):
     """等截面段填充方式：``GTAPP_STRAIGHT_FILL`` = const|linear|off。"""
-    raw = os.environ.get("GTAPP_STRAIGHT_FILL")
-    if raw is None or not str(raw).strip():
+    text = _reader_text(explicit, "GTAPP_STRAIGHT_FILL")
+    if text is None:
         return str(default)
-    text = str(raw).strip().lower()
+    text = text.lower()
     if text in ("off", "none", "0", "no", "false"):
         return "off"
     if text in ("linear", "lerp", "interp", "interpolate"):
@@ -448,46 +484,107 @@ def straight_fill_mode(default=DEFAULT_STRAIGHT_FILL):
     return "const"
 
 
-def straight_curvature_radius_mm(default=DEFAULT_STRAIGHT_CURVATURE_RADIUS_MM):
+def straight_curvature_radius_mm(default=DEFAULT_STRAIGHT_CURVATURE_RADIUS_MM, explicit=None):
     """等截面段允许的最小中心线曲率半径（mm）：``GTAPP_STRAIGHT_CURV_RADIUS_MM``。"""
-    raw = os.environ.get("GTAPP_STRAIGHT_CURV_RADIUS_MM")
-    if raw is None or not str(raw).strip():
-        return float(default)
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return float(default)
-    if not np.isfinite(value) or value <= 0:
-        return float(default)
-    return max(50.0, min(1.0e6, value))
+    return _number(_reader_text(explicit, "GTAPP_STRAIGHT_CURV_RADIUS_MM"), default,
+                   50.0, 1.0e6)
 
 
-def straight_end_fine_mm(default=DEFAULT_STRAIGHT_END_MM):
+def straight_end_fine_mm(default=DEFAULT_STRAIGHT_END_MM, explicit=None):
     """粗测模式下两端强制逐站实测的长度（mm）：``GTAPP_STRAIGHT_END_MM``。"""
-    raw = os.environ.get("GTAPP_STRAIGHT_END_MM")
-    if raw is None or not str(raw).strip():
-        return float(default)
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return float(default)
-    if not np.isfinite(value) or value < 0:
-        return float(default)
-    return min(50.0, value)
+    return _number(_reader_text(explicit, "GTAPP_STRAIGHT_END_MM"), default, 0.0, 50.0)
 
 
-def straight_tolerances():
-    """等截面段判定阈值（mm）：周长差、壁厚差、轮廓径向差。"""
+def straight_span_mm(default=DEFAULT_STRAIGHT_SPAN_MM, explicit=None):
+    """自动判定站的最大间距（mm）：``GTAPP_STRAIGHT_SPAN_MM``，夹在 [5, 200]。
+
+    这是硬上限：超过该弧长的判定区间即使四项判据都通过也不填充，改为逐站精测，
+    避免在长直段的合成截面上累积外推误差。默认 40 mm。
+    """
+    return _number(_reader_text(explicit, "GTAPP_STRAIGHT_SPAN_MM"), default,
+                   MIN_STRAIGHT_SPAN_MM, MAX_STRAIGHT_SPAN_MM)
+
+
+def straight_tolerances(tolerances=None):
+    """等截面段判定阈值（mm）：周长差、壁厚差、轮廓径向差。
+
+    ``tolerances`` 是请求级覆盖字典，可含 perimeter_mm/perim_tol_mm 等别名；
+    未提供的键仍读 ``GTAPP_STRAIGHT_*`` 环境变量。
+    """
     def _read(env, default):
-        raw = os.environ.get(env)
-        if raw is None or not str(raw).strip():
+        text = _env_text(env)
+        if text is None:
             return float(default)
         try:
-            value = float(raw)
+            value = float(text)
         except (TypeError, ValueError):
             return float(default)
         return value if np.isfinite(value) and value >= 0 else float(default)
 
-    return {"perimeter_mm": _read("GTAPP_STRAIGHT_PERIM_MM", DEFAULT_STRAIGHT_PERIMETER_TOL_MM),
-            "wall_mm": _read("GTAPP_STRAIGHT_WALL_MM", DEFAULT_STRAIGHT_WALL_TOL_MM),
-            "radial_mm": _read("GTAPP_STRAIGHT_RADIAL_MM", DEFAULT_STRAIGHT_RADIAL_TOL_MM)}
+    result = {"perimeter_mm": _read("GTAPP_STRAIGHT_PERIM_MM", DEFAULT_STRAIGHT_PERIMETER_TOL_MM),
+              "wall_mm": _read("GTAPP_STRAIGHT_WALL_MM", DEFAULT_STRAIGHT_WALL_TOL_MM),
+              "radial_mm": _read("GTAPP_STRAIGHT_RADIAL_MM", DEFAULT_STRAIGHT_RADIAL_TOL_MM)}
+    if not isinstance(tolerances, dict):
+        return result
+    aliases = {"perimeter_mm": ("perimeter_mm", "perim_mm", "perim_tol_mm"),
+               "wall_mm": ("wall_mm", "wall_tol_mm"),
+               "radial_mm": ("radial_mm", "radial_tol_mm")}
+    for key, names in aliases.items():
+        for name in names:
+            if name not in tolerances:
+                continue
+            try:
+                value = float(tolerances[name])
+            except (TypeError, ValueError):
+                break
+            if np.isfinite(value) and value >= 0:
+                result[key] = value
+            break
+    return result
+
+
+def straight_options(probes=None, fill=None, end_mm=None, span_mm=None,
+                     curvature_radius_mm=None, tolerances=None):
+    """解析直线段预测量/等截面填充选项：请求值 > 环境变量 > 默认。
+
+    ``probes`` 可为 ``"auto"``/``"on"``（按弧长与 span 自动决定判定站数）或 0..200
+    的整数；0 / ``fill_mode='off'`` 表示特性关闭，测量行为与全量实测逐位一致。
+    返回键固定为：probes（int 或 "auto"）、fill_mode、end_mm、span_mm、
+    curvature_radius_mm、perim_tol_mm、wall_tol_mm、radial_tol_mm。
+    """
+    explicit_probes = _explicit_text(probes)
+    if explicit_probes is None:
+        env_text = _env_text("GTAPP_STRAIGHT_PROBES")
+        if env_text is not None and env_text.lower() in ("auto", "on"):
+            explicit_probes = "auto"
+    if explicit_probes is None:
+        probe_value = straight_probe_count()
+    else:
+        text = explicit_probes.lower()
+        if text in ("auto", "on"):
+            probe_value = "auto"
+        elif text in ("off", "false", "no", "none"):
+            probe_value = 0
+        else:
+            try:
+                number = int(float(text))
+            except (TypeError, ValueError):
+                number = int(DEFAULT_STRAIGHT_PROBES)
+            probe_value = max(0, min(MAX_STRAIGHT_PROBES, number))
+
+    fill_mode = straight_fill_mode() if fill is None else straight_fill_mode(explicit=fill)
+    end_value = (straight_end_fine_mm() if end_mm is None
+                 else straight_end_fine_mm(explicit=end_mm))
+    span_value = (straight_span_mm() if span_mm is None
+                  else straight_span_mm(explicit=span_mm))
+    radius_value = (straight_curvature_radius_mm() if curvature_radius_mm is None
+                    else straight_curvature_radius_mm(explicit=curvature_radius_mm))
+    tol = straight_tolerances(tolerances if isinstance(tolerances, dict) else None)
+    return {"probes": probe_value,
+            "fill_mode": fill_mode,
+            "end_mm": float(end_value),
+            "span_mm": float(span_value),
+            "curvature_radius_mm": float(radius_value),
+            "perim_tol_mm": float(tol["perimeter_mm"]),
+            "wall_tol_mm": float(tol["wall_mm"]),
+            "radial_tol_mm": float(tol["radial_mm"])}

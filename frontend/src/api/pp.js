@@ -7,6 +7,12 @@ export const ppApi = {
   uploadStatus(id) {
     return api.get(`/api/pp/upload-status?id=${encodeURIComponent(id)}`)
   },
+  gpuStatus(probe = true) {
+    return api.get(`/api/pp/gpu-status?probe=${probe ? '1' : '0'}`)
+  },
+  gpuToggle(enabled, probe = true) {
+    return api.post('/api/pp/gpu-toggle', { enabled: Boolean(enabled), probe: Boolean(probe) })
+  },
   clearSession(id) {
     return api.post('/api/pp/clear-session', { session_id: id })
   },
@@ -66,9 +72,6 @@ export const ppApi = {
       confirmed_ids: confirmedIds,
       confirmed_by: confirmedBy,
     })
-  },
-  qaXlsxTemplateUrl() {
-    return '/api/pp/qa/xlsx-template'
   },
   qaDownloadTemplate() {
     return api.get('/api/pp/qa/xlsx-template', { responseType: 'blob' })

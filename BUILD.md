@@ -112,7 +112,7 @@ FreeCAD 默认**不打进包**（会多 2.1 GB）。要支持 pipe 路线，把 
 & '...\python.exe' -m pytest backend\tests\entity -q          # 期望 85 passed / 1 skipped
 cd backend; $env:GTAPP_LICENSE_GATE='0'; & '...\python.exe' run_release.py
 # 另开一个窗口：
-#   GET /api/version                 → 2.0.1.5.1127
+#   GET /api/version                 → 2.0.1.5.1123
 #   POST /api/auth/login {id,password} → 200
 #   GET /api/entity/status           → parts=6 models=5
 #   GET /api/entity/plan             → count=30

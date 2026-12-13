@@ -53,16 +53,52 @@ def _normalise_frame(normal, basis_u, basis_v):
     return n, u, v
 
 
+def station_source_counts(rows) -> dict:
+    """统计截面来源计数（只读，不改变行）：total / measured / fill / extrapolated / repaired。
+
+    ``straight_fill`` 行是等截面段内按两端读数混合出来的合成读数，不属于「实测站」；
+    外推端站同理。c1/模具几何仍按设计使用填充行参与放样，这里只把计数分开记录，
+    避免下游把填充行误当成独立测量读数。
+    """
+    counts = {"total": 0, "measured": 0, "fill": 0, "extrapolated": 0, "repaired": 0}
+    for row in rows or []:
+        counts["total"] += 1
+        row = row or {}
+        status = str(row.get("measurement_status", "measured") or "measured")
+        if status == "repaired":
+            counts["repaired"] += 1
+        if row.get("straight_fill"):
+            counts["fill"] += 1
+            continue
+        if status == "extrapolated":
+            counts["extrapolated"] += 1
+            continue
+        counts["measured"] += 1
+    return counts
+
+
 def load_giant_sections(
-    cache_path: str | Path,
+    cache_path: "str | Path | dict",
     step_mm: float = 2.0,
     half_samples: int = 65,
     smooth_passes: int = 2,
     keep_extrapolated: bool = False,
     keep_all_extrapolated: bool = False,
+    stats: dict | None = None,
 ) -> list[Section]:
-    data = json.loads(Path(cache_path).read_text(encoding="utf-8"))
+    """读测量缓存 → ``Section`` 列表。
+
+    ``cache_path`` 可以是路径，也可以直接给一份已解析的 analysis dict ——
+    后者用于硬模成型套用工艺页 QA 形线：调用方把 QA 覆盖后的 dict 传进来，
+    省掉为了传递几十 MB JSON 而落盘的来回读写。
+    """
+    if isinstance(cache_path, dict):
+        data = cache_path
+    else:
+        data = json.loads(Path(cache_path).read_text(encoding="utf-8"))
     source = data.get("sections_full") or data.get("sections") or []
+    if stats is not None:
+        stats.update(station_source_counts(source))
     if len(source) < 5:
         raise ValueError("Giant 截面数据不足")
     # A repaired cache already contains the processor's chosen rings in order.

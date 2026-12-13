@@ -37,7 +37,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 PREF_FILENAME = "route_prefs.json"
 
@@ -48,6 +48,13 @@ IMPLS = (DEFAULT_IMPL, "c1", "121")
 #: 分型方向的合法取值（``auto`` = 按规则自动算）
 DEFAULT_DIRECTION = "auto"
 DIRECTIONS = (DEFAULT_DIRECTION, "X", "Y", "Z")
+
+#: 成型_外径形腔（外壁实体Demo）分型选项默认值与合法集合
+DEFAULT_SHAPING_MODE = "ab"
+SHAPING_MODES = ("ab", "cd", "none")
+DEFAULT_SHAPING_TOPOLOGY = "four"
+SHAPING_TOPOLOGIES = ("four", "exact")
+DEFAULT_SHAPING_ANGLE = 45.0
 
 #: 手动角度写法：``angle:-27`` / ``angle=-27`` / ``angle_z:-27`` / ``angle:-27°``
 _ANGLE_RE = re.compile(
@@ -112,6 +119,34 @@ def _normalize_impl(value: Any, default: str = DEFAULT_IMPL) -> str:
     return default
 
 
+def _normalize_shaping_mode(value: Any, default: str = DEFAULT_SHAPING_MODE) -> str:
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    return text if text in SHAPING_MODES else default
+
+
+def _normalize_shaping_topology(value: Any, default: str = DEFAULT_SHAPING_TOPOLOGY) -> str:
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    return text if text in SHAPING_TOPOLOGIES else default
+
+
+def _normalize_shaping_angle(value: Any, default: float = DEFAULT_SHAPING_ANGLE) -> float:
+    import math
+
+    if value is None or value == "":
+        return float(default)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(v) or not 0 < abs(v) < 90:
+        return float(default)
+    return float(v)
+
+
 def _normalize_prefs(prefs: Any) -> dict:
     """把任意对象收敛成合法结构（不抛异常）。"""
     if not isinstance(prefs, dict):
@@ -131,7 +166,7 @@ def _normalize_prefs(prefs: Any) -> dict:
                     if not isinstance(key, str) or not key.strip():
                         continue
                     model = model if isinstance(model, dict) else {}
-                    item: dict[str, str] = {}
+                    item: dict[str, Any] = {}
                     if "impl" in model:
                         impl = _normalize_impl(model.get("impl"))
                         if impl != DEFAULT_IMPL:
@@ -140,6 +175,18 @@ def _normalize_prefs(prefs: Any) -> dict:
                         direction = _normalize_direction(model.get("direction"))
                         if direction != DEFAULT_DIRECTION:
                             item["direction"] = direction
+                    if "parting_mode" in model:
+                        pm = _normalize_shaping_mode(model.get("parting_mode"))
+                        if pm != DEFAULT_SHAPING_MODE:
+                            item["parting_mode"] = pm
+                    if "parting_topology" in model:
+                        pt = _normalize_shaping_topology(model.get("parting_topology"))
+                        if pt != DEFAULT_SHAPING_TOPOLOGY:
+                            item["parting_topology"] = pt
+                    if "parting_angle" in model:
+                        pa = _normalize_shaping_angle(model.get("parting_angle"))
+                        if abs(pa - DEFAULT_SHAPING_ANGLE) > 1e-6 or item.get("parting_mode") == "cd":
+                            item["parting_angle"] = pa
                     if item:  # 全默认的条目不留（保持文件干净）
                         models[key.strip()] = item
             part_entry: dict[str, Any] = {"direction": _normalize_direction(entry.get("direction"))}
@@ -207,22 +254,31 @@ def get_part_pref(prefs, part) -> dict:
 
 
 def get_model_pref(prefs, part, key) -> dict:
-    """该「件 + 模型」的显式偏好：``{"impl": "default"|"c1"|"121", "direction": "auto"|"X"|"Y"|"Z"}``。"""
+    """该「件 + 模型」的显式偏好（兼顾旧 impl/direction 与新外径形腔分型参数）。"""
     models = get_part_pref(prefs, part)["models"]
     entry = models.get(str(key)) if key is not None else None
     entry = entry if isinstance(entry, dict) else {}
     return {
         "impl": _normalize_impl(entry.get("impl")),
         "direction": _normalize_direction(entry.get("direction")),
+        "parting_mode": _normalize_shaping_mode(entry.get("parting_mode")),
+        "parting_topology": _normalize_shaping_topology(entry.get("parting_topology")),
+        "parting_angle": _normalize_shaping_angle(entry.get("parting_angle")),
     }
 
 
-def set_model_pref(prefs, part, key, *, impl=None, direction=None) -> dict:
-    """写入该「件 + 模型」的偏好，返回**新的**偏好 dict（不落盘，调用方决定 save）。
-
-    ``impl`` / ``direction`` 传 ``None`` 表示该项不变；非法值按默认处理。
-    ``impl=default`` 且 ``direction=auto`` 时删除该条目。
-    """
+def set_model_pref(
+    prefs,
+    part,
+    key,
+    *,
+    impl=None,
+    direction=None,
+    parting_mode=None,
+    parting_topology=None,
+    parting_angle=None,
+) -> dict:
+    """写入该「件 + 模型」的偏好，返回**新的**偏好 dict（不落盘，调用方决定 save）。"""
     data = _normalize_prefs(prefs)
     part = str(part).strip() if part is not None else ""
     key = str(key).strip() if key is not None else ""
@@ -246,6 +302,24 @@ def set_model_pref(prefs, part, key, *, impl=None, direction=None) -> dict:
             item.pop("direction", None)
         else:
             item["direction"] = normalized
+    if parting_mode is not None:
+        normalized = _normalize_shaping_mode(parting_mode)
+        if normalized == DEFAULT_SHAPING_MODE:
+            item.pop("parting_mode", None)
+        else:
+            item["parting_mode"] = normalized
+    if parting_topology is not None:
+        normalized = _normalize_shaping_topology(parting_topology)
+        if normalized == DEFAULT_SHAPING_TOPOLOGY:
+            item.pop("parting_topology", None)
+        else:
+            item["parting_topology"] = normalized
+    if parting_angle is not None:
+        normalized = _normalize_shaping_angle(parting_angle)
+        if abs(normalized - DEFAULT_SHAPING_ANGLE) <= 1e-6 and item.get("parting_mode") != "cd":
+            item.pop("parting_angle", None)
+        else:
+            item["parting_angle"] = normalized
 
     if item:
         models[key] = item
@@ -280,12 +354,28 @@ def resolve_direction(prefs, part, key) -> str:
     return get_part_pref(prefs, part)["direction"]
 
 
+def resolve_shaping_pref(prefs, part, key="成型_外径形腔") -> dict[str, Any]:
+    """解析外径形腔的新方法分型配置（默认 ab + four + 45° + aligned）。"""
+    model = get_model_pref(prefs, part, key)
+    return {
+        "parting_mode": model["parting_mode"],
+        "parting_topology": model["parting_topology"],
+        "parting_angle": model["parting_angle"],
+        "coordinates": "aligned",
+    }
+
+
 __all__ = [
     "PREF_FILENAME",
     "DEFAULT_IMPL",
     "IMPLS",
     "DEFAULT_DIRECTION",
     "DIRECTIONS",
+    "DEFAULT_SHAPING_MODE",
+    "SHAPING_MODES",
+    "DEFAULT_SHAPING_TOPOLOGY",
+    "SHAPING_TOPOLOGIES",
+    "DEFAULT_SHAPING_ANGLE",
     "VERSION",
     "prefs_path",
     "load_prefs",
@@ -295,4 +385,5 @@ __all__ = [
     "set_model_pref",
     "resolve_impl",
     "resolve_direction",
+    "resolve_shaping_pref",
 ]

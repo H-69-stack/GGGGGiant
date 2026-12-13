@@ -1,12 +1,46 @@
 <template>
   <div class="rfm-shell">
     <el-alert
-      v-if="!rfmStore.hasSession"
-      title="请先在「加载数据」页面选择并加载工艺设计"
+      v-if="!canOperate"
+      :title="props.operation === 'shaping'
+        ? '请先在「加载数据」页面加载工艺设计，或直接在下方上传 .stp / .step 原始管件模型'
+        : '请先在「加载数据」页面选择并加载工艺设计'"
       type="warning"
       :closable="false"
       style="margin-bottom: 12px"
     />
+
+    <!-- Shaping direct STEP upload card (always accessible so user can upload/override STEP) -->
+    <el-card v-if="props.operation === 'shaping'" class="section-card">
+      <template #header>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <span>源 STEP 模型（外壁型腔 &amp; 芯轴成型专用）</span>
+          <el-tag type="success" size="small">统一对齐坐标：小径端原点 O · 大径端 +X · 对称面 xOy</el-tag>
+        </div>
+      </template>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <el-upload
+          :show-file-list="false"
+          :auto-upload="false"
+          accept=".stp,.step"
+          :disabled="shapingUploading || generating"
+          :on-change="onShapingStepPick"
+        >
+          <el-button type="primary" plain size="small" :loading="shapingUploading">
+            {{ shapingUploadName || rfmStore.hasSession ? '上传 / 覆盖源 STEP' : '选择 .stp / .step 文件' }}
+          </el-button>
+        </el-upload>
+        <el-tag v-if="shapingUploadName" type="success" size="small">
+          已上传覆盖：{{ shapingUploadName }}
+        </el-tag>
+        <el-tag v-else-if="rfmStore.hasSession && designSourceName" type="info" size="small">
+          当前关联源文件：{{ designSourceName }}
+        </el-tag>
+        <span class="entity-route-hint">
+          直接基于原始 STEP 管件外壁提取与分型重建；若当前设计原件为 STL 或无源文件，请直接点击上传 .stp/.step。
+        </span>
+      </div>
+    </el-card>
 
     <!-- Data summary -->
     <el-card v-if="rfmStore.hasSession" class="section-card">
@@ -36,7 +70,7 @@
 
     <!-- Operation config (slot) -->
     <el-card
-      v-if="rfmStore.hasSession"
+      v-if="canOperate"
       class="section-card"
       v-loading="generating"
       :element-loading-text="generatingStage"
@@ -44,40 +78,28 @@
     >
       <template #header><span>操作参数</span></template>
       <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
-      <div class="entity-route-row">
+      <div v-if="props.operation === 'flattening' || props.operation === 'bending'" class="entity-route-row">
+        <span class="entity-route-label">4 面实体输出</span>
+        <el-tag type="success" size="small">原生光滑 4 面（双弧 xOy 两侧镜像分型）</el-tag>
+        <span class="entity-route-hint">已预处理至标准坐标系（小径端原点、大径端 +X、关于 xOy 面对称），直接输出 4 面闭合实体。</span>
+      </div>
+      <div v-else-if="props.operation === 'shaping'" class="entity-route-row">
+        <span class="entity-route-label">成型算法</span>
+        <el-tag type="success" size="small">外壁实体分型 + 3 面整面芯轴（对齐坐标）</el-tag>
+        <span class="entity-route-hint">一次同步输出外径型腔实体与 3 面周期连续侧壁芯轴，共享对齐坐标系并执行拓扑与体积自检。</span>
+      </div>
+      <div v-else class="entity-route-row">
         <span class="entity-route-label">实体化路线</span>
-        <el-select v-model="entityRoute" size="small" style="width: 230px">
+        <el-select v-model="entityRoute" size="small" style="width: 230px" @change="onRouteChange">
           <el-option v-for="opt in routeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
         <span class="entity-route-hint">{{ routeHint }}</span>
-        <el-button
-          v-if="props.operation === 'shaping' && entityRoute === '121'"
-          size="small"
-          text
-          @click="remeasureV1"
-        >重新测量 v1</el-button>
-      </div>
-      <div v-if="v1Task && v1Task.status !== 'cached'" class="v1-status">
-        <el-progress
-          :percentage="v1Task.progress || 0"
-          :stroke-width="6"
-          :status="v1Task.status === 'error' ? 'exception' : undefined"
-          style="width: 220px"
-        />
-        <span class="v1-status-text">{{ v1Task.message || '准备 v1 口径…' }}</span>
-        <el-button
-          v-if="v1Task.status === 'running'"
-          size="small"
-          text
-          type="danger"
-          @click="cancelV1"
-        >取消</el-button>
       </div>
       <slot :config="config" />
       <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
         <el-button type="primary" @click="handleGenerate" :loading="generating">
-          {{ props.operation === 'belling' ? '生成芯轴与型腔' : '生成模型' }}
+          {{ props.operation === 'belling' ? '生成芯轴与型腔' : props.operation === 'shaping' ? '生成外径型腔与芯轴' : '生成模型' }}
         </el-button>
         <el-button v-if="sessionReady" @click="regenerate" :loading="generating">
           重新生成
@@ -87,7 +109,7 @@
 
     <!-- Result -->
     <el-card v-if="sessionReady" class="section-card">
-      <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span></span></template>
+      <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span><span v-if="sourcePart"> · 源件 {{ sourcePart }}</span></span></template>
       <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
       <el-alert
         v-if="entityInfo && entityInfo.applied"
@@ -105,23 +127,85 @@
         :title="`实体化未生效（保留原模型）：${entityInfo.error}`"
       />
       <p v-if="resultInfo.mold_info && (props.operation !== 'belling' || activePreviewTab === 'mold')">模体 XYZ：{{ resultInfo.mold_info.size_xyz_mm.map(v => v.toFixed(1)).join(' × ') }} mm；最小单侧余量：{{ resultInfo.mold_info.minimum_margin_mm.toFixed(2) }} mm。</p>
-      <p v-if="resultInfo.section_summary">截面来源：{{ resultInfo.section_summary.source }}；原始站位：{{ resultInfo.section_summary.stations }} 个。</p>
+      <p v-if="resultInfo.section_summary">
+        截面/模型来源：{{ resultInfo.section_summary.source }}
+        <template v-if="resultInfo.section_summary.stations">；原始站位：{{ resultInfo.section_summary.stations }} 个</template>
+        <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(2) }}</template>
+        <template v-if="resultInfo.section_summary.press_axis">；压板方向：{{ String(resultInfo.section_summary.press_axis).toUpperCase() }}</template>
+        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template>。
+      </p>
       <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
       <p v-if="resultInfo.quality">曲面自检：侧面接缝最大 {{ resultInfo.quality.max_lateral_seam_deg.toFixed(2) }}°、最小面面积 {{ resultInfo.quality.min_face_area_mm2.toFixed(2) }} mm²（{{ resultInfo.quality.status === 'ok' ? '通过' : '有提示' }}）。</p>
+      <el-descriptions v-if="shapingMeasureRows.length" :column="2" border size="small" style="margin-bottom:12px">
+        <el-descriptions-item v-for="m in shapingMeasureRows" :key="m.label" :label="m.label">{{ m.value }}</el-descriptions-item>
+      </el-descriptions>
       <el-descriptions v-if="props.operation !== 'belling'" :column="2" border size="small" style="margin-bottom:12px">
         <el-descriptions-item label="顶点数">{{ resultInfo.vertices?.toLocaleString() }}</el-descriptions-item>
         <el-descriptions-item label="面数">{{ resultInfo.faces?.toLocaleString() }}</el-descriptions-item>
       </el-descriptions>
 
       <!-- 3D Preview — operations with paired models use two viewers -->
-      <div v-if="resultInfo.model_kind === 'mold' && props.operation !== 'belling'" class="viewer-wrap">
+      <div v-if="resultInfo.model_kind === 'mold' && props.operation !== 'belling' && props.operation !== 'shaping'" class="viewer-wrap">
         <el-switch v-model="cutaway" active-text="剖开查看内部（仅影响预览）" />
         <StlViewer :key="previewKey" :url="previewUrl" :cutaway="cutaway" height="440" />
       </div>
       <div v-else-if="props.operation === 'shaping'">
-        <div class="viewer-wrap">
-          <StlViewer v-if="sessionReady" ref="outerViewerRef" :key="outerPreviewKey" :url="outerPreviewUrl" height="380" />
-        </div>
+        <el-tabs v-model="activePreviewTab" style="margin-top:8px">
+          <el-tab-pane v-if="resultInfo.model_kind === 'mold'" label="外部反切模具" name="mold">
+            <div class="viewer-wrap">
+              <el-switch v-model="cutaway" active-text="剖开查看内部（仅影响预览）" />
+              <StlViewer v-if="activePreviewTab === 'mold'" :key="previewKey" :url="previewUrl" :cutaway="cutaway" height="440" />
+            </div>
+          </el-tab-pane>
+          <el-tab-pane v-else label="外径型腔" name="outer">
+            <div class="viewer-wrap">
+              <OuterEnvelopeViewer
+                v-if="sessionReady && envelopePreviewData && activePreviewTab === 'outer'"
+                :preview-data="envelopePreviewData"
+                height="440"
+              />
+              <StlViewer
+                v-else-if="sessionReady && activePreviewTab === 'outer'"
+                ref="outerViewerRef"
+                :key="outerPreviewKey"
+                :url="outerPreviewUrl"
+                height="380"
+              />
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="成型芯轴" name="mandrel">
+            <template v-if="hasMandrel">
+              <el-alert
+                v-if="entityMandrelInfo?.applied"
+                type="success"
+                :closable="false"
+                style="margin-bottom:10px"
+                :title="`成型芯轴已生成：${entityMandrelInfo.faces} 面 / ${entityMandrelInfo.side_faces || 1} 张周期连续侧壁 / 体积 ${fmtVolume(entityMandrelInfo.volume_after)} mm³`"
+                :description="shapingMandrelDetail"
+              />
+              <div class="viewer-wrap">
+                <OuterEnvelopeViewer
+                  v-if="sessionReady && mandrelPreviewData && activePreviewTab === 'mandrel'"
+                  :preview-data="mandrelPreviewData"
+                  height="440"
+                />
+                <StlViewer
+                  v-else-if="sessionReady && activePreviewTab === 'mandrel'"
+                  :key="mandrelPreviewKey"
+                  :url="mandrelPreviewUrl"
+                  color="#e79b35"
+                  height="440"
+                />
+              </div>
+            </template>
+            <el-alert
+              v-else
+              type="warning"
+              :closable="false"
+              :title="shapingMandrelError || '未能从源 STEP 提取贯通内腔，未生成成型芯轴'"
+            />
+          </el-tab-pane>
+        </el-tabs>
       </div>
       <div v-else-if="props.operation === 'belling'">
         <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">芯轴：型线区间 0～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
@@ -156,7 +240,11 @@
       <div v-if="!configChanged" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
         <el-button type="warning" @click="handleDownload">{{ primaryDownloadText }}</el-button>
-        <el-button v-if="hasMandrel && resultInfo.model_kind === 'mold'" type="warning" @click="handleDownloadMandrel">下载扩口芯轴STEP</el-button>
+        <el-button
+          v-if="hasMandrel && (resultInfo.model_kind === 'mold' || props.operation === 'shaping')"
+          type="warning"
+          @click="handleDownloadMandrel"
+        >{{ props.operation === 'shaping' ? '下载成型芯轴STEP' : '下载扩口芯轴STEP' }}</el-button>
         <el-button v-if="hasCavityModel" type="info" @click="handleDownloadCavity">下载扩口腔体STEP</el-button>
       </div>
     </el-card>
@@ -169,6 +257,7 @@ import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
 import StlViewer from '@/components/StlViewer.vue'
+import OuterEnvelopeViewer from '@/components/rfm/OuterEnvelopeViewer.vue'
 import MoldOutputOptions from '@/components/rfm/MoldOutputOptions.vue'
 import { saveBlob } from '@/utils/download'
 
@@ -203,14 +292,25 @@ const rfmSessionId = ref('')
 const viewerRef = ref(null)
 const outerViewerRef = ref(null)
 const cavityViewerRef = ref(null)
-const config = reactive({ mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
+const config = reactive(
+  props.operation === 'shaping'
+    ? {
+      mold_enabled: false,
+      mold_auto_size: true,
+      mold_margin: 15,
+      parting_mode: 'ab',
+      parting_topology: 'four',
+      parting_angle: 45.0,
+    }
+    : { mold_enabled: false, mold_auto_size: true, mold_margin: 15 }
+)
 const v1Task = ref(null)
 let v1Timer = null
 const cutaway = ref(true)
 const generatedConfig = ref('')
 const routeOptions = computed(() => (props.operation === 'shaping'
   ? [
-    { value: 'c1', label: 'c1 外推（默认）' },
+    { value: 'c1', label: 'c1 外推（c1 口径）' },
     { value: '121', label: '121 保形（v1 口径）' },
     { value: 'pipe', label: 'pipe 重蒙皮' },
   ]
@@ -220,14 +320,62 @@ const routeOptions = computed(() => (props.operation === 'shaping'
     { value: '121', label: '121 保形（当前口径）' },
   ]))
 const routeHint = computed(() => (props.operation === 'shaping'
-  ? '121 = v1 测量口径 + 121 保形：有 v1 缓存直接复用，没有会后台测量（显示进度，可取消）。'
+  ? 'c1 = c1 测量口径 + C1 外推；121 = v1 测量口径 + 121 保形。与流水线同一条路线；缺缓存时后台测量（显示进度，可取消）。'
   : 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'))
-const defaultEntityRoute = () => (props.operation === 'shaping' ? 'c1' : 'pipe')
+const defaultEntityRoute = () => (props.operation === 'shaping' ? 'outer_envelope' : 'pipe')
 const entityRoute = ref(defaultEntityRoute())
 const generatedRoute = ref(defaultEntityRoute())
+const sourcePart = ref('')
+const userPickedRoute = ref(false)
 const entityInfo = ref(null)
 const entityMandrelInfo = ref(null)
 const entityCavityInfo = ref(null)
+const shapingUploading = ref(false)
+const shapingUploadId = ref('')
+const shapingUploadName = ref('')
+const shapingSessionId = ref('')
+const envelopePreviewData = ref(null)
+const mandrelPreviewData = ref(null)
+const shapingMandrelError = ref('')
+const canOperate = computed(() => rfmStore.hasSession || (props.operation === 'shaping' && Boolean(shapingUploadId.value)))
+const designSourceName = computed(() => rfmStore.designRecord?.source_file_name || rfmStore.designRecord?.display_name || '')
+const shapingMandrelDetail = computed(() => {
+  const m = entityMandrelInfo.value
+  if (!m) return ''
+  const bits = []
+  if (m.direction) bits.push(m.direction)
+  if (m.fit_max_mm !== null && m.fit_max_mm !== undefined) {
+    bits.push(`截面抽样最大偏差 ${Number(m.fit_max_mm).toFixed(4)} mm`)
+  }
+  if (m.fit_sample_count) bits.push(`核对测点 ${m.fit_sample_count}`)
+  if (Array.isArray(m.cap_types) && m.cap_types.includes('ruled')) bits.push('沿非平面内缘封口')
+  return bits.join('　')
+})
+const shapingMeasureRows = computed(() => {
+  if (props.operation !== 'shaping' || !entityInfo.value) return []
+  const pm = entityInfo.value.parting_measurements || {}
+  const rows = []
+  if (pm.surface_deviation_mm !== undefined) {
+    rows.push({ label: '拟合外壁最大径向偏差', value: `${Number(pm.surface_deviation_mm).toFixed(4)} mm` })
+  }
+  if (pm.seam_deviation_mm !== undefined) {
+    rows.push({ label: '分型边最大偏差', value: `${Number(pm.seam_deviation_mm).toFixed(4)} mm` })
+  }
+  if (pm.cap_deviation_mm !== undefined) {
+    rows.push({ label: '端盖平面偏差', value: `${Number(pm.cap_deviation_mm).toFixed(5)} mm` })
+  }
+  if (pm.parting_mirror_sample_max_mm !== undefined) {
+    rows.push({ label: 'xOy 镜像对称误差', value: `${Number(pm.parting_mirror_sample_max_mm).toFixed(5)} mm` })
+  }
+  const cuts = entityInfo.value.trim_cuts || []
+  if (cuts.length) {
+    rows.push({
+      label: '非平面管口切平',
+      value: cuts.map((c) => `${c.axis}=${Number(c.plane_mm).toFixed(2)}mm (去${Number(c.max_removed_mm).toFixed(2)}mm)`).join('；'),
+    })
+  }
+  return rows
+})
 const configChanged = computed(() => generatedConfig.value !== JSON.stringify(config)
   || generatedRoute.value !== entityRoute.value)
 
@@ -239,6 +387,8 @@ function fmtVolume(value) {
 function entityDetail(info) {
   if (!info) return ''
   const bits = []
+  if (info.caliber) bits.push(`口径 ${info.caliber}`)
+  if (info.source_part) bits.push(`源件 ${info.source_part}`)
   if (info.direction) bits.push(`分型方向 ${Array.isArray(info.direction) ? info.direction.map(v => Number(v).toFixed(2)).join(', ') : info.direction}`)
   if (info.sections_used) bits.push(`参与重建 ${info.sections_used}/${info.sections_total ?? '?'} 个截面`)
   if (info.fallback) bits.push(`回退原因：${info.fallback}`)
@@ -259,31 +409,53 @@ watch(
   () => {
     if (!rfmStore.hasSession) return
     sessionReady.value = false
+    userPickedRoute.value = false
+    sourcePart.value = ''
+    shapingUploadId.value = ''
+    shapingUploadName.value = ''
+    shapingSessionId.value = ''
+    envelopePreviewData.value = null
+    mandrelPreviewData.value = null
+    shapingMandrelError.value = ''
     entityRoute.value = defaultEntityRoute()
     generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
     for (const key of Object.keys(config)) delete config[key]
     Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
-    if (props.operation === 'belling') {
+    if (props.operation === 'shaping') {
+      config.parting_mode = 'ab'
+      config.parting_topology = 'four'
+      config.parting_angle = 45.0
+    } else if (props.operation === 'belling') {
       config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
+      config.match_cavity_length = true
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
       config.wall_thickness_source = rfmStore.T3 > 0 ? 'constant' : 'data'
     } else if (props.operation === 'flattening') {
-      config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
+      const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
+      config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)
       config.flattening_allowance = 0
       config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : undefined
-      config.transition_length = 150.0
+      config.transition_length = Math.min(150.0, Math.max(0, maxLen - config.flattening_length))
       config.num_sections = 200
+      config.flattening_ratio = 1.0
+      config.press_axis = 'y'
+      config.canonical_align = true
     } else if (props.operation === 'bending') {
+      const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
+      config.bend_percent = 100
       config.num_sections = 152
       config.flattening_executed = false
-      config.flattening_length = rfmStore.L1 > 0 ? rfmStore.L1 : 200
-      config.transition_length = 150
+      config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)
+      config.transition_length = Math.min(150.0, Math.max(0, maxLen - config.flattening_length))
       config.flattening_allowance = 0
+      config.flattening_ratio = 1.0
+      config.press_axis = 'y'
+      config.canonical_align = true
       const previous = rfmStore.processConfigs.flattening
       if (previous) {
-        for (const key of ['ellipse_x', 'ellipse_y', 'flattening_length', 'transition_length', 'flattening_allowance', 'total_length', 'num_sections']) {
+        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'total_length', 'num_sections']) {
           if (previous[key] !== undefined) config[key] = previous[key]
         }
         config.flattening_executed = true
@@ -301,13 +473,14 @@ function stopV1Polling() {
   }
 }
 
-function pollV1(taskId) {
+function pollCaliber(taskId, route) {
+  const isV1 = route === '121'
   return new Promise((resolve, reject) => {
     const started = Date.now()
     stopV1Polling()
     v1Timer = setInterval(async () => {
       try {
-        const res = await rfmApi.v1Status(taskId)
+        const res = isV1 ? await rfmApi.v1Status(taskId) : await rfmApi.c1Status(taskId)
         const task = res.data || {}
         v1Task.value = { ...v1Task.value, ...task }
         if (task.status === 'done') {
@@ -315,13 +488,13 @@ function pollV1(taskId) {
           resolve(task)
         } else if (task.status === 'error') {
           stopV1Polling()
-          reject(new Error(task.message || task.error || 'v1 测量失败'))
+          reject(new Error(task.message || task.error || '测量失败'))
         } else if (task.status === 'cancelled') {
           stopV1Polling()
-          reject(new Error('已取消 v1 测量'))
+          reject(new Error('已取消测量'))
         } else if (Date.now() - started > 2 * 3600 * 1000) {
           stopV1Polling()
-          reject(new Error('v1 测量超时'))
+          reject(new Error('测量超时'))
         }
       } catch (e) {
         stopV1Polling()
@@ -331,27 +504,29 @@ function pollV1(taskId) {
   })
 }
 
-async function ensureV1(sid, force = false) {
-  if (props.operation !== 'shaping' || entityRoute.value !== '121') return
+async function ensureCaliber(sid, route, force = false) {
+  if (props.operation !== 'shaping' || (route !== '121' && route !== 'c1')) return
+  const isV1 = route === '121'
+  const label = isV1 ? 'v1' : 'c1'
   stopV1Polling()
   v1Task.value = null
-  generatingStage.value = '正在检查 v1 测量缓存…'
-  const res = await rfmApi.prepareV1(sid, force)
+  generatingStage.value = `正在检查 ${label} 测量缓存…`
+  const res = isV1 ? await rfmApi.prepareV1(sid, force) : await rfmApi.prepareC1(sid, force)
   const task = res.data || {}
   v1Task.value = task
   if (task.status === 'cached') {
-    ElMessage.info('已复用该件的 v1 测量缓存')
+    ElMessage.info(`已复用该件的 ${label} 测量缓存`)
     return
   }
   if (task.status !== 'running' && task.status !== 'cancelling') {
-    throw new Error(task.message || 'v1 测量启动失败')
+    throw new Error(task.message || `${label} 测量启动失败`)
   }
   // 测量期间放开 loading 遮罩，进度条和「取消」才点得到。
   generating.value = false
-  generatingStage.value = '正在测量 v1 口径…'
+  generatingStage.value = `正在测量 ${label} 口径…`
   try {
-    await pollV1(task.task_id)
-    ElMessage.success('v1 口径已就绪，继续生成 121 实体')
+    await pollCaliber(task.task_id, route)
+    ElMessage.success(`${label} 口径已就绪，继续生成实体`)
   } finally {
     generating.value = true
   }
@@ -360,41 +535,78 @@ async function ensureV1(sid, force = false) {
 async function cancelV1() {
   const task = v1Task.value
   if (!task?.task_id) return
+  const isV1 = (task.end_treatment || 'v1') === 'v1'
   try {
-    await rfmApi.v1Cancel(task.task_id)
-    v1Task.value = { ...task, status: 'cancelling', message: '正在取消 v1 测量…' }
+    if (isV1) await rfmApi.v1Cancel(task.task_id)
+    else await rfmApi.c1Cancel(task.task_id)
+    v1Task.value = { ...task, status: 'cancelling', message: '正在取消测量…' }
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '取消失败')
   }
 }
 
-async function remeasureV1() {
+async function remeasureCaliber() {
   const sid = rfmSessionId.value
   if (!sid) {
-    ElMessage.warning('请先生成一次模型，再重新测量 v1 口径')
+    ElMessage.warning('请先生成一次模型，再重新测量口径')
     return
   }
-  if (entityRoute.value !== '121') {
-    ElMessage.warning('请先把实体化路线切到 121')
+  const route = entityRoute.value
+  if (route !== '121' && route !== 'c1') {
+    ElMessage.warning('请先把实体化路线切到 c1 或 121')
     return
   }
+  const label = route === '121' ? 'v1' : 'c1'
   try {
     generating.value = false
-    await ensureV1(sid, true)
-    ElMessage.success('v1 口径已更新，请点击「生成模型」')
+    await ensureCaliber(sid, route, true)
+    ElMessage.success(`${label} 口径已更新，请点击「生成模型」`)
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || e.message || 'v1 测量失败')
+    ElMessage.error(e.response?.data?.message || e.message || `${label} 测量失败`)
   } finally {
     generating.value = false
     generatingStage.value = '正在生成模型，请稍候…'
   }
 }
 
+function onRouteChange() {
+  userPickedRoute.value = true
+  v1Task.value = null
+  stopV1Polling()
+}
+
 onBeforeUnmount(stopV1Polling)
 
+async function onShapingStepPick(uploadFile) {
+  const raw = uploadFile?.raw
+  if (!raw) return
+  shapingUploading.value = true
+  try {
+    const res = await rfmApi.uploadShapingStep(raw, '')
+    if (!res.data?.success) throw new Error(res.data?.message || '上传失败')
+    shapingUploadId.value = res.data.upload_id
+    shapingUploadName.value = res.data.source_step_name || raw.name
+    shapingSessionId.value = res.data.session_id
+    if (!config.parting_mode) {
+      config.parting_mode = 'ab'
+      config.parting_topology = 'four'
+      config.parting_angle = 45.0
+    }
+    sessionReady.value = false
+    envelopePreviewData.value = null
+    mandrelPreviewData.value = null
+    shapingMandrelError.value = ''
+    ElMessage.success(`已就绪源 STEP：${shapingUploadName.value}`)
+  } catch (e) {
+    ElMessage.error(e.response?.data?.message || e.message || 'STEP 上传校验失败')
+  } finally {
+    shapingUploading.value = false
+  }
+}
+
 async function handleGenerate() {
-  if (!rfmStore.hasSession) {
-    ElMessage.warning('请先加载数据')
+  if (!canOperate.value) {
+    ElMessage.warning(props.operation === 'shaping' ? '请先加载数据或上传 STEP 文件' : '请先加载数据')
     return
   }
   generating.value = true
@@ -407,29 +619,56 @@ async function handleGenerate() {
   entityInfo.value = null
   entityMandrelInfo.value = null
   entityCavityInfo.value = null
+  envelopePreviewData.value = null
+  mandrelPreviewData.value = null
+  shapingMandrelError.value = ''
   try {
-    const designId = rfmStore.designRecord?.id
-    const initRes = await rfmApi.initFromDesign(designId, props.operation)
-    if (!initRes.data.success) {
-      ElMessage.error(initRes.data.message || '初始化失败')
-      return
+    let sid = ''
+    let baseConfig = {}
+    if (rfmStore.hasSession) {
+      const designId = rfmStore.designRecord?.id
+      const initRes = await rfmApi.initFromDesign(designId, props.operation)
+      if (!initRes.data.success) {
+        ElMessage.error(initRes.data.message || '初始化失败')
+        return
+      }
+      sid = initRes.data.session_id
+      baseConfig = initRes.data.config || {}
+      sourcePart.value = initRes.data.source_part || ''
+      if (!userPickedRoute.value && initRes.data.default_entity_route) {
+        entityRoute.value = initRes.data.default_entity_route
+      }
+      analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
+    } else {
+      sid = shapingSessionId.value
+      sourcePart.value = shapingUploadName.value
     }
-    const sid = initRes.data.session_id
-    analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
+
     generatingStage.value = '正在应用操作参数…'
-    const effectiveConfig = { ...initRes.data.config, ...config }
-    if (!effectiveConfig.total_length) effectiveConfig.total_length = initRes.data.config.total_length
+    const effectiveConfig = { ...baseConfig, ...config }
+    if (!effectiveConfig.total_length && baseConfig.total_length) {
+      effectiveConfig.total_length = baseConfig.total_length
+    }
     const processRes = await rfmApi.process(sid, effectiveConfig)
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
 
-    await ensureV1(sid)
-    generatingStage.value = '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
-    const genRes = await rfmApi.generate(sid, { entity_route: entityRoute.value })
+    if (props.operation !== 'shaping') {
+      await ensureCaliber(sid, entityRoute.value)
+    }
+    generatingStage.value = props.operation === 'shaping'
+      ? '正在提取外壁分型实体并生成 3 面整面芯轴…'
+      : '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
+    const genPayload = { entity_route: entityRoute.value }
+    if (props.operation === 'shaping' && shapingUploadId.value) {
+      genPayload.shaping_upload_id = shapingUploadId.value
+    }
+    const genRes = await rfmApi.generate(sid, genPayload)
     if (!genRes.data.success) {
       ElMessage.error(genRes.data.message || '生成失败')
       return
     }
     entityInfo.value = genRes.data.entity || null
+    envelopePreviewData.value = genRes.data.envelope_preview || null
 
     resultInfo.value = {
       vertices: genRes.data.vertices,
@@ -475,10 +714,18 @@ async function handleGenerate() {
     } else if (genRes.data.model_kind === 'mold') {
       // Primary mold preview was set above.
     } else if (props.operation === 'shaping') {
-      activePreviewTab.value = 'outer'
+      hasMandrel.value = Boolean(genRes.data.has_mandrel)
+      entityMandrelInfo.value = genRes.data.mandrel_entity || null
+      mandrelPreviewData.value = genRes.data.mandrel_preview || null
+      shapingMandrelError.value = genRes.data.mandrel_error || ''
       const outerCacheKey = Date.now()
       outerPreviewUrl.value = rfmApi.previewUrl(sid, outerCacheKey)
       outerPreviewKey.value++
+      if (hasMandrel.value) {
+        mandrelPreviewUrl.value = rfmApi.previewMandrelUrl(sid, outerCacheKey)
+        mandrelPreviewKey.value++
+      }
+      activePreviewTab.value = 'outer'
       sessionReady.value = true
       rfmSessionId.value = sid
     } else {
@@ -487,12 +734,36 @@ async function handleGenerate() {
       rfmSessionId.value = sid
     }
 
+    if (props.operation === 'shaping' && genRes.data.model_kind === 'mold') {
+      hasMandrel.value = Boolean(genRes.data.has_mandrel)
+      entityMandrelInfo.value = genRes.data.mandrel_entity || null
+      mandrelPreviewData.value = genRes.data.mandrel_preview || null
+      shapingMandrelError.value = genRes.data.mandrel_error || ''
+      if (hasMandrel.value) {
+        mandrelPreviewUrl.value = rfmApi.previewMandrelUrl(sid, Date.now())
+        mandrelPreviewKey.value++
+      }
+      activePreviewTab.value = 'mold'
+    }
+
     sessionReady.value = true
-    rfmStore.rememberProcessConfig(props.operation, effectiveConfig)
+    if (rfmStore.hasSession) {
+      rfmStore.rememberProcessConfig(props.operation, effectiveConfig)
+    }
     generatedConfig.value = JSON.stringify(config)
     generatedRoute.value = entityRoute.value
     emit('generated')
-    ElMessage.success(props.operation === 'belling' ? '扩口芯轴与型腔已生成' : genRes.data.model_kind === 'mold' ? '反切模具生成成功' : '模型生成成功')
+    ElMessage.success(
+      props.operation === 'belling'
+        ? '扩口芯轴与型腔已生成'
+        : props.operation === 'shaping'
+          ? (hasMandrel.value
+            ? (genRes.data.model_kind === 'mold' ? '反切模具与成型芯轴已生成' : '外径型腔与成型芯轴已生成')
+            : '外径型腔已生成（芯轴未生成，请查看芯轴页提示）')
+          : genRes.data.model_kind === 'mold'
+            ? '反切模具生成成功'
+            : '模型生成成功',
+    )
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '生成失败')
   } finally {
@@ -555,7 +826,8 @@ async function handleDownloadMandrel() {
   if (!rfmSessionId.value) return
   try {
     const res = await rfmApi.downloadMandrel(rfmSessionId.value)
-    saveBlob(res.data, serverFileName(res, preferredName(entityMandrelInfo.value, '扩口芯轴.step')))
+    const fallback = props.operation === 'shaping' ? '成型芯轴.step' : '扩口芯轴.step'
+    saveBlob(res.data, serverFileName(res, preferredName(entityMandrelInfo.value, fallback)))
     ElMessage.success('下载成功')
   } catch { ElMessage.error('芯轴下载失败，请重新生成') }
 }

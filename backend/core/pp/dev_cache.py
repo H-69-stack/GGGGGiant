@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from config import BASE_DIR, DATA_DIR
 from core.common.build_info import is_release
+from core.common.env import env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ FIXTURE_DIR = os.path.abspath(os.path.join(BASE_DIR, "tests", "fixtures", "stp")
 def is_dev_tools_enabled() -> bool:
     if is_release():
         return False
-    return os.environ.get("GTAPP_DEV_TOOLS", "0") == "1"
+    return env_bool("GTAPP_DEV_TOOLS", False)
 
 
 def file_fingerprint(path: str) -> dict:

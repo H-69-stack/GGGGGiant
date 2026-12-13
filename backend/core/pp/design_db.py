@@ -14,12 +14,30 @@ import json
 import sqlite3
 import pickle
 import logging
+import threading
 import traceback
 from typing import Any, Optional
 
 from config import PP_DESIGN_DB as DEFAULT_DB_PATH
 
 logger = logging.getLogger(__name__)
+
+# init_database() used to re-run table creation / column migration on every
+# call.  Remember the paths whose schema was already ensured so repeated calls
+# only open a fresh connection.
+_init_lock = threading.Lock()
+_initialized_paths = set()
+
+
+def _init_key(db_path: str) -> str:
+    """Return a stable cache key for one database file path."""
+    return os.path.normcase(os.path.abspath(db_path))
+
+
+def _reset_init_state() -> None:
+    """Forget the per-path initialisation cache (test hook)."""
+    with _init_lock:
+        _initialized_paths.clear()
 
 
 _PP_DESIGN_COLUMNS = {
@@ -80,8 +98,10 @@ DESIGN_PARAM_ORDER = [m["参数"] for m in DESIGN_PARAM_META]
 DESIGN_PARAM_DESC = {m["参数"]: m["含义"] for m in DESIGN_PARAM_META}
 
 
-def _ensure_dir() -> None:
-    os.makedirs(os.path.dirname(DEFAULT_DB_PATH), exist_ok=True)
+def _ensure_dir(db_path: str = DEFAULT_DB_PATH) -> None:
+    db_dir = os.path.dirname(db_path)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
 
 
 def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
@@ -96,31 +116,37 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
 
 def init_database(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     """初始化工艺设计数据库（不存在则创建）。"""
-    _ensure_dir()
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS pp_design (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            display_name TEXT,
-            vehicle_spec TEXT,
-            tube_number TEXT,
-            pp_method TEXT,
-            source_tube_id INTEGER,
-            source_file_name TEXT,
-            source_file_path TEXT,
-            fitness REAL,
-            area_change_rate TEXT,
-            extension_ratio TEXT,
-            params_json TEXT,
-            centerline_perimeter_json TEXT,
-            raw_payload BLOB,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    conn.commit()
-    _ensure_schema_columns(conn)
-    return conn
+    _ensure_dir(db_path)
+    key = _init_key(db_path)
+    with _init_lock:
+        if key in _initialized_paths:
+            # Schema already ensured for this file: fresh connection only.
+            return sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS pp_design (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                display_name TEXT,
+                vehicle_spec TEXT,
+                tube_number TEXT,
+                pp_method TEXT,
+                source_tube_id INTEGER,
+                source_file_name TEXT,
+                source_file_path TEXT,
+                fitness REAL,
+                area_change_rate TEXT,
+                extension_ratio TEXT,
+                params_json TEXT,
+                centerline_perimeter_json TEXT,
+                raw_payload BLOB,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.commit()
+        _ensure_schema_columns(conn)
+        _initialized_paths.add(key)
+        return conn
 
 
 def _to_jsonable(value: Any) -> Any:

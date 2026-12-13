@@ -732,3 +732,41 @@ prepared`，报告与流程页直接引用。三种来源：
 - spawn 子进程会重新 import 入口模块：`prepare_worker.py` / `run_entity.py` 模块级是干净的；`.tmp/serve_repo.py` 已把 `create_app()` 移进 `__main__`，否则每个 worker 都会重建一次 Flask app（含 SQLite 迁移）。
 - 进度回调：并行时按「完成数/n」推进，S1 5–25%、S2–S4 25–55%、端部 55%、S5 56–98%，与串行文案一致（页面上看到的仍是 `精确截面测量 a/b`）。
 
+## 20. 2026-12-02：硬模成型全链路改用工艺页 QA 修正后的形线
+
+工艺页（PP）有一套完整的 QA 修正链：人工确认壁厚 → 修正下料长度 → 自动/人工形线二选一 → 局部平滑 → 提交。**这套修正过去只作用于工艺页自己和 RFM 网页的导出，硬模成型流水线（5 类模具）读的仍是原始实测缓存**，于是同一根管在两处的周长/长度/壁厚口径可能差 1–2%，模具做出来就对不上工艺。本节把这条分叉合上。
+
+- **数据流（改前 / 改后）**
+
+  | 入口 | 改前 | 改后 |
+  | --- | --- | --- |
+  | 工艺页 → 工艺规划 | QA 修正后的 `wall_thickness_data` / `centerline_perimeter_data` / `sections_full` | 不变 |
+  | RFM 网页导出（`/api/rfm/generate`） | 已用 QA（`_sections_for_rfm()` 取 `stp_sections_full` 再套长度修正） | 不变 |
+  | 硬模成型页（`/api/rfm/c1/*`、121 保形） | **原始实测** `_cache/<件>_measured*.json` | **QA 修正后的形线** |
+  | 流水线一体化页（`/api/entity/run`、`/plan`） | **原始实测** | **QA 修正后的形线** |
+
+- **新增模块 `backend/core/entity/qa_overlay.py`**：按**件号**去 `tube_analysis` 表（`display_name`，由 `thickness_db.find_tubes_by_display_name` 按 id 倒序）找最近一条带 QA 形线的记录，把 QA 的形线覆盖到实测 `sections_full` 上。覆盖分三步，全部在内存里做，不写回缓存：
+  1. **长度修正**：`correction_args_from_validation(bundle["length_validation"])` → `apply_split_length_correction_to_sections()`，沿用工艺页那套 `_sample_sections`（截短）/ `_extend_sections`（沿端部切线复制端站、标 `measurement_status="extrapolated"`）/ `_rebase_section_arcs`，所以**端部是线性外推，不是曲率外推**，与工艺页逐位一致。
+  2. **周长修正（保形缩放）**：逐站 `target = np.interp(s, qa_s, qa_per)`、`factor = target / 当前周长`，把 `outer_2d` / `outline_3d`（绕本站在世界坐标里的 position）/ `inner_2d` / `inner_outline_3d` 等比缩放。**内轮廓按周长差保持不变**（`inner_target = target - (当前外周长 - 当前内周长)`），所以壁厚不会被同比放大——这是「修正的是外径，壁厚是独立测量量」的直接体现。同时写回 `perimeter` / `equivalent_diameter` / `inner_perimeter`，并标 `perimeter_source="qa_overlay"` 便于追溯。
+  3. **壁厚修正**：从 QA payload 的 `wall_thickness_data`（回退 `centerline_perimeter_data`）取逐站 `壁厚(mm)`，插值覆盖 `sections_full[*].wall_thickness`。注意**不能只看 QA 形线**：`ProfileArrays.to_wall_thickness_overlay()` 只覆盖 `中心线长度(mm)` 与 `外径周长(mm)`，壁厚沿用原行，所以壁厚必须单独取。
+- **接入点**：只挂在 `giant_adapter.export_models()` 里一处（`analysis_dict` 解析之后、`sections` 取值之前），所以**所有**走 `export_models` 的路径（流水线 `_measure_export_models`、prepare 子进程、RFM 的 `_v1_121_shape` / `_c1_caliber_shape`）自动生效，不需要各页面分别改。
+- **兜底原则（与 `giant_adapter` 的既有约定一致）**：`_qa_overlay()` 捕获一切异常，任何失败都**原样返回实测数据**并记日志，绝不让 QA 层把几何导出拖垮。取不到 QA（表里没有该件号 / 记录没有 QA 形线 / QA 形线为空 / 站位超过 20000 站）都走这条兜底路径，reason 写进日志。
+- **可追溯**：每个模型记录新增两个字段——`data_source`（`"qa"` / `"measured"`）、`qa_tube_id`（生效时的 `tube_analysis.id`）；`analysis_quality.qa_overlay` 里另有 `sections_before/after`、`center_line_length_before/after_mm`、`scaled_stations`、`max_perimeter_change`、`wall_thickness_stations`、`profile_choice` 等，页面/报告可直接看出这次模具是用哪份 QA 记录做的。
+
+  pipe / selfref 两条路的输入是 `00_models/<键>.stp`，几何口径在导出时就定了，但路由本身看不到导出结果，报告里的 `data_source` 会一直是空。所以来源要跟着结果走：`prepare_worker.run_job()` 与 `orchestrator._measure_export_models()` 只收 `status=="ok"` 的模型，把 `data_source` / `qa_tube_id` / `axis_source` 汇总进 `ctx._entity_data_sources[件号]`，`routes/pipe.py::_model_data_source()` 与 `routes/selfref.py::_model_data_source()` 再把它写进 artifacts；取不到就不写这两个键，报告保持原样（老 ctx / 旧上报路径不会因此报错）。
+
+  成型 c1 路另外单独补了一处：`routes/c1.py::_qa_source()` 先用 `qa_overlay.apply_to_cache()` 拿到「实测 + QA 覆盖」的 analysis dict 再走 C1 外推 / selfref 保形（此前 c1 直接读 `measured.json`，只有 pipe 路的 STEP 用了 QA，同一根管两条路口径不一致）。artifacts 里写 `data_source` 与完整的 `qa_overlay` 明细。
+- **开关**：`GTAPP_ENTITY_QA_OVERLAY=0/off/false/no/disable/disabled` 可退回纯实测（默认开启）。单测里用 `force=True` 绕过环境变量。
+- **顺带修掉的一个浮点坑**：`processors.ellipse_params_from_perimeter(perimeter, short_axis)` 的短轴相容性检查原先是绝对容差 `2πb > perimeter + 1e-7`。QA 覆盖后「圆形截面」的 `min(ai, bi)` 与 `perimeter/(2π)` 之间只剩 1e-9~1e-6 mm 的浮点差，会误判成 `椭圆短轴与周长不相容`，实测在 220 个压扁站位里有 87 站触发、整件压扁 skipped。现改为 `tol = max(1e-7, 1e-6 × perimeter)`（1.7 m 周长下约 1.7e-3 mm，仍远小于任何有意义的几何差异），并把 brentq 的区间上界一并放宽。
+- 测试：新增 `backend/tests/test_qa_overlay.py`（19 项，纯逻辑，不需要 OCP）。覆盖保形缩放 / 内轮廓壁厚不变 / 无变化时不写 `perimeter_source` / 线性外推加长 / 截短 / QA 壁厚覆盖 / 无 QA 记录 / QA 形线为空 / 环境变量关闭 / 站位上限 / `qa_bundle_of` 形线校验 / QA 层抛异常不拖垮导出 / sqlite 真实往返（晚记录无 QA 时跳过往早找）/ 件号不存在 / 覆盖后周长与轴长自洽（压扁回归）/ `data_source` 标记 / pipe 与 selfref 的来源透传（含「有该件无该模型」不误报）/ orchestrator 汇总时跳过 `skipped`。回归 `pytest backend/tests/test_qa_overlay.py backend/tests/test_mold_pipeline.py backend/tests/test_profile_qa.py backend/tests/test_measurement_gate.py` → 95 passed, 1 skipped。
+
+## 21. 2026-12-02：压扁模型合并窄带站位（修「大径端口附近有一段不平滑」）
+
+用户反馈压扁模型靠近大径端口有一段不够平滑自然。用真实件 `H0A3Z2-DT`（634 站、总长 630.670 mm、大径在 z=0、周长 192.727→144.004）复算 `FlatteningProcessor.section_dimensions()`，定位到两个独立原因：
+
+- **主因：窄带（sliver band）**。压扁网格是「实测站位（约 1 mm）+ 强制网格 `min(5, total/(num_sections-1))` + `fl` / `fl+tl` / `total`」三者并起来再 `_stations()` 去重，而 `_stations()` 只按 `1e-7 mm` 判重。实测网格与强制网格错开后留下大量 `0.001–0.2 mm` 的窄带：834 站里 `<0.2 mm` 的窄带有 82 条（`<0.05 mm` 23 条，最窄 `z=373.964` 只有 `0.0006 mm`）。放样照样成功，但那条带的曲面法向会翻转，肉眼看到的就是「某一段突然折一下」。`BendingProcessor` 未压扁分支早就在用 `_thin_stations()`（其 docstring 写的正是这个现象），压扁分支漏了。
+  修法：`FlatteningProcessor.section_dimensions()` 在 `_stations()` 之后补一行 `grid = _thin_stations(grid)`（`min_gap=0.2`）。体积几乎不变——`1093100.607 → 1093100.608 mm³`（相对 `+1e-9`），实体仍 valid。回归用例 `backend/tests/test_mold_pipeline.py::test_flatten_stations_have_no_sliver_bands`（1 mm 站距 + 非整数总长 200.37，断言 `min(diff(grid)) >= 0.2`）。
+- **次因：实测数据本身的拐点**。压扁段前 `z=71.964` 处 major 的斜率从 `-0.0876` 突变到 `-0.0314`（每 mm），这是实测锥段的真实转折，不是算法噪声。整体上大径端口 `0–80 mm` 的 major 从 `35.1224` 单调降到 `26.75`，一阶差分中位 `0.001 mm/mm`、二阶差分中位 `6.8e-5`，**形线本身就是线性/二次级别**，与「轮廓线线性或二次为佳」的要求一致——所以这里不引入任何高阶拟合或平滑，保持实测。
+
+压扁的截面仍全部在**独立 Z 轴**上用 `ellipse_wire([0,0,z],[0,0,1],[1,0,0],major,minor)` 放样、扁度仍按**等周长椭圆**反解（`ellipse_params_from_perimeter(pi, 2*short)`，`short` 从 `min(ai,bi)` 按 smoothstep 渐变到等效圆直径 `pi/(2π)`），本次改动只动站位密度，不动这两条规则。
+

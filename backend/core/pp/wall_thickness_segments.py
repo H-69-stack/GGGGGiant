@@ -299,6 +299,17 @@ def _normalise_to_seven(
     return merged
 
 
+def _analysis_rows(
+    sections_full: List[Dict[str, Any]],
+    *,
+    include_straight_fill: bool = False,
+) -> List[Dict[str, Any]]:
+    """壁厚分段默认只用实测行：等截面填充行是两端实测读数的混合值，不是独立读数。"""
+    if include_straight_fill:
+        return list(sections_full or [])
+    return [s for s in (sections_full or []) if not (s or {}).get("straight_fill")]
+
+
 def detect_wall_thickness_segments(
     sections_full: List[Dict[str, Any]],
     *,
@@ -306,8 +317,15 @@ def detect_wall_thickness_segments(
     slope_threshold: Optional[float] = None,
     min_flat_mm: float = 20.0,
     min_trans_mm: float = 5.0,
+    include_straight_fill: bool = False,
 ) -> Dict[str, Any]:
     """Detect wall-thickness segmentation from analyzed sections.
+
+    Parameters
+    ----------
+    include_straight_fill:
+        默认 ``False`` —— 剔除 ``straight_fill=True``（等截面填充）行，只用实测行
+        做壁厚分段；直线段预测量关闭时没有填充行，结果与之前逐位一致。
 
     Returns dict with keys:
         - 'curve': list of {length, thickness, perimeter} (1mm step)
@@ -315,13 +333,14 @@ def detect_wall_thickness_segments(
         - 'boundaries_mm': cumulative arc-length positions of segment boundaries
         - 'tl_t_values': dict with TL1..TL4, TLM1..TLM3, T1..T4
     """
-    if not sections_full:
+    rows = _analysis_rows(sections_full, include_straight_fill=include_straight_fill)
+    if not rows:
         return {"error": "无截面数据"}
 
     lengths: List[float] = []
     thicknesses: List[float] = []
     perimeters: List[float] = []
-    for s in sections_full:
+    for s in rows:
         cum = s.get("cumulative_length")
         wt = s.get("wall_thickness")
         p = s.get("perimeter")
@@ -733,6 +752,353 @@ def _rebuild_wall_curve(
     ]
 
 
+def _drawing_keys_for_count(segment_count: int) -> List[str]:
+    keys = ["TL1"]
+    for idx in range(1, segment_count):
+        keys.append(f"TLM{idx}")
+        keys.append(f"TL{idx + 1}")
+    return keys
+
+
+def _is_contiguous_valid_fields(
+    fields: Dict[str, Optional[float]],
+    segment_count: int,
+) -> bool:
+    if segment_count < 1 or segment_count > 4:
+        return False
+    for idx in range(1, segment_count + 1):
+        t_val = fields.get(f"T{idx}")
+        tl_val = fields.get(f"TL{idx}")
+        if t_val is None or float(t_val) <= 0:
+            return False
+        if tl_val is None or float(tl_val) <= 0:
+            return False
+        if idx > 1:
+            tlm_val = fields.get(f"TLM{idx - 1}")
+            if tlm_val is not None and float(tlm_val) < 0:
+                return False
+    for idx in range(segment_count + 1, 5):
+        if fields.get(f"T{idx}") is not None or fields.get(f"TL{idx}") is not None:
+            return False
+        if fields.get(f"TLM{idx - 1}") is not None:
+            return False
+    return True
+
+
+def _detect_recommended_segment_count(
+    fields: Dict[str, Optional[float]],
+    runs: List[Dict[str, Any]],
+) -> int:
+    contiguous = 0
+    for idx in range(1, 5):
+        t_val = fields.get(f"T{idx}")
+        tl_val = fields.get(f"TL{idx}")
+        if t_val is not None and float(t_val) > 0 and tl_val is not None and float(tl_val) > 0:
+            contiguous = idx
+        else:
+            break
+    if contiguous >= 1:
+        return contiguous
+    active_flats = sum(
+        1 for run in runs
+        if run.get("label") == _FLAT_LABEL and float(run.get("length_mm") or 0) > 0
+    )
+    return max(1, min(4, active_flats or 1))
+
+
+def _adjust_integer_lengths_sum(
+    fields: Dict[str, Optional[float]],
+    target_n: int,
+    target_total_int: int,
+) -> Dict[str, Optional[float]]:
+    out = _empty_wall_fields()
+    active_keys = _drawing_keys_for_count(target_n)
+    for idx in range(1, target_n + 1):
+        t_key = f"T{idx}"
+        out[t_key] = round(float(fields[t_key]), 1) if fields.get(t_key) is not None else None
+    for key in active_keys:
+        raw = fields.get(key)
+        if key.startswith("TLM"):
+            val = int(round(float(raw))) if raw is not None else 0
+            out[key] = val if val > 0 else None
+        else:
+            val = int(round(float(raw))) if raw is not None else 0
+            out[key] = max(1, val)
+
+    target_total = max(target_n, int(target_total_int))
+    current_sum = sum(int(out[k]) for k in active_keys if out[k] is not None)
+    delta = target_total - current_sum
+    if delta > 0:
+        tl_keys = [f"TL{i}" for i in range(1, target_n + 1)]
+        biggest = max(tl_keys, key=lambda k: int(out[k] or 0))
+        out[biggest] = int(out[biggest] or 0) + delta
+    elif delta < 0:
+        need = -delta
+        tl_keys = [f"TL{i}" for i in range(1, target_n + 1)]
+        while need > 0:
+            reducible = [k for k in tl_keys if int(out[k] or 0) > 1]
+            if reducible:
+                biggest = max(reducible, key=lambda k: int(out[k] or 0))
+                take = min(need, int(out[biggest]) - 1)
+                out[biggest] = int(out[biggest]) - take
+                need -= take
+            else:
+                tlm_keys = [f"TLM{i}" for i in range(1, target_n) if out.get(f"TLM{i}") is not None]
+                if not tlm_keys:
+                    break
+                biggest = max(tlm_keys, key=lambda k: int(out[k] or 0))
+                take = min(need, int(out[biggest]))
+                rem = int(out[biggest]) - take
+                out[biggest] = rem if rem > 0 else None
+                need -= take
+    return out
+
+
+def _merge_runs_to_count(
+    runs: List[Dict[str, Any]],
+    grid_lengths: np.ndarray,
+    grid_thickness: np.ndarray,
+    target_n: int,
+) -> Optional[Dict[str, Optional[float]]]:
+    work = [dict(r) for r in runs]
+    while work and float(work[-1].get("length_mm") or 0) <= 0:
+        work.pop()
+    while work and float(work[0].get("length_mm") or 0) <= 0:
+        work.pop(0)
+    if len(work) < 3 or work[0].get("label") != _FLAT_LABEL or work[-1].get("label") != _FLAT_LABEL:
+        return None
+    for pos, item in enumerate(work):
+        expected = _FLAT_LABEL if pos % 2 == 0 else _TRANS_LABEL
+        if item.get("label") != expected:
+            return None
+
+    while (len(work) + 1) // 2 > target_n:
+        if len(work) < 3:
+            break
+        best_idx = None
+        best_cost = float("inf")
+        for idx in range(1, len(work) - 1, 2):
+            left, trans, right = work[idx - 1], work[idx], work[idx + 1]
+            l_start, l_end = int(left["start"]), int(left["end"])
+            r_start, r_end = int(right["start"]), int(right["end"])
+            t_left = _plateau_thickness(grid_thickness, l_start, max(l_start, l_end))
+            t_right = _plateau_thickness(grid_thickness, r_start, max(r_start, r_end))
+            cost = (
+                abs(t_left - t_right) * min(float(left["length_mm"]), float(right["length_mm"]))
+                + 0.01 * float(trans["length_mm"])
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = idx
+        if best_idx is None:
+            break
+        left, trans, right = work[best_idx - 1], work[best_idx], work[best_idx + 1]
+        combined_len = float(left["length_mm"]) + float(trans["length_mm"]) + float(right["length_mm"])
+        c_start = int(left["start"])
+        c_end = max(c_start, int(right["end"]))
+        merged_run = {
+            "label": _FLAT_LABEL,
+            "start": c_start,
+            "end": c_end,
+            "length_mm": combined_len,
+            **_segment_stats(grid_lengths, grid_thickness, c_start, c_end),
+        }
+        merged_run["length_mm"] = combined_len
+        work[best_idx - 1: best_idx + 2] = [merged_run]
+
+    if (len(work) + 1) // 2 != target_n:
+        return None
+
+    fields = _empty_wall_fields()
+    active_keys = _drawing_keys_for_count(target_n)
+    for idx, key in enumerate(active_keys):
+        run = work[idx]
+        fields[key] = float(run["length_mm"])
+        t_key = _RECOMMEND_THICKNESS_KEYS.get(key)
+        if t_key and int(run["end"]) >= int(run["start"]):
+            fields[t_key] = _plateau_thickness(grid_thickness, int(run["start"]), int(run["end"]))
+
+    total_len_int = max(target_n, int(round(float(grid_lengths[-1] - grid_lengths[0]))))
+    adjusted = _adjust_integer_lengths_sum(fields, target_n, total_len_int)
+    return adjusted if _is_contiguous_valid_fields(adjusted, target_n) else None
+
+
+def _dp_segment_boundaries(values: np.ndarray, target_n: int) -> List[tuple]:
+    """Partition 1D curve into `target_n` contiguous segments minimizing SSE."""
+    n_pts = len(values)
+    if target_n <= 1 or n_pts < target_n * 2:
+        return [(0, max(0, n_pts - 1))]
+
+    num_bins = min(n_pts, 120)
+    bin_edges = np.linspace(0, n_pts, num_bins + 1, dtype=int)
+    weights = np.zeros(num_bins + 1, dtype=float)
+    sum1 = np.zeros(num_bins + 1, dtype=float)
+    sum2 = np.zeros(num_bins + 1, dtype=float)
+    for b in range(num_bins):
+        seg = values[bin_edges[b]: bin_edges[b + 1]]
+        weights[b + 1] = weights[b] + float(len(seg))
+        sum1[b + 1] = sum1[b] + float(np.sum(seg))
+        sum2[b + 1] = sum2[b] + float(np.sum(seg * seg))
+
+    def _seg_cost(left: int, right: int) -> float:
+        w = weights[right] - weights[left]
+        if w <= 0:
+            return 0.0
+        s = sum1[right] - sum1[left]
+        return max(0.0, (sum2[right] - sum2[left]) - (s * s) / w)
+
+    min_bins = max(1, num_bins // (target_n * 6))
+    if min_bins * target_n > num_bins:
+        min_bins = 1
+
+    inf = float("inf")
+    dp = np.full((target_n + 1, num_bins + 1), inf, dtype=float)
+    back = np.full((target_n + 1, num_bins + 1), -1, dtype=int)
+    dp[0, 0] = 0.0
+    for k in range(1, target_n + 1):
+        low_j = k * min_bins
+        high_j = num_bins - (target_n - k) * min_bins
+        for j in range(low_j, high_j + 1):
+            low_p = (k - 1) * min_bins
+            high_p = j - min_bins
+            for prev in range(low_p, high_p + 1):
+                cand = dp[k - 1, prev] + _seg_cost(prev, j)
+                if cand < dp[k, j]:
+                    dp[k, j] = cand
+                    back[k, j] = prev
+
+    splits = [num_bins]
+    cur = num_bins
+    for k in range(target_n, 0, -1):
+        prev = int(back[k, cur])
+        splits.append(prev if prev >= 0 else 0)
+        cur = splits[-1]
+    splits.reverse()
+
+    intervals = []
+    for k in range(target_n):
+        start_idx = int(bin_edges[splits[k]])
+        end_idx = int(bin_edges[splits[k + 1]]) - 1
+        intervals.append((start_idx, max(start_idx, end_idx)))
+    return intervals
+
+
+def _partition_curve_to_count(
+    grid_lengths: np.ndarray,
+    grid_thickness: np.ndarray,
+    target_n: int,
+) -> Dict[str, Optional[float]]:
+    total_len = float(grid_lengths[-1] - grid_lengths[0])
+    total_len_int = max(target_n, int(round(total_len)))
+    fields = _empty_wall_fields()
+
+    if target_n <= 1:
+        fields["T1"] = round(float(np.median(grid_thickness)), 1)
+        fields["TL1"] = total_len_int
+        return fields
+
+    if float(np.ptp(grid_thickness)) < 0.05 or len(grid_lengths) < target_n * 3:
+        q, rem = divmod(total_len_int, target_n)
+        flat_t = round(float(np.median(grid_thickness)), 1)
+        for idx in range(target_n):
+            fields[f"T{idx + 1}"] = flat_t
+            fields[f"TL{idx + 1}"] = q + (1 if idx < rem else 0)
+        return fields
+
+    smoothed = _smooth(grid_thickness, window=11, poly=2)
+    intervals = _dp_segment_boundaries(smoothed, target_n)
+    plateaus = [
+        _plateau_thickness(grid_thickness, start_i, end_i)
+        for start_i, end_i in intervals
+    ]
+
+    # Identify optional transition spans between adjacent segments.
+    flat_starts = [s for s, _ in intervals]
+    flat_ends = [e for _, e in intervals]
+    trans_ranges: List[Optional[tuple]] = [None] * (target_n - 1)
+    for k in range(target_n - 1):
+        left_t = plateaus[k]
+        right_t = plateaus[k + 1]
+        if abs(left_t - right_t) < 0.05:
+            continue
+        lo = min(left_t, right_t) + 0.05
+        hi = max(left_t, right_t) - 0.05
+        if lo >= hi:
+            continue
+        left_bound = flat_starts[k] + 1
+        right_bound = flat_ends[k + 1] - 1
+        t_left = flat_ends[k] + 1
+        cursor = flat_ends[k]
+        while cursor >= left_bound and lo <= float(smoothed[cursor]) <= hi:
+            t_left = cursor
+            cursor -= 1
+        t_right = flat_starts[k + 1] - 1
+        cursor = flat_starts[k + 1]
+        while cursor <= right_bound and lo <= float(smoothed[cursor]) <= hi:
+            t_right = cursor
+            cursor += 1
+        if t_right >= t_left:
+            # Clamp to ensure adjacent flats retain >= 1 point.
+            t_left = max(flat_starts[k] + 1, t_left)
+            t_right = min(flat_ends[k + 1] - 1, t_right)
+            if t_right >= t_left and float(grid_lengths[t_right] - grid_lengths[t_left]) >= 1.0:
+                flat_ends[k] = t_left - 1
+                flat_starts[k + 1] = t_right + 1
+                trans_ranges[k] = (t_left, t_right)
+
+    # Convert continuous grid boundaries into TL1..TLn and TLM1..TLM(n-1).
+    for idx in range(target_n):
+        fs = flat_starts[idx]
+        fe = flat_ends[idx]
+        if fe < fs:
+            fs, fe = intervals[idx]
+        fields[f"T{idx + 1}"] = _plateau_thickness(grid_thickness, fs, fe)
+
+        seg_start_mm = float(grid_lengths[fs]) if idx > 0 else float(grid_lengths[0])
+        if idx < target_n - 1:
+            if trans_ranges[idx] is not None:
+                seg_end_mm = float(grid_lengths[trans_ranges[idx][0]])
+            else:
+                seg_end_mm = float(grid_lengths[flat_starts[idx + 1]])
+        else:
+            seg_end_mm = float(grid_lengths[-1])
+        fields[f"TL{idx + 1}"] = max(1.0, seg_end_mm - seg_start_mm)
+
+        if idx < target_n - 1 and trans_ranges[idx] is not None:
+            t_start, _ = trans_ranges[idx]
+            fields[f"TLM{idx + 1}"] = max(1.0, float(grid_lengths[flat_starts[idx + 1]] - grid_lengths[t_start]))
+
+    return _adjust_integer_lengths_sum(fields, target_n, total_len_int)
+
+
+def _build_recommendations_by_count(
+    grid_lengths: np.ndarray,
+    grid_thickness: np.ndarray,
+    runs: List[Dict[str, Any]],
+    base_fields: Dict[str, Optional[float]],
+) -> tuple:
+    best_n = _detect_recommended_segment_count(base_fields, runs)
+    active_flats = sum(
+        1 for run in runs
+        if run.get("label") == _FLAT_LABEL and float(run.get("length_mm") or 0) > 0
+    )
+    by_count: Dict[str, Dict[str, Optional[float]]] = {}
+    for target_n in (1, 2, 3, 4):
+        if target_n == best_n and _is_contiguous_valid_fields(base_fields, target_n):
+            by_count[str(target_n)] = dict(base_fields)
+            continue
+        if target_n == 1:
+            by_count["1"] = _partition_curve_to_count(grid_lengths, grid_thickness, 1)
+            continue
+        candidate = None
+        if active_flats > target_n:
+            candidate = _merge_runs_to_count(runs, grid_lengths, grid_thickness, target_n)
+        if candidate is None:
+            candidate = _partition_curve_to_count(grid_lengths, grid_thickness, target_n)
+        by_count[str(target_n)] = candidate
+    return best_n, by_count
+
+
 def analyze_uploaded_wall(sections_full: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Segment the raw wall curve and rebuild the curve shown after upload.
 
@@ -742,22 +1108,49 @@ def analyze_uploaded_wall(sections_full: List[Dict[str, Any]]) -> Dict[str, Any]
     within 0.1 mm, to that value, and draws each transition as a straight
     line between the neighbouring plateau thicknesses.
     """
-    empty = {"fields": _empty_wall_fields(), "curve": []}
+    empty = {
+        "fields": _empty_wall_fields(),
+        "curve": [],
+        "recommended_segments": None,
+        "by_segment_count": {},
+    }
     segmented = _segment_uploaded_wall(sections_full)
     if segmented is None:
         return empty
     grid_lengths, grid_thickness, runs = segmented
     if not runs:
         return empty
+    base_fields = _fields_from_runs(runs, grid_thickness)
+    recommended_segments, by_segment_count = _build_recommendations_by_count(
+        grid_lengths,
+        grid_thickness,
+        runs,
+        base_fields,
+    )
     return {
-        "fields": _fields_from_runs(runs, grid_thickness),
+        "fields": base_fields,
         "curve": _rebuild_wall_curve(grid_lengths, grid_thickness, runs),
+        "recommended_segments": recommended_segments,
+        "by_segment_count": by_segment_count,
     }
 
 
 def recommend_wall_fields(sections_full: List[Dict[str, Any]]) -> Dict[str, Optional[float]]:
     """Recommend T1–T4, TL1–TL4 and TLM1–TLM3 from the uploaded wall curve."""
     return analyze_uploaded_wall(sections_full)["fields"]
+
+
+def recommend_wall_fields_for_count(
+    sections_full: List[Dict[str, Any]],
+    segment_count: int,
+) -> Dict[str, Optional[float]]:
+    """Recommend wall thicknesses and lengths tailored to `segment_count` (1–4)."""
+    n = max(1, min(4, int(segment_count)))
+    analyzed = analyze_uploaded_wall(sections_full)
+    by_count = analyzed.get("by_segment_count") or {}
+    if str(n) in by_count:
+        return dict(by_count[str(n)])
+    return dict(analyzed.get("fields") or _empty_wall_fields())
 
 
 def thickness_curve_from_tl_t(

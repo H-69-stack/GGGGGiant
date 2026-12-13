@@ -226,7 +226,7 @@ class SummaryWriteTest(unittest.TestCase):
         self.assertEqual(payload["schema"], "entity-summary/1")
         self.assertEqual(payload["parts"], [PART])
         self.assertEqual(tuple(payload["routes"]), ("c1", "pipe"))
-        self.assertEqual(len(payload["models"]), 5)
+        self.assertEqual(len(payload["models"]), len(contracts.MODEL_KEYS))
         counts = payload["counts"]
         self.assertEqual((counts["total"], counts["ok"], counts["error"], counts["skipped"], counts["cached"]),
                          (5, 1, 1, 1, 1))

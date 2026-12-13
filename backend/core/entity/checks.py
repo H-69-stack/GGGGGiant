@@ -568,11 +568,28 @@ def _flags(view: dict) -> dict[str, Optional[bool]]:
     free_edges = _as_int(view.get("free_edges"))
     parting_edges = _as_int(view.get("parting_edges"))
     valid = view.get("valid")
+    artifacts = view.get("artifacts") if isinstance(view.get("artifacts"), dict) else {}
+    non_four_envelope = (
+        view.get("rule") == "outer_envelope"
+        and (
+            artifacts.get("parting_mode") == "none"
+            or artifacts.get("parting_topology") == "exact"
+        )
+    )
+    is_mandrel = view.get("rule") == "mandrel"
     return {
-        "faces_ne_4": None if faces is None else faces != EXPECT_FACES,
+        "faces_ne_4": (
+            (None if faces is None else faces != 3)
+            if is_mandrel
+            else (False if non_four_envelope else (None if faces is None else faces != EXPECT_FACES))
+        ),
         "solids_ne_1": None if solids is None else solids != EXPECT_SOLIDS,
         "free_edges_ne_0": None if free_edges is None else free_edges != EXPECT_FREE_EDGES,
-        "parting_ne_2": None if parting_edges is None else parting_edges != EXPECT_PARTING_EDGES,
+        "parting_ne_2": (
+            False
+            if (non_four_envelope or is_mandrel)
+            else (None if parting_edges is None else parting_edges != EXPECT_PARTING_EDGES)
+        ),
         "invalid": None if valid is None else (not bool(valid)),
     }
 
@@ -585,7 +602,8 @@ def conformance_issues(obj: Any) -> list[str]:
         if not value:
             continue
         if flag == "faces_ne_4":
-            issues.append(f"面数 {view.get('faces')} ≠ {EXPECT_FACES}")
+            expected_faces = 3 if view.get("rule") == "mandrel" else EXPECT_FACES
+            issues.append(f"面数 {view.get('faces')} ≠ {expected_faces}")
         elif flag == "solids_ne_1":
             issues.append(f"实体数 {view.get('solids')} ≠ {EXPECT_SOLIDS}")
         elif flag == "free_edges_ne_0":

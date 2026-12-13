@@ -6,9 +6,14 @@ _BACKEND = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
+from core.pp.profile_qa.wall_thickness_confirm import (  # noqa: E402
+    calculate_drawing_length,
+    validate_wall_thickness,
+)
 from core.pp.wall_thickness_segments import (  # noqa: E402
     analyze_uploaded_wall,
     recommend_wall_fields,
+    recommend_wall_fields_for_count,
 )
 
 
@@ -138,3 +143,68 @@ def test_taper_keeps_plateau_medians_after_rounding():
     assert fields["T2"] == 0.9
     assert prepared["curve"][0]["wall_thickness"] == 1.2
     assert prepared["curve"][-1]["wall_thickness"] == 0.9
+
+
+def _assert_valid_count_fields(fields, count, expected_total):
+    check = validate_wall_thickness(fields)
+    assert check["ok"], f"{count} 段推荐未通过壁厚校验: {check}"
+    drawing = calculate_drawing_length(fields)
+    assert drawing["ok"], f"{count} 段推荐未通过长度校验: {drawing}"
+    assert int(round(drawing["drawing_length"])) == expected_total
+    for idx in range(1, count + 1):
+        assert fields[f"T{idx}"] is not None and fields[f"T{idx}"] > 0
+        tl = fields[f"TL{idx}"]
+        assert isinstance(tl, int) and tl >= 1
+    for idx in range(1, count):
+        tlm = fields[f"TLM{idx}"]
+        assert tlm is None or (isinstance(tlm, int) and tlm >= 1)
+    for idx in range(count + 1, 5):
+        assert fields[f"T{idx}"] is None
+        assert fields[f"TL{idx}"] is None
+        assert fields[f"TLM{idx - 1}"] is None
+
+
+def test_by_segment_count_for_uniform_one_segment_tube():
+    sections = _sections([2.0] * 401)
+    prepared = analyze_uploaded_wall(sections)
+    assert prepared["recommended_segments"] == 1
+    by_count = prepared["by_segment_count"]
+    assert set(by_count.keys()) == {"1", "2", "3", "4"}
+    assert by_count["1"] == prepared["fields"]
+    for n in (1, 2, 3, 4):
+        _assert_valid_count_fields(by_count[str(n)], n, 400)
+        assert recommend_wall_fields_for_count(sections, n) == by_count[str(n)]
+
+
+def test_by_segment_count_for_two_segment_taper():
+    rows = _gentle_taper_rows(568.0)
+    prepared = analyze_uploaded_wall(rows)
+    assert prepared["recommended_segments"] == 2
+    by_count = prepared["by_segment_count"]
+    assert set(by_count.keys()) == {"1", "2", "3", "4"}
+    assert by_count["2"] == prepared["fields"]
+    for n in (1, 2, 3, 4):
+        _assert_valid_count_fields(by_count[str(n)], n, 568)
+
+
+def test_by_segment_count_for_three_and_four_segment_tubes():
+    seg3 = _sections([2.0] * 100 + [1.6] * 120 + [1.2] * 101)
+    prep3 = analyze_uploaded_wall(seg3)
+    assert prep3["recommended_segments"] == 3
+    assert prep3["by_segment_count"]["3"] == prep3["fields"]
+    for n in (1, 2, 3, 4):
+        _assert_valid_count_fields(prep3["by_segment_count"][str(n)], n, 320)
+
+    seg4 = _sections([2.2] * 80 + [1.8] * 80 + [1.4] * 80 + [1.0] * 81)
+    prep4 = analyze_uploaded_wall(seg4)
+    assert prep4["recommended_segments"] == 4
+    assert prep4["by_segment_count"]["4"] == prep4["fields"]
+    for n in (1, 2, 3, 4):
+        _assert_valid_count_fields(prep4["by_segment_count"][str(n)], n, 320)
+
+
+def test_empty_or_short_input_returns_empty_recommendations():
+    prepared = analyze_uploaded_wall(_sections([1.5] * 5))
+    assert prepared["recommended_segments"] is None
+    assert prepared["by_segment_count"] == {}
+    assert prepared["curve"] == []

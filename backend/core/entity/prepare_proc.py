@@ -163,6 +163,9 @@ def run_prepare(
     models=None,
     force: bool = False,
     measure_only: bool = False,
+    algorithm: str = "A",
+    trim_large_straight: bool = True,
+    profile_reference: str = "shorter",
     log=print,
     stop_event=None,
     timeout: float = 7200.0,
@@ -227,6 +230,9 @@ def run_prepare(
         "models": wanted,
         "force": bool(force),
         "measure_only": bool(measure_only),
+        "algorithm": str(algorithm or "A").strip().upper(),
+        "trim_large_straight": bool(trim_large_straight),
+        "profile_reference": str(profile_reference or "shorter").strip().lower(),
         "result_path": str(result_path),
     }
     job_path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -371,11 +377,13 @@ def run_prepare(
         seconds = round(time.monotonic() - started, 3)
         _emit(log, "[%s] prepare 子进程退出 0（%.1f s，%d 类模型）"
               % (part, seconds, len(models_out)))
+        sources = result.get("data_sources")
         return {
             "models": models_out,
             "measured_path": str(result.get("measured_path") or ""),
             "seconds": seconds,
             "cached": bool(result.get("cached")),
+            "data_sources": dict(sources) if isinstance(sources, dict) else {},
         }
     finally:
         proc_control.unregister(proc)

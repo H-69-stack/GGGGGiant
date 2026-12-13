@@ -4,7 +4,7 @@ import os
 from flask import Flask, request, jsonify, send_from_directory, abort
 from flask_cors import CORS
 from flask_socketio import SocketIO
-from config import Config, LICENSE_GATE_ENABLED, FRONTEND_DIST_DIR
+from config import Config, LICENSE_GATE_ENABLED, FRONTEND_DIST_DIR, ensure_directories
 
 socketio = SocketIO(cors_allowed_origins="*")
 
@@ -70,12 +70,14 @@ def _ip_allowed(ip_str, networks):
 
 
 def create_app():
+    # 运行期数据目录原先在 import config 时创建，现改为应用启动时显式创建
+    # （必须在 blueprint / DB 读写前完成）。
+    ensure_directories()
+
     app = Flask(__name__)
     app.config.from_object(Config)
     CORS(app)
     socketio.init_app(app)
-
-    allowed_networks = _parse_cidrs('')  # 占位，实际在 before_request 中动态读取
 
     def _effective_allowed_networks():
         from core.common.network_config import get_allowed_cidrs, is_ip_allowlist_enabled
@@ -259,8 +261,3 @@ def _print_startup_banner():
         print('=' * 56)
     except Exception as exc:
         print(f'[启动横幅] 读取许可证状态失败: {exc}')
-
-
-if __name__ == '__main__':
-    app = create_app()
-    socketio.run(app, host='0.0.0.0', port=5000, debug=False, allow_unsafe_werkzeug=True)

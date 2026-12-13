@@ -19,6 +19,7 @@ os.environ.setdefault("GTAPP_DEV_TOOLS", "1")
 
 import dev_reload_marker  # noqa: F401, E402 — watched by the reloader
 from app import create_app, socketio  # noqa: E402
+from config import ensure_directories  # noqa: E402
 
 # Werkzeug watchdog matches POSIX globs against Windows paths, so `*/data/*`
 # does not ignore `D:\...\data\exports\...`. Do not add `*.zip` here: Werkzeug
@@ -48,6 +49,7 @@ _RELOADER_EXCLUDE = [
 ]
 
 if __name__ == "__main__":
+    ensure_directories()
     app = create_app()
     socketio.run(
         app,

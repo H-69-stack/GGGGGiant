@@ -133,3 +133,6 @@ license/machine_anchor.json
 # 打包工具（tools/build 是源码，不是 PyInstaller 的 build/ 产物）
 !/tools/build/
 !/tools/build/**
+
+# GPU 切管插件本地配置（含云端 X-API-Key token，严禁入库；模板见 config.example.json）
+backend/plugins/gpu_tube_plugin/config.json

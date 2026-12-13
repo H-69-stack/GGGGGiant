@@ -176,6 +176,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ppApi } from '../api/pp'
+import { saveBlob } from '@/utils/download'
 
 const props = defineProps({
   sessionId: { type: String, default: '' },
@@ -371,15 +372,9 @@ async function handleSelectProfile(choice) {
 async function downloadQaTemplate() {
   try {
     const res = await ppApi.qaDownloadTemplate()
-    const blob = new Blob([res.data], {
+    saveBlob(new Blob([res.data], {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'manual_profile_template.xlsx'
-    a.click()
-    URL.revokeObjectURL(url)
+    }), 'manual_profile_template.xlsx')
   } catch {
     ElMessage.error('模板下载失败')
   }

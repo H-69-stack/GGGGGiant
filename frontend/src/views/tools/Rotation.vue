@@ -114,9 +114,9 @@
 <script setup>
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { UploadFilled } from '@element-plus/icons-vue'
-import axios from 'axios'
 import StlViewer from '@/components/StlViewer.vue'
+import { uploadRotation, transformRotation, resetRotation, downloadRotation } from '@/api/rotation'
+import { saveBlob } from '@/utils/download'
 
 const selectedFile = ref(null)
 const sessionId = ref(null)
@@ -146,9 +146,7 @@ async function handleUpload() {
   try {
     const formData = new FormData()
     formData.append('file', selectedFile.value)
-    const res = await axios.post('/api/rotation/upload', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
-    })
+    const res = await uploadRotation(formData)
     if (res.data.success) {
       sessionId.value = res.data.session_id
       filename.value = res.data.filename
@@ -167,7 +165,7 @@ async function handleUpload() {
 
 async function handleRotate(axis, degrees) {
   try {
-    const res = await axios.post('/api/rotation/transform', {
+    const res = await transformRotation({
       session_id: sessionId.value,
       axis,
       degrees
@@ -201,7 +199,7 @@ function updateRotationMatrix(axis, degrees) {
 
 async function handleReset() {
   try {
-    const res = await axios.post('/api/rotation/reset', { session_id: sessionId.value })
+    const res = await resetRotation({ session_id: sessionId.value })
     if (res.data.success) {
       rotationMatrix.value = null
       refreshPreview()
@@ -212,17 +210,8 @@ async function handleReset() {
 
 async function handleDownload() {
   try {
-    const res = await axios.get(`/api/rotation/download/${sessionId.value}`, {
-      responseType: 'blob'
-    })
-    const url = window.URL.createObjectURL(new Blob([res.data]))
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', filename.value)
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
+    const res = await downloadRotation(sessionId.value)
+    saveBlob(res.data, filename.value)
   } catch (e) { ElMessage.error('下载失败') }
 }
 </script>

@@ -42,6 +42,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from .section_flags import is_fill_section
+
 __all__ = [
     "CENTERLINE_METHOD",
     "WALL_METHOD",
@@ -171,8 +173,19 @@ def _measured_candidates(part: str, measured_path: Any, out_root: Any) -> list[P
     return unique
 
 
-def _load_measured(part: str, measured_path: Any, out_root: Any) -> tuple[dict, str, Optional[str]]:
-    """读测量缓存，返回 ``(data, path, error)``；读不到也给结构化的错误文本。"""
+def _load_measured(
+    part: str,
+    measured_path: Any,
+    out_root: Any,
+    measured_data: Optional[dict] = None,
+) -> tuple[dict, str, Optional[str]]:
+    """读测量缓存，返回 ``(data, path, error)``；读不到也给结构化的错误文本。
+
+    ``measured_data`` 由调用方（同一请求里已解析过同一文件）传入时直接复用，
+    避免对 60–154 MB 的 measured JSON 每请求重复 ``json.load``。
+    """
+    if isinstance(measured_data, dict) and measured_data:
+        return measured_data, str(measured_path or ""), None
     tried: list[str] = []
     for path in _measured_candidates(part, measured_path, out_root):
         tried.append(str(path))
@@ -199,6 +212,17 @@ def _sections(data: dict) -> list[dict]:
     if not isinstance(raw, list):
         raw = data.get("sections") if isinstance(data.get("sections"), list) else []
     return [item for item in raw or [] if isinstance(item, dict)]
+
+
+def _stat_sections(sections: list[dict]) -> list[dict]:
+    """参与实测统计的截面：剔除直段预测量插入的 ``straight_fill`` 虚拟行。
+
+    无 ``straight_fill`` 行时原样返回（历史输出逐字节一致）；端部外推
+    （``measurement_status == "extrapolated"``）行仍按历史口径计入统计。
+    """
+    if not any(is_fill_section(item) for item in sections):
+        return sections
+    return [item for item in sections if not is_fill_section(item)]
 
 
 # ---------------------------------------------------------------------------
@@ -336,11 +360,16 @@ def _wall_segments_from_sections(sections: list[dict]) -> list[dict]:
 
 
 def _build_wall(data: dict, sections: list[dict]) -> dict:
+    measured = _stat_sections(sections)
     stats = data.get("wall_thickness_stats")
     stats = stats if isinstance(stats, dict) else {}
+    if measured is not sections:
+        # 有 straight_fill 行时 wall_thickness_stats 由引擎按全部站位算出（含虚拟
+        # 站位），不能代表实测壁厚；改由实测行重算，保证各字段同为实测口径。
+        stats = {}
     values = [
         value
-        for value in (_num(item.get("wall_thickness")) for item in sections)
+        for value in (_num(item.get("wall_thickness")) for item in measured)
         if value is not None
     ]
 
@@ -356,14 +385,15 @@ def _build_wall(data: dict, sections: list[dict]) -> dict:
         "median_mm": _round(pick("median_mm", statistics.median(values) if values else None), 3),
         "count": count if count is not None else (len(values) if values else 0),
         "method": WALL_METHOD,
-        "segments": _wall_segments_from_sections(sections),
+        "segments": _wall_segments_from_sections(measured),
     }
 
 
 def _build_diameter(sections: list[dict]) -> dict:
+    measured = _stat_sections(sections)
     diameters: list[float] = []
     equivalents: list[float] = []
-    for item in sections:
+    for item in measured:
         equivalent = _num(item.get("equivalent_diameter"))
         if equivalent is None:
             perimeter = _num(item.get("perimeter"))
@@ -384,7 +414,7 @@ def _build_sections(data: dict, sections: list[dict]) -> dict:
     quality = quality if isinstance(quality, dict) else {}
     step = _num(quality.get("station_step_mm"))
     return {
-        "count": len(sections),
+        "count": len(_stat_sections(sections)),
         "step_mm": _round(step, 3) if step is not None else 1.0,
     }
 
@@ -770,12 +800,19 @@ def build_process_summary(
     route_plan: Optional[dict] = None,
     out_root: Any = None,
     max_points: int = 80,
+    measured_data: Optional[dict] = None,
 ) -> dict:
-    """构造工艺摘要（结构见模块文档 / 方案 §4.6）。**任何异常都不外抛。**"""
+    """构造工艺摘要（结构见模块文档 / 方案 §4.6）。**任何异常都不外抛。**
+
+    ``measured_data`` 可选：同一请求里已解析好的 measured JSON 直接复用，
+    避免重复 ``json.load`` 大文件；缺省时按 ``measured_path`` 自行加载。
+    """
     part = str(part or "")
     summary = _empty_summary(part, measured_path)
     try:
-        data, path_used, error = _load_measured(part, measured_path, out_root)
+        data, path_used, error = _load_measured(
+            part, measured_path, out_root, measured_data=measured_data
+        )
         if error:
             summary["error"] = error
         sections = _sections(data)

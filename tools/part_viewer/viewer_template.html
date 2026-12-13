@@ -1,0 +1,2493 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>管件测量与站位三维复原高清可视化</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --line: #dbe4f0;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --cyan: #0891b2;
+    --rose: #db2777;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.45;
+  }
+  .mono { font-variant-numeric: tabular-nums; font-family: Consolas, "Courier New", monospace; }
+
+  /* 顶部吸顶控制栏 */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(15, 23, 42, 0.96);
+    backdrop-filter: blur(8px);
+    color: #fff;
+    border-bottom: 1px solid #1e293b;
+    padding: 10px 20px;
+  }
+  .topbar-row1 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .back-link {
+    color: #93c5fd;
+    text-decoration: none;
+    font-size: 13px;
+    padding: 4px 10px;
+    border: 1px solid rgba(147, 197, 253, 0.35);
+    border-radius: 6px;
+  }
+  .back-link:hover { background: rgba(59, 130, 246, 0.2); }
+  select.part-select {
+    background: #1e293b;
+    color: #fff;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .alg-tabs {
+    display: inline-flex;
+    background: #1e293b;
+    padding: 3px;
+    border-radius: 9px;
+    border: 1px solid #334155;
+    gap: 3px;
+  }
+  .alg-btn {
+    border: 0;
+    background: transparent;
+    color: #cbd5e1;
+    padding: 6px 13px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .alg-btn:hover:not(:disabled) { color: #fff; background: rgba(255,255,255,0.08); }
+  .alg-btn.active { background: #2563eb; color: #fff; box-shadow: 0 1px 4px rgba(37,99,235,0.45); }
+  .alg-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+  .kpi-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .kpi {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: rgba(255,255,255,0.09);
+    color: #e2e8f0;
+  }
+  .kpi strong { color: #fff; font-weight: 700; }
+  .kpi.green { background: rgba(5, 150, 105, 0.28); border: 1px solid rgba(52, 211, 153, 0.4); color: #a7f3d0; }
+  .kpi.amber { background: rgba(217, 119, 6, 0.28); border: 1px solid rgba(251, 191, 36, 0.4); color: #fde68a; }
+  .kpi.purple { background: rgba(124, 58, 237, 0.32); border: 1px solid rgba(196, 181, 253, 0.45); color: #ddd6fe; }
+
+  /* 主容器与面板卡片 */
+  main {
+    max-width: 1520px;
+    margin: 16px auto 48px;
+    padding: 0 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    overflow: hidden;
+  }
+  .panel-hd {
+    padding: 12px 18px;
+    background: #f8fafc;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .panel-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .badge-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .panel-body { padding: 16px 18px; }
+
+  /* 通用控件 */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    padding: 10px 14px;
+    background: #f8fafc;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .toolbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .sep { width: 1px; height: 18px; background: #cbd5e1; margin: 0 2px; }
+  .btn-sm {
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--ink);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.12s;
+  }
+  .btn-sm:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-sm.primary:hover { background: #1d4ed8; }
+  .btn-sm.emerald { background: var(--green); border-color: var(--green); color: #fff; }
+  .btn-sm.active { background: #dbeafe; border-color: var(--accent); color: #1d4ed8; }
+  label.chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    user-select: none;
+    font-weight: 500;
+  }
+  select.mini {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 12px;
+    background: #fff;
+  }
+  input[type="range"] { cursor: pointer; accent-color: var(--accent); }
+
+  /* 图例条 */
+  .legend-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 4px;
+    vertical-align: -1px;
+  }
+
+  /* 面板 1：双曲线 */
+  .curves-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 1020px) { .curves-grid { grid-template-columns: 1fr; } }
+  .chart-box {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 10px 12px;
+    background: #fff;
+    position: relative;
+  }
+  .chart-title {
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  canvas.curve-canvas { width: 100%; height: 245px; display: block; cursor: crosshair; }
+
+  /* 面板 2：单站详情 + 全站位缩略图 */
+  .sec2-grid {
+    display: grid;
+    grid-template-columns: 380px 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 1080px) { .sec2-grid { grid-template-columns: 1fr; } }
+  .sec-detail-box {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+    background: #f8fafc;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  canvas.detail-canvas {
+    width: 100%;
+    height: 290px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    display: block;
+  }
+  .kv-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    background: #fff;
+    border-radius: 7px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+  }
+  .kv-table td { padding: 5px 9px; border-bottom: 1px solid #eef2f7; }
+  .kv-table td:first-child { color: var(--muted); width: 42%; }
+  .kv-table tr:last-child td { border-bottom: 0; }
+
+  /* 面板 5：多算法对比 */
+  .cmp-wrap { overflow-x: auto; border-radius: 9px; }
+  .cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    overflow: hidden;
+  }
+  .cmp-table th, .cmp-table td {
+    padding: 7px 11px;
+    border-bottom: 1px solid #eef2f7;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .cmp-table th:first-child, .cmp-table td:first-child {
+    text-align: left;
+    color: var(--muted);
+    white-space: normal;
+    min-width: 132px;
+  }
+  .cmp-table thead th { background: #f8fafc; font-weight: 700; color: #334155; }
+  .cmp-table tr:last-child td { border-bottom: 0; }
+  .cmp-table tbody tr:hover { background: #f8fbff; }
+  .cmp-table td.range { color: #7c3aed; font-weight: 700; }
+  .cmp-table td.txt { text-align: left; font-size: 11px; color: #475569; white-space: normal; }
+  .cmp-notes {
+    margin-top: 12px;
+    padding: 10px 13px;
+    background: var(--amber-soft);
+    border: 1px solid #fde68a;
+    border-radius: 9px;
+    font-size: 12px;
+    color: #92400e;
+  }
+  .cmp-notes ul { margin: 5px 0 0; padding-left: 18px; }
+  .cmp-notes li { margin: 2px 0; line-height: 1.5; }
+  .cmp-pair {
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 12px 13px;
+    background: #fff;
+    margin-top: 14px;
+  }
+  .cmp-pair-hd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    margin-bottom: 10px;
+  }
+  .cmp-pair-hd strong { font-size: 13px; color: #1e293b; }
+  .cmp-pair-hd .cmp-stat { font-size: 12px; color: var(--muted); }
+  .cmp-pair-hd .cmp-stat b { color: #0f172a; }
+  .cmp-charts {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 1020px) { .cmp-charts { grid-template-columns: 1fr; } }
+  .cmp-chart-box {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 8px 10px 6px;
+    background: #fff;
+  }
+  .cmp-chart-title {
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 4px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    color: #334155;
+  }
+  .cmp-chart-title span.hint { font-weight: 400; color: #94a3b8; font-size: 11px; }
+  canvas.cmp-canvas { width: 100%; height: 216px; display: block; }
+  .cmp-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .cmp-legend i { display: inline-block; width: 15px; height: 2px; margin-right: 4px; vertical-align: 3px; }
+
+  .thumb-viewport {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+    height: 500px;
+    overflow-y: auto;
+    position: relative;
+  }
+  .thumb-spacer { position: relative; width: 100%; }
+  canvas.thumb-canvas {
+    position: sticky;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 498px;
+    display: block;
+    cursor: pointer;
+  }
+
+  /* 面板 3 & 面板 4 Three.js 容器 */
+  .viewer3d-layout {
+    display: grid;
+    grid-template-columns: 1fr 330px;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 1180px) { .viewer3d-layout { grid-template-columns: 1fr; } }
+  .gl-wrap {
+    position: relative;
+    width: 100%;
+    height: 620px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #f8fafc;
+  }
+  .gl-wrap.compact { height: 500px; }
+  .gl-canvas-host { width: 100%; height: 100%; }
+  .gl-overlay-tl {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 5;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .gl-chip {
+    background: rgba(15, 23, 42, 0.72);
+    color: #fff;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    backdrop-filter: blur(4px);
+    width: fit-content;
+  }
+  .gl-colorbar {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    z-index: 5;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 11px;
+    box-shadow: 0 2px 8px rgba(15,23,42,0.08);
+    min-width: 240px;
+  }
+  .cb-bar {
+    height: 11px;
+    border-radius: 5px;
+    margin: 4px 0;
+    background: linear-gradient(90deg, #1d4ed8 0%, #06b6d4 25%, #10b981 50%, #f59e0b 75%, #dc2626 100%);
+  }
+  .cb-labels {
+    display: flex;
+    justify-content: space-between;
+    font-family: Consolas, monospace;
+    color: #334155;
+  }
+
+  .side-col {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .info-card {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: #f8fafc;
+    font-size: 12px;
+  }
+  .info-card h4 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .stat-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .stat-cell {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 7px;
+    padding: 6px 8px;
+  }
+  .stat-cell .lbl { font-size: 11px; color: var(--muted); }
+  .stat-cell .val { font-size: 13px; font-weight: 700; font-family: Consolas, monospace; color: var(--ink); }
+
+  .step-dl-btn {
+    display: block;
+    width: 100%;
+    text-align: center;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #fff;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 12px;
+    margin-top: 6px;
+  }
+  .step-dl-btn:hover { background: #1d4ed8; }
+  .step-dl-btn.secondary { background: #0f172a; }
+  .step-dl-btn.secondary:hover { background: #334155; }
+
+  .scan-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: linear-gradient(90deg, #eff6ff 0%, #f8fafc 100%);
+    border: 1px solid #bfdbfe;
+    border-radius: 9px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .warn-list {
+    margin: 0;
+    padding-left: 16px;
+    color: #475569;
+  }
+  .warn-list li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-row1">
+    <div class="brand-group">
+      <a class="back-link" href="index.html">← 总览首页</a>
+      <select id="partSelect" class="part-select"></select>
+      <span style="font-size:12px;color:#94a3b8" id="canonLabel">规范坐标系：小径端在原点 O · 大径端沿 +X · 弯曲面在 xOy 拱向 +Y</span>
+    </div>
+    <div class="alg-tabs" id="algTabs">
+      <button class="alg-btn" data-alg="A">算法 A · 中心线法向</button>
+      <button class="alg-btn" data-alg="B">算法 B · +X 平行切面</button>
+      <button class="alg-btn" data-alg="C">算法 C · 较短型线法向</button>
+    </div>
+  </div>
+  <div class="kpi-strip" id="kpiStrip"></div>
+</header>
+
+<main>
+  <!-- 面板 1：实测曲线 -->
+  <section class="panel" id="panel1">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">1</span>
+        <span>实测外径周长与壁厚曲线</span>
+        <span class="panel-sub">展示大径端直管段独立测量区、主体实测区与端部外推区；点击曲线可跳转对应站位</span>
+      </div>
+      <div class="legend-row">
+        <label class="chk"><input type="checkbox" id="chkCompareAlgs" checked /> 叠加对比其它算法 (A/B/C)</label>
+        <span><i class="dot" style="background:#059669"></i>大径直管段区</span>
+        <span><i class="dot" style="background:#2563eb"></i>主体实测区</span>
+        <span><i class="dot" style="background:#d97706"></i>端部外推区</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="curves-grid">
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>外径周长随站位变化 (mm)</span>
+            <span class="mono" id="hoverPerim" style="font-size:12px;color:#475569">悬停曲线查看数值</span>
+          </div>
+          <canvas id="canvasPerim" class="curve-canvas"></canvas>
+        </div>
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>壁厚随站位变化 (mm)</span>
+            <span class="mono" id="hoverWall" style="font-size:12px;color:#475569">悬停曲线查看数值</span>
+          </div>
+          <canvas id="canvasWall" class="curve-canvas"></canvas>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 2：单站详情与全站位总览 -->
+  <section class="panel" id="panel2">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">2</span>
+        <span>单站截面轮廓细节 &amp; 全站位截面缩略图总览</span>
+        <span class="panel-sub">外轮廓 + 内轮廓 + 形心 + 算法 C 较短基准型线穿刺点；左右及下方三维视图实时联动</span>
+      </div>
+      <div class="legend-row">
+        <span><i class="dot" style="background:#059669"></i>大径直管段</span>
+        <span><i class="dot" style="background:#0891b2"></i>切分衔接桥</span>
+        <span><i class="dot" style="background:#2563eb"></i>主体实测</span>
+        <span><i class="dot" style="background:#d97706"></i>端部外推</span>
+        <span><i class="dot" style="background:#db2777"></i>算法 C 型线交点</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="sec2-grid">
+        <div class="sec-detail-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <strong id="stationTitle" class="mono">站位 #0</strong>
+            <div style="display:flex;gap:4px">
+              <button class="btn-sm" id="btnPrev10">-10</button>
+              <button class="btn-sm" id="btnPrev1">上一站</button>
+              <button class="btn-sm" id="btnNext1">下一站</button>
+              <button class="btn-sm" id="btnNext10">+10</button>
+            </div>
+          </div>
+          <input type="range" id="stationSlider2" min="0" max="1" value="0" />
+          <canvas id="canvasDetail" class="detail-canvas"></canvas>
+          <table class="kv-table" id="stationKvTable"></table>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:12px;color:var(--muted)">
+            <span id="thumbSummary">全站位缩略图（点击任意小图直接切换站位并联动 3D 视图）</span>
+            <span class="mono" id="thumbScrollHint">支持滚轮浏览全部站位</span>
+          </div>
+          <div class="thumb-viewport" id="thumbViewport">
+            <div class="thumb-spacer" id="thumbSpacer">
+              <canvas id="canvasThumbs" class="thumb-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 3：高清三维 站位复原 vs 原管件 -->
+  <section class="panel" id="panel3">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">3</span>
+        <span>站位三维复原实体 vs 原管件实体高清对比（WebGL）</span>
+        <span class="panel-sub">同处规范坐标系下无缝对比；支持偏差热图着色、xOy 半剖透视、拖动站位实时渐进复原生长</span>
+      </div>
+      <div class="legend-row">
+        <button class="btn-sm active" id="btnThemeLight">工程白底</button>
+        <button class="btn-sm" id="btnThemeDark">CAD 暗底</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <strong style="color:#334155">相机视角：</strong>
+          <button class="btn-sm" data-cam3="iso">3D 等轴测</button>
+          <button class="btn-sm" data-cam3="xoy">xOy 正视 (弯曲面)</button>
+          <button class="btn-sm" data-cam3="xoz">xOz 俯视</button>
+          <button class="btn-sm" data-cam3="yoz">yOz 端视</button>
+          <button class="btn-sm" data-cam3="large">放大大径端 (+X)</button>
+          <button class="btn-sm" data-cam3="small">放大小径端 (原点)</button>
+        </div>
+        <div class="sep"></div>
+        <div class="toolbar-group">
+          <strong style="color:#334155">图层：</strong>
+          <label class="chk"><input type="checkbox" id="chkCavSolid" checked /> 复原实体</label>
+          <select id="selCavColor" class="mini">
+            <option value="heatmap" selected>偏差热图着色 (mm)</option>
+            <option value="solid">素色渲染 (高光蓝)</option>
+          </select>
+          <select id="selHeatScale" class="mini">
+            <option value="auto" selected>量程：自动 P99</option>
+            <option value="0.2">量程：±0.2 mm</option>
+            <option value="0.5">量程：±0.5 mm</option>
+            <option value="1.0">量程：±1.0 mm</option>
+          </select>
+          <label class="chk"><input type="checkbox" id="chkOrigSolid" checked /> 原管件壳体</label>
+          <span>透明</span>
+          <input type="range" id="rngOrigOpacity" min="0" max="100" value="30" style="width:72px" />
+          <span class="mono" id="lblOrigOpacity">30%</span>
+          <label class="chk"><input type="checkbox" id="chkOrigWire" /> 原管件网格</label>
+          <label class="chk"><input type="checkbox" id="chkCavWire" /> 复原网格</label>
+          <label class="chk"><input type="checkbox" id="chkRings3" checked /> 分色站位环</label>
+          <label class="chk"><input type="checkbox" id="chkAxes3" checked /> XYZ 轴 / xOy 面</label>
+        </div>
+      </div>
+
+      <!-- 站位渐进复原动画 + 实时剖切控制条 -->
+      <div class="scan-bar">
+        <div class="toolbar-group">
+          <label class="chk" style="color:#1e40af;font-weight:700">
+            <input type="checkbox" id="chkProgressive" /> 随站位渐进复原生长
+          </label>
+          <button class="btn-sm primary" id="btnPlayLoft">▶ 演示逐站复原</button>
+          <input type="range" id="stationSlider3" min="0" max="1" value="0" style="width:210px" />
+          <span class="mono" id="lblScanStation" style="font-weight:700;color:#1e3a8a">站位 #0 (s=0.0 mm)</span>
+        </div>
+        <div class="sep"></div>
+        <div class="toolbar-group">
+          <button class="btn-sm emerald" id="btnHalfCut">一键半剖对比 (沿 xOy)</button>
+          <button class="btn-sm" id="btnOffCut">关闭剖切</button>
+          <label class="chk"><input type="checkbox" id="chkClip" /> 启用剖切</label>
+          <select id="selClipAxis" class="mini">
+            <option value="z" selected>Z 轴剖 (xOy 截面)</option>
+            <option value="x">X 轴剖 (横截面)</option>
+            <option value="y">Y 轴剖 (纵截面)</option>
+          </select>
+          <input type="range" id="rngClipPos" min="-5" max="105" value="50" style="width:95px" />
+          <label class="chk"><input type="checkbox" id="chkClipFlip" /> 反转</label>
+          <label class="chk"><input type="checkbox" id="chkClipOrigOnly" checked /> 仅剖原管件</label>
+        </div>
+      </div>
+
+      <div class="viewer3d-layout">
+        <div class="gl-wrap" id="wrap3">
+          <div id="host3" class="gl-canvas-host"></div>
+          <div class="gl-overlay-tl">
+            <div class="gl-chip" id="chip3Info">左键旋转 · 右键平移 · 滚轮缩放</div>
+            <div class="gl-chip" id="chip3Warn" style="display:none;background:rgba(180,83,9,0.88)"></div>
+          </div>
+          <div class="gl-colorbar" id="colorbar3">
+            <div style="display:flex;justify-content:space-between;font-weight:700;color:#0f172a">
+              <span>复原表面有符号偏差 (mm)</span>
+              <span class="mono" id="cbScaleLbl">±0.20</span>
+            </div>
+            <div class="cb-bar"></div>
+            <div class="cb-labels">
+              <span id="cbMin">-0.20 (内偏)</span>
+              <span>0 贴合</span>
+              <span id="cbMax">+0.20 (外偏)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="side-col">
+          <div class="info-card">
+            <h4>
+              <span>站位复原偏差诊断</span>
+              <span class="mono" style="font-size:11px;color:#059669" id="devQualityTag">主体实测区</span>
+            </h4>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px">
+              负值=复原面位于原外壁内侧；正值=位于外侧。已自动屏蔽超出端面的外推延伸点。
+            </div>
+            <div class="stat-grid" id="devStatGrid"></div>
+          </div>
+
+          <div class="info-card">
+            <h4>直管段识别 &amp; 规范坐标系摘要</h4>
+            <div id="straightDiagBox" style="color:#334155;line-height:1.55"></div>
+          </div>
+
+          <div class="info-card">
+            <h4>CAD STEP 导出（当前算法）</h4>
+            <div id="stepExportBox" style="color:#475569"></div>
+          </div>
+
+          <div class="info-card">
+            <h4>测量质量说明</h4>
+            <ul class="warn-list" id="warnList"></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 4：全管三维骨架、型线与直管段切分空间视图 -->
+  <section class="panel" id="panel4">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">4</span>
+        <span>全管三维骨架、xOy 上下型线与直管段切分平面（WebGL）</span>
+        <span class="panel-sub">清晰呈现原点定位、+X 朝向、xOy 基准面、直管段轴向切分盘，以及算法 C 上/下型线长度比较与法向切刀</span>
+      </div>
+      <div class="legend-row" id="legend4"></div>
+    </div>
+    <div class="panel-body">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <strong style="color:#334155">视角：</strong>
+          <button class="btn-sm" data-cam4="iso">3D 等轴测</button>
+          <button class="btn-sm" data-cam4="xoy">xOy 正视 (清晰看上下型线)</button>
+          <button class="btn-sm" data-cam4="xoz">xOz 俯视</button>
+          <button class="btn-sm" data-cam4="yoz">yOz 端视</button>
+        </div>
+        <div class="sep"></div>
+        <div class="toolbar-group">
+          <label class="chk"><input type="checkbox" id="chk4Shell" checked /> 原管件半透明外框</label>
+          <label class="chk"><input type="checkbox" id="chk4Rings" checked /> 分色站位环</label>
+          <label class="chk"><input type="checkbox" id="chk4Centerline" checked /> 中心线轨迹</label>
+          <label class="chk"><input type="checkbox" id="chk4Profile" checked /> 算法 C 上/下型线与法向箭头</label>
+          <label class="chk"><input type="checkbox" id="chk4Straight" checked /> 直管段轴线与切分平面</label>
+          <label class="chk"><input type="checkbox" id="chk4Plane" checked /> xOy 基准面 &amp; XYZ 轴</label>
+        </div>
+      </div>
+
+      <div class="gl-wrap compact" id="wrap4">
+        <div id="host4" class="gl-canvas-host"></div>
+        <div class="gl-overlay-tl">
+          <div class="gl-chip" id="chip4Info">左键旋转 · 右键平移 · 滚轮缩放 · xOy 正视可直接观察上下型线弯度差异</div>
+          <div class="gl-chip" id="chip4Profile" style="display:none;background:rgba(124,58,237,0.85)"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 5：多算法测量结果对比 -->
+  <section class="panel" id="panel5">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">5</span>
+        <span>本管件多算法测量结果横向对比</span>
+        <span class="panel-sub">基础量逐项对照 + 逐站壁厚/等效外径曲线差异（同一轴向对齐：相对位置 0~100% 与绝对弧长双口径）</span>
+      </div>
+      <div class="legend-row">
+        <span class="mono" id="cmpAlgTag" style="font-size:12px;color:#475569"></span>
+        <label style="font-size:12px;color:#475569;display:inline-flex;align-items:center;gap:6px;margin-left:14px">
+          曲线横轴
+          <select id="cmpAxisMode" style="font-size:12px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#334155">
+            <option value="frac">相对位置 0~100%</option>
+            <option value="abs">绝对弧长 s（mm）</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="cmp-wrap">
+        <table class="cmp-table" id="cmpBasicTable"></table>
+      </div>
+      <div class="cmp-notes" id="cmpNotes" style="display:none"></div>
+      <div id="cmpPairs"></div>
+    </div>
+  </section>
+</main>
+
+<script src="assets/three_bundle.min.js"></script>
+<script>
+(function () {
+  "use strict";
+  const PAYLOAD = __DATA__;
+  const PART = PAYLOAD.part || {};
+  const ALGS = PART.algorithms || {};
+  const ORIG_MESH = PART.orig_mesh || { v: [], t: [] };
+
+  const ZONE_COLORS = {
+    straight: "#059669",
+    bridge: "#0891b2",
+    measured: "#2563eb",
+    extrapolated: "#d97706"
+  };
+  const ZONE_LABELS = {
+    straight: "大径直管段实测",
+    bridge: "切分衔接桥",
+    measured: "主体实测",
+    extrapolated: "端部外推"
+  };
+  const ALG_COLORS = { A: "#64748b", B: "#0ea5e9", C: "#7c3aed" };
+
+  let currentAlg = PART.default_alg || PART.available_algs[0];
+  let currentStation = 0;
+  let playing = false;
+  let playTimer = null;
+  let hoverS = null;
+
+  // -------------------- 顶部切换 --------------------
+  const partSelect = document.getElementById("partSelect");
+  (PAYLOAD.parts || []).forEach(p => {
+    const opt = document.createElement("option");
+    opt.value = p.href;
+    opt.textContent = p.name;
+    opt.selected = !!p.selected;
+    partSelect.appendChild(opt);
+  });
+  partSelect.addEventListener("change", () => {
+    if (partSelect.value) window.location.href = partSelect.value;
+  });
+
+  const algButtons = Array.from(document.querySelectorAll(".alg-btn"));
+  algButtons.forEach(btn => {
+    const k = btn.dataset.alg;
+    if (!ALGS[k]) btn.disabled = true;
+    btn.addEventListener("click", () => {
+      if (ALGS[k] && k !== currentAlg) switchAlgorithm(k);
+    });
+  });
+
+  function curData() { return ALGS[currentAlg]; }
+
+  // -------------------- KPI & 诊断信息 --------------------
+  function renderTopMeta() {
+    algButtons.forEach(b => b.classList.toggle("active", b.dataset.alg === currentAlg));
+    const d = curData();
+    const stEnd = (d.skeleton && d.skeleton.straight_end) || {};
+    const large = stEnd.large_end || {};
+    const small = stEnd.small_end || {};
+    const pl = (d.skeleton && d.skeleton.profile_lines) || null;
+    const ds = d.dev_stat || {};
+    const p95 = ds.tp95 !== undefined ? ds.tp95 : (ds.p95 || 0);
+    const p99 = ds.tp99 !== undefined ? ds.tp99 : (ds.p99 || 0);
+
+    const chips = [
+      `<span class="kpi">全长 <strong>${d.length.toFixed(2)} mm</strong></span>`,
+      `<span class="kpi">站位 <strong>${d.stations.length}</strong>（直管 ${d.zones_count.straight} · 主体 ${d.zones_count.measured} · 外推 ${d.zones_count.extrapolated}）</span>`,
+      `<span class="kpi">等效外径 <strong>${d.d_min.toFixed(2)}–${d.d_max.toFixed(2)} mm</strong></span>`,
+      `<span class="kpi">壁厚 <strong>${d.t_min.toFixed(3)}–${d.t_max.toFixed(3)} mm</strong></span>`,
+      `<span class="kpi">复原主体偏差 P95 <strong>${Number(p95).toFixed(3)} mm</strong> / P99 <strong>${Number(p99).toFixed(3)} mm</strong></span>`
+    ];
+    if (large.trimmed) {
+      chips.push(`<span class="kpi green">大径直管段独立实测 <strong>${Number(large.length_mm).toFixed(2)} mm</strong></span>`);
+    }
+    if (small.detected && small.length_mm > 0) {
+      chips.push(`<span class="kpi amber">小径端直管段提示 <strong>${Number(small.length_mm).toFixed(2)} mm</strong>（未切除）</span>`);
+    }
+    if (pl && pl.reference_side) {
+      const side = pl.reference_side === "upper" ? "上型线(+Y)" : "下型线(-Y)";
+      const refLen = Number(pl.reference_length_mm ?? pl.shorter_length_mm).toFixed(2);
+      const isManual = pl.reference_mode && pl.reference_mode !== "shorter";
+      const modeCn = isManual ? "手动指定" : "自动取较短";
+      chips.push(`<span class="kpi purple">算法 C 基准(${modeCn})：<strong>${side} ${refLen} mm</strong></span>`);
+    }
+    document.getElementById("kpiStrip").innerHTML = chips.join("");
+  }
+
+  // -------------------- 面板 1：曲线绘制 --------------------
+  function drawCurveChart(canvasId, key, unit, hoverLabelId) {
+    const canvas = document.getElementById(canvasId);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width || canvas.parentElement.clientWidth - 24));
+    const h = 245;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const d = curData();
+    const curS = d.curves.s;
+    const curY = d.curves[key];
+    const showCompare = document.getElementById("chkCompareAlgs").checked;
+
+    const allY = [...curY];
+    const otherAlgs = [];
+    if (showCompare) {
+      ["A", "B", "C"].forEach(k => {
+        if (k !== currentAlg && ALGS[k] && ALGS[k].curves) {
+          otherAlgs.push({ k, s: ALGS[k].curves.s, y: ALGS[k].curves[key] });
+          allY.push(...ALGS[k].curves[key]);
+        }
+      });
+    }
+
+    const sMin = 0;
+    const sMax = Math.max(curS[curS.length - 1] || 1, 1);
+    let yMin = Math.min(...allY);
+    let yMax = Math.max(...allY);
+    const yPad = Math.max((yMax - yMin) * 0.12, 0.2);
+    yMin -= yPad;
+    yMax += yPad;
+
+    const padL = 52, padR = 16, padT = 14, padB = 28;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+    const xOf = s => padL + ((s - sMin) / (sMax - sMin)) * pw;
+    const yOf = v => padT + ph - ((v - yMin) / (yMax - yMin)) * ph;
+
+    // 分区底色
+    const spans = d.zone_spans || {};
+    if (spans.straight) {
+      const x0 = xOf(spans.straight[0]);
+      const x1 = xOf(spans.straight[1]);
+      ctx.fillStyle = "rgba(5, 150, 105, 0.10)";
+      ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
+    }
+    (spans.extrapolated || []).forEach(sp => {
+      const x0 = xOf(sp[0]);
+      const x1 = xOf(sp[1]);
+      ctx.fillStyle = "rgba(217, 119, 6, 0.12)";
+      ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
+    });
+
+    // 网格
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px Consolas, monospace";
+    for (let i = 0; i <= 4; i++) {
+      const yVal = yMin + (yMax - yMin) * (i / 4);
+      const yy = yOf(yVal);
+      ctx.beginPath();
+      ctx.moveTo(padL, yy);
+      ctx.lineTo(padL + pw, yy);
+      ctx.stroke();
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(yVal.toFixed(key === "t" ? 2 : 1), padL - 6, yy);
+    }
+    const ticks = 6;
+    for (let i = 0; i <= ticks; i++) {
+      const sv = (sMax * i) / ticks;
+      const xx = xOf(sv);
+      ctx.beginPath();
+      ctx.moveTo(xx, padT);
+      ctx.lineTo(xx, padT + ph);
+      ctx.stroke();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(sv.toFixed(0), xx, padT + ph + 6);
+    }
+
+    // 对比算法虚线
+    otherAlgs.forEach(item => {
+      ctx.save();
+      ctx.strokeStyle = ALG_COLORS[item.k] || "#94a3b8";
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      item.s.forEach((sv, idx) => {
+        const x = xOf(sv), y = yOf(item.y[idx]);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // 当前算法分色曲线
+    ctx.lineWidth = 2.4;
+    for (let i = 0; i < curS.length - 1; i++) {
+      const z = d.curves.zone[i];
+      ctx.strokeStyle = ZONE_COLORS[z] || "#2563eb";
+      ctx.beginPath();
+      ctx.moveTo(xOf(curS[i]), yOf(curY[i]));
+      ctx.lineTo(xOf(curS[i + 1]), yOf(curY[i + 1]));
+      ctx.stroke();
+    }
+
+    // 当前选中站位光标
+    const actSt = d.stations[currentStation];
+    if (actSt) {
+      const ax = xOf(actSt.s);
+      ctx.save();
+      ctx.strokeStyle = "#dc2626";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(ax, padT);
+      ctx.lineTo(ax, padT + ph);
+      ctx.stroke();
+      ctx.fillStyle = "#dc2626";
+      ctx.beginPath();
+      ctx.arc(ax, yOf(key === "p" ? actSt.p : actSt.t), 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 悬停十字线
+    if (hoverS !== null) {
+      const hx = xOf(hoverS);
+      ctx.save();
+      ctx.strokeStyle = "#0f172a";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + ph);
+      ctx.stroke();
+      ctx.restore();
+
+      const nearest = findNearestByS(curS, hoverS);
+      const partsTxt = [`[${currentAlg}] s=${curS[nearest].toFixed(1)}mm: ${curY[nearest].toFixed(key === "t" ? 3 : 2)} ${unit}`];
+      otherAlgs.forEach(item => {
+        const j = findNearestByS(item.s, hoverS);
+        partsTxt.push(`[${item.k}] ${item.y[j].toFixed(key === "t" ? 3 : 2)}`);
+      });
+      document.getElementById(hoverLabelId).textContent = partsTxt.join("  |  ");
+    }
+
+    canvas._plotMeta = { padL, pw, sMin, sMax };
+  }
+
+  function findNearestByS(arr, sVal) {
+    let lo = 0, hi = arr.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid] < sVal) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0 && Math.abs(arr[lo - 1] - sVal) < Math.abs(arr[lo] - sVal)) return lo - 1;
+    return lo;
+  }
+
+  function bindCurveEvents(canvasId) {
+    const canvas = document.getElementById(canvasId);
+    canvas.addEventListener("mousemove", ev => {
+      const meta = canvas._plotMeta;
+      if (!meta) return;
+      const rect = canvas.getBoundingClientRect();
+      const t = Math.min(1, Math.max(0, (ev.clientX - rect.left - meta.padL) / meta.pw));
+      hoverS = meta.sMin + t * (meta.sMax - meta.sMin);
+      drawCurveChart("canvasPerim", "p", "mm", "hoverPerim");
+      drawCurveChart("canvasWall", "t", "mm", "hoverWall");
+    });
+    canvas.addEventListener("mouseleave", () => {
+      hoverS = null;
+      document.getElementById("hoverPerim").textContent = "悬停曲线查看数值";
+      document.getElementById("hoverWall").textContent = "悬停曲线查看数值";
+      drawCurveChart("canvasPerim", "p", "mm", "hoverPerim");
+      drawCurveChart("canvasWall", "t", "mm", "hoverWall");
+    });
+    canvas.addEventListener("click", ev => {
+      const meta = canvas._plotMeta;
+      if (!meta) return;
+      const rect = canvas.getBoundingClientRect();
+      const t = Math.min(1, Math.max(0, (ev.clientX - rect.left - meta.padL) / meta.pw));
+      const targetS = meta.sMin + t * (meta.sMax - meta.sMin);
+      const sts = curData().stations;
+      let best = 0, bestDiff = Infinity;
+      for (let i = 0; i < sts.length; i++) {
+        const diff = Math.abs(sts[i].s - targetS);
+        if (diff < bestDiff) { bestDiff = diff; best = i; }
+      }
+      setActiveStation(best);
+    });
+  }
+  bindCurveEvents("canvasPerim");
+  bindCurveEvents("canvasWall");
+  document.getElementById("chkCompareAlgs").addEventListener("change", () => {
+    drawCurveChart("canvasPerim", "p", "mm", "hoverPerim");
+    drawCurveChart("canvasWall", "t", "mm", "hoverWall");
+  });
+
+  // -------------------- 面板 2：单站详情与虚拟缩略图 --------------------
+  function renderStationDetail() {
+    const sts = curData().stations;
+    const st = sts[currentStation] || sts[0];
+    if (!st) return;
+
+    document.getElementById("stationTitle").textContent =
+      `站位 #${st.idx} / ${sts.length - 1} · s=${st.s.toFixed(1)} mm`;
+    document.getElementById("lblScanStation").textContent =
+      `站位 #${st.idx}/${sts.length - 1} (s=${st.s.toFixed(1)} mm · ${ZONE_LABELS[st.zone] || st.zone})`;
+
+    document.getElementById("stationKvTable").innerHTML = `
+      <tr><td>站位分区</td><td><span class="dot" style="background:${ZONE_COLORS[st.zone]}"></span><strong>${ZONE_LABELS[st.zone] || st.zone}</strong></td></tr>
+      <tr><td>弧长站位 s</td><td class="mono">${st.s.toFixed(2)} mm</td></tr>
+      <tr><td>外径周长 / 等效外径</td><td class="mono">${st.p.toFixed(3)} mm / Ø${st.d.toFixed(2)} mm</td></tr>
+      <tr><td>截面白金壁厚</td><td class="mono">${st.t.toFixed(4)} mm</td></tr>
+      <tr><td>截面长 × 宽</td><td class="mono">${st.a.toFixed(2)} × ${st.b.toFixed(2)} mm</td></tr>
+      <tr><td>中心位置 (X,Y,Z)</td><td class="mono">[${st.pos.join(", ")}]</td></tr>
+      <tr><td>切面法向 (nx,ny,nz)</td><td class="mono">[${st.n.map(v => v.toFixed(3)).join(", ")}]</td></tr>
+    `;
+
+    // 画 2D 高清截面图
+    const canvas = document.getElementById("canvasDetail");
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(260, Math.floor(rect.width || 350));
+    const h = 290;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const pts = st.o || [];
+    if (pts.length < 3) return;
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    pts.forEach(p => {
+      if (p[0] < minU) minU = p[0]; if (p[0] > maxU) maxU = p[0];
+      if (p[1] < minV) minV = p[1]; if (p[1] > maxV) maxV = p[1];
+    });
+    if (st.ref_uv) {
+      minU = Math.min(minU, st.ref_uv[0]); maxU = Math.max(maxU, st.ref_uv[0]);
+      minV = Math.min(minV, st.ref_uv[1]); maxV = Math.max(maxV, st.ref_uv[1]);
+    }
+    const span = Math.max(maxU - minU, maxV - minV, 5);
+    const scale = (Math.min(w, h) * 0.72) / span;
+    const cu = 0.5 * (minU + maxU), cv = 0.5 * (minV + maxV);
+    const sx = u => w * 0.5 + (u - cu) * scale;
+    const sy = v => h * 0.5 - (v - cv) * scale;
+
+    // 标尺网格
+    ctx.strokeStyle = "#f1f5f9";
+    ctx.lineWidth = 1;
+    for (let gx = -40; gx <= 40; gx += 10) {
+      ctx.beginPath(); ctx.moveTo(sx(gx), 8); ctx.lineTo(sx(gx), h - 8); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(8, sy(gx)); ctx.lineTo(w - 8, sy(gx)); ctx.stroke();
+    }
+
+    // 填充壁厚环
+    ctx.save();
+    ctx.beginPath();
+    pts.forEach((p, i) => i === 0 ? ctx.moveTo(sx(p[0]), sy(p[1])) : ctx.lineTo(sx(p[0]), sy(p[1])));
+    ctx.closePath();
+    if (st.in && st.in.length >= 3) {
+      const inn = st.in;
+      ctx.moveTo(sx(inn[0][0]), sy(inn[0][1]));
+      for (let i = inn.length - 1; i >= 0; i--) ctx.lineTo(sx(inn[i][0]), sy(inn[i][1]));
+      ctx.closePath();
+    }
+    ctx.fillStyle = "rgba(37, 99, 235, 0.14)";
+    ctx.fill("evenodd");
+    ctx.restore();
+
+    // 外轮廓
+    ctx.strokeStyle = ZONE_COLORS[st.zone] || "#2563eb";
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    pts.forEach((p, i) => i === 0 ? ctx.moveTo(sx(p[0]), sy(p[1])) : ctx.lineTo(sx(p[0]), sy(p[1])));
+    ctx.closePath();
+    ctx.stroke();
+
+    // 内轮廓
+    if (st.in && st.in.length >= 3) {
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      st.in.forEach((p, i) => i === 0 ? ctx.moveTo(sx(p[0]), sy(p[1])) : ctx.lineTo(sx(p[0]), sy(p[1])));
+      ctx.closePath();
+      ctx.stroke();
+    }
+
+    // 形心与局部 u/v 坐标
+    const ox = sx(0), oy = sy(0);
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(ox - 8, oy); ctx.lineTo(ox + 8, oy); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(ox, oy - 8); ctx.lineTo(ox, oy + 8); ctx.stroke();
+
+    // 算法 C 基准型线穿刺点
+    if (st.ref_uv) {
+      const rx = sx(st.ref_uv[0]), ry = sy(st.ref_uv[1]);
+      ctx.save();
+      ctx.strokeStyle = "#db2777";
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(rx, ry); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#db2777";
+      ctx.beginPath(); ctx.arc(rx, ry, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "11px Microsoft YaHei";
+      ctx.fillText("基准型线切点", rx + 7, ry - 4);
+      ctx.restore();
+    }
+  }
+
+  // 全站位虚拟缩略图网格
+  const thumbViewport = document.getElementById("thumbViewport");
+  const thumbSpacer = document.getElementById("thumbSpacer");
+  const thumbCanvas = document.getElementById("canvasThumbs");
+  const TILE_H = 82;
+  let thumbCols = 8;
+
+  function renderThumbGrid() {
+    const sts = curData().stations;
+    const vw = Math.max(320, thumbViewport.clientWidth || 720);
+    const vh = thumbViewport.clientHeight || 498;
+    thumbCols = Math.max(3, Math.floor((vw - 16) / 96));
+    const totalRows = Math.ceil(sts.length / thumbCols);
+    const totalH = Math.max(vh, totalRows * TILE_H + 12);
+    thumbSpacer.style.height = totalH + "px";
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    thumbCanvas.width = vw * dpr;
+    thumbCanvas.height = vh * dpr;
+    const ctx = thumbCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+
+    const scrollTop = thumbViewport.scrollTop;
+    const startRow = Math.max(0, Math.floor(scrollTop / TILE_H));
+    const endRow = Math.min(totalRows - 1, Math.ceil((scrollTop + vh) / TILE_H));
+    const tileW = (vw - 16) / thumbCols;
+
+    document.getElementById("thumbSummary").textContent =
+      `共 ${sts.length} 站（${thumbCols} 列平铺 · 点击任意截面跳转到三维视图对应站位）`;
+
+    for (let row = startRow; row <= endRow; row++) {
+      for (let col = 0; col < thumbCols; col++) {
+        const idx = row * thumbCols + col;
+        if (idx >= sts.length) break;
+        const st = sts[idx];
+        const x = 8 + col * tileW + 3;
+        const y = 6 + row * TILE_H - scrollTop + 3;
+        const w = tileW - 6;
+        const h = TILE_H - 6;
+        const isSel = idx === currentStation;
+
+        ctx.fillStyle = isSel ? "#eff6ff" : "#ffffff";
+        ctx.strokeStyle = isSel ? "#dc2626" : (ZONE_COLORS[st.zone] || "#cbd5e1");
+        ctx.lineWidth = isSel ? 2.4 : 1.1;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(x, y, w, h, 6) : ctx.rect(x, y, w, h);
+        ctx.fill();
+        ctx.stroke();
+
+        // 标注编号与 s
+        ctx.fillStyle = isSel ? "#b91c1c" : "#334155";
+        ctx.font = "10px Consolas, monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(`#${idx} ${st.s.toFixed(0)}`, x + 5, y + 4);
+
+        // 画小外轮廓
+        const pts = st.o || [];
+        if (pts.length >= 3) {
+          let mnu = Infinity, mxu = -Infinity, mnv = Infinity, mxv = -Infinity;
+          for (let k = 0; k < pts.length; k++) {
+            const px = pts[k][0], py = pts[k][1];
+            if (px < mnu) mnu = px; if (px > mxu) mxu = px;
+            if (py < mnv) mnv = py; if (py > mxv) mxv = py;
+          }
+          const sp = Math.max(mxu - mnu, mxv - mnv, 4);
+          const sc = Math.min(w - 14, h - 24) / sp;
+          const cx = x + w * 0.5, cy = y + h * 0.5 + 6;
+          const cu = 0.5 * (mnu + mxu), cv = 0.5 * (mnv + mxv);
+          ctx.strokeStyle = ZONE_COLORS[st.zone] || "#2563eb";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          for (let k = 0; k < pts.length; k++) {
+            const gx = cx + (pts[k][0] - cu) * sc;
+            const gy = cy - (pts[k][1] - cv) * sc;
+            if (k === 0) ctx.moveTo(gx, gy); else ctx.lineTo(gx, gy);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+    }
+    thumbCanvas._gridMeta = { vw, tileW };
+  }
+
+  thumbViewport.addEventListener("scroll", renderThumbGrid);
+  thumbCanvas.addEventListener("click", ev => {
+    const meta = thumbCanvas._gridMeta;
+    if (!meta) return;
+    const rect = thumbCanvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left - 8;
+    const y = ev.clientY - rect.top + thumbViewport.scrollTop - 6;
+    const col = Math.floor(x / meta.tileW);
+    const row = Math.floor(y / TILE_H);
+    if (col < 0 || col >= thumbCols || row < 0) return;
+    const idx = row * thumbCols + col;
+    if (idx >= 0 && idx < curData().stations.length) {
+      setActiveStation(idx);
+    }
+  });
+
+  function scrollThumbIntoView(idx) {
+    const row = Math.floor(idx / thumbCols);
+    const yTop = row * TILE_H;
+    const vh = thumbViewport.clientHeight || 498;
+    if (yTop < thumbViewport.scrollTop || yTop + TILE_H > thumbViewport.scrollTop + vh) {
+      thumbViewport.scrollTop = Math.max(0, yTop - vh * 0.35);
+    }
+  }
+
+  // -------------------- Three.js 工具函数 --------------------
+  const THREE = window.THREE;
+  const OrbitControls = window.OrbitControls;
+
+  function makeBufferGeom(flatVerts, flatIdx, flatDev, scaleMm) {
+    const geom = new THREE.BufferGeometry();
+    const posArr = new Float32Array(flatVerts);
+    geom.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+    if (flatIdx && flatIdx.length > 0) {
+      geom.setIndex(flatIdx);
+    }
+    geom.computeVertexNormals();
+    if (flatDev && flatDev.length * 3 === flatVerts.length) {
+      geom._rawDev = flatDev;
+      applyHeatmapColors(geom, scaleMm || 0.25);
+    }
+    return geom;
+  }
+
+  function heatColorRGB(val, scale) {
+    const t = Math.max(-1, Math.min(1, val / Math.max(scale, 1e-4)));
+    // -1 蓝 -> -0.5 青 -> 0 绿 -> +0.5 黄 -> +1 红
+    const stops = [
+      [-1.0, [29, 78, 216]],
+      [-0.5, [6, 182, 212]],
+      [0.0, [16, 185, 129]],
+      [0.5, [245, 158, 11]],
+      [1.0, [220, 38, 38]]
+    ];
+    for (let i = 0; i < stops.length - 1; i++) {
+      const [t0, c0] = stops[i];
+      const [t1, c1] = stops[i + 1];
+      if (t >= t0 && t <= t1) {
+        const u = (t - t0) / (t1 - t0);
+        return [
+          (c0[0] + u * (c1[0] - c0[0])) / 255,
+          (c0[1] + u * (c1[1] - c0[1])) / 255,
+          (c0[2] + u * (c1[2] - c0[2])) / 255
+        ];
+      }
+    }
+    return [0.1, 0.7, 0.4];
+  }
+
+  function applyHeatmapColors(geom, scaleMm) {
+    const dev = geom._rawDev;
+    if (!dev || !dev.length) return;
+    const cols = new Float32Array(dev.length * 3);
+    for (let i = 0; i < dev.length; i++) {
+      const [r, g, b] = heatColorRGB(dev[i], scaleMm);
+      cols[i * 3] = r;
+      cols[i * 3 + 1] = g;
+      cols[i * 3 + 2] = b;
+    }
+    geom.setAttribute("color", new THREE.BufferAttribute(cols, 3));
+    if (geom.attributes.color) geom.attributes.color.needsUpdate = true;
+  }
+
+  function createWebGLStage(hostId) {
+    const host = document.getElementById(hostId);
+    const w = Math.max(300, host.clientWidth || 720);
+    const h = Math.max(300, host.clientHeight || 500);
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    } catch (e) {
+      host.innerHTML = `<div style="padding:24px;color:#b91c1c">WebGL 初始化失败：${e.message}</div>`;
+      return null;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(w, h);
+    renderer.localClippingEnabled = true;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    host.innerHTML = "";
+    host.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf8fafc);
+
+    const camera = new THREE.PerspectiveCamera(36, w / h, 0.5, 8000);
+    camera.up.set(0, 1, 0);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+
+    const hemi = new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 0.85);
+    scene.add(hemi);
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.95);
+    dir1.position.set(350, 500, 600);
+    scene.add(dir1);
+    const dir2 = new THREE.DirectionalLight(0xe0f2fe, 0.55);
+    dir2.position.set(-400, -300, -450);
+    scene.add(dir2);
+
+    const rootGroup = new THREE.Group();
+    scene.add(rootGroup);
+
+    let needRender = true;
+    function requestRender() { needRender = true; }
+    controls.addEventListener("change", requestRender);
+
+    const ro = new ResizeObserver(() => {
+      const nw = Math.max(100, host.clientWidth);
+      const nh = Math.max(100, host.clientHeight);
+      camera.aspect = nw / nh;
+      camera.updateProjectionMatrix();
+      renderer.setSize(nw, nh);
+      requestRender();
+    });
+    ro.observe(host);
+
+    function tick() {
+      requestAnimationFrame(tick);
+      if (controls.update() || needRender) {
+        renderer.render(scene, camera);
+        needRender = false;
+      }
+    }
+    tick();
+
+    return { renderer, scene, camera, controls, rootGroup, requestRender };
+  }
+
+  function buildAxesAndPlane(bbox) {
+    const grp = new THREE.Group();
+    const xMin = bbox[0], yMin = bbox[1], zMin = bbox[2];
+    const xMax = bbox[3], yMax = bbox[4], zMax = bbox[5];
+    const span = Math.max(xMax - xMin, 80);
+    const axisLen = Math.max(55, span * 0.14);
+
+    // 原点小球 (小径端)
+    const origDot = new THREE.Mesh(
+      new THREE.SphereGeometry(Math.max(2.2, span * 0.006), 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0x0f172a })
+    );
+    grp.add(origDot);
+
+    // X / Y / Z 轴
+    grp.add(new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0), axisLen, 0xdc2626, 8, 4));
+    grp.add(new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0), axisLen * 0.75, 0x059669, 7, 3.5));
+    grp.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, 0), axisLen * 0.65, 0x2563eb, 7, 3.5));
+
+    // xOy (z=0) 基准平面矩形与网格
+    const padX = Math.max(20, span * 0.06);
+    const padY = Math.max(30, (yMax - yMin) * 0.35);
+    const w = (xMax - xMin) + 2 * padX;
+    const h = Math.max(60, (yMax - yMin) + 2 * padY);
+    const cx = 0.5 * (xMin + xMax);
+    const cy = 0.5 * (yMin + yMax);
+    const plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ color: 0x3b82f6, opacity: 0.06, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+    );
+    plane.position.set(cx, cy, 0);
+    grp.add(plane);
+
+    const borderPts = [
+      new THREE.Vector3(cx - w / 2, cy - h / 2, 0),
+      new THREE.Vector3(cx + w / 2, cy - h / 2, 0),
+      new THREE.Vector3(cx + w / 2, cy + h / 2, 0),
+      new THREE.Vector3(cx - w / 2, cy + h / 2, 0),
+      new THREE.Vector3(cx - w / 2, cy - h / 2, 0)
+    ];
+    grp.add(new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(borderPts),
+      new THREE.LineBasicMaterial({ color: 0x60a5fa, transparent: true, opacity: 0.45 })
+    ));
+    return grp;
+  }
+
+  function disposeGroupChildren(grp) {
+    while (grp.children.length) {
+      const ch = grp.children.pop();
+      if (ch.traverse) {
+        ch.traverse(obj => {
+          if (obj.geometry && obj.geometry !== origGeomShared) obj.geometry.dispose();
+          if (obj.material) {
+            if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
+            else obj.material.dispose();
+          }
+        });
+      }
+      grp.remove(ch);
+    }
+  }
+
+  function setPresetCamera(stage, preset, bbox) {
+    if (!stage) return;
+    const cx = 0.5 * (bbox[0] + bbox[3]);
+    const cy = 0.5 * (bbox[1] + bbox[4]);
+    const cz = 0.5 * (bbox[2] + bbox[5]);
+    const span = Math.max(bbox[3] - bbox[0], bbox[4] - bbox[1], bbox[5] - bbox[2], 60);
+    const dist = span * 1.15;
+    let target = new THREE.Vector3(cx, cy, cz);
+    let pos = new THREE.Vector3(cx + dist * 0.25, cy + dist * 0.42, cz + dist * 0.9);
+    const up = new THREE.Vector3(0, 1, 0);
+
+    if (preset === "xoy") {
+      pos.set(cx, cy, cz + dist * 1.05);
+    } else if (preset === "xoz") {
+      // 略微偏移 Z，避免与 OrbitControls 初始 up=(0,1,0) 极轴奇异锁死
+      pos.set(cx, cy + dist * 1.05, cz + dist * 0.02);
+    } else if (preset === "yoz") {
+      pos.set(bbox[3] + dist * 0.85, cy, cz);
+    } else if (preset === "large") {
+      target.set(bbox[3] - span * 0.08, cy, cz);
+      pos.set(bbox[3] + span * 0.28, cy + span * 0.22, cz + span * 0.34);
+    } else if (preset === "small") {
+      target.set(bbox[0] + span * 0.08, 0, 0);
+      pos.set(bbox[0] - span * 0.28, span * 0.20, span * 0.34);
+    }
+
+    stage.camera.up.copy(up);
+    stage.camera.position.copy(pos);
+    stage.controls.target.copy(target);
+    stage.controls.update();
+    stage.requestRender();
+  }
+
+  function makePolyline(pts, colorHex, opacity = 1.0) {
+    const vectors = pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+    const geom = new THREE.BufferGeometry().setFromPoints(vectors);
+    return new THREE.Line(
+      geom,
+      new THREE.LineBasicMaterial({ color: colorHex, transparent: opacity < 1, opacity })
+    );
+  }
+
+  function dedupVectors(vecs, minDist = 1e-4, closed = false) {
+    const out = [];
+    for (let i = 0; i < vecs.length; i++) {
+      if (!out.length || out[out.length - 1].distanceTo(vecs[i]) > minDist) {
+        out.push(vecs[i]);
+      }
+    }
+    if (closed && out.length > 2 && out[0].distanceTo(out[out.length - 1]) <= minDist) {
+      out.pop();
+    }
+    return out;
+  }
+
+  function makeThickTubeLine(pts, colorHex, radius = 0.85) {
+    const vecs = dedupVectors(pts.map(p => new THREE.Vector3(p[0], p[1], p[2])), 1e-4, false);
+    if (vecs.length < 2) return new THREE.Group();
+    const curve = new THREE.CatmullRomCurve3(vecs);
+    const segs = Math.min(320, Math.max(40, vecs.length * 2));
+    const geom = new THREE.TubeGeometry(curve, segs, radius, 10, false);
+    const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.35, metalness: 0.1 });
+    return new THREE.Mesh(geom, mat);
+  }
+
+  // -------------------- 面板 3：Three.js 站位复原 vs 原管件 --------------------
+  const stage3 = createWebGLStage("host3");
+  const clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+  let objs3 = {};
+
+  const origGeomShared = makeBufferGeom(ORIG_MESH.v, ORIG_MESH.t, null, 0.25);
+
+  function computeHeatmapScale() {
+    const sel = document.getElementById("selHeatScale").value;
+    if (sel !== "auto") return parseFloat(sel) || 0.25;
+    const st = curData().dev_stat || {};
+    const v = st.tp99 !== undefined ? st.tp99 : (st.p99 || 0.25);
+    return Math.max(0.05, Number(v.toFixed(2)));
+  }
+
+  function rebuildStage3ForAlg() {
+    if (!stage3) return;
+    disposeGroupChildren(stage3.rootGroup);
+
+    const d = curData();
+    const bbox = PART.bbox || [0, -20, -20, 400, 20, 20];
+    const scaleMm = computeHeatmapScale();
+    document.getElementById("cbScaleLbl").textContent = `±${scaleMm.toFixed(2)} mm`;
+    document.getElementById("cbMin").textContent = `-${scaleMm.toFixed(2)} (内偏)`;
+    document.getElementById("cbMax").textContent = `+${scaleMm.toFixed(2)} (外偏)`;
+
+    // 1. 复原外径实体
+    const cavGeom = makeBufferGeom(d.cav_mesh.v, d.cav_mesh.t, d.cav_mesh.d, scaleMm);
+    const cavMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.40,
+      metalness: 0.08,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1
+    });
+    const cavMesh = new THREE.Mesh(cavGeom, cavMat);
+
+    // 复原线框
+    const cavWireMat = new THREE.MeshBasicMaterial({
+      color: 0x0f172a,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.16
+    });
+    const cavWire = new THREE.Mesh(cavGeom, cavWireMat);
+
+    // 2. 原管件半透明外壳
+    const origOpacity = parseInt(document.getElementById("rngOrigOpacity").value, 10) / 100;
+    const origMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.55,
+      metalness: 0.15,
+      transparent: origOpacity < 0.99,
+      opacity: origOpacity,
+      depthWrite: origOpacity >= 0.99,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1
+    });
+    const origMesh = new THREE.Mesh(origGeomShared, origMat);
+    const origWire = new THREE.Mesh(
+      origGeomShared,
+      new THREE.MeshBasicMaterial({ color: 0x475569, wireframe: true, transparent: true, opacity: 0.22 })
+    );
+
+    // 3. 分色站位环
+    const ringsGroup = new THREE.Group();
+    (d.skeleton.rings || []).forEach(rObj => {
+      if (!rObj.pts || rObj.pts.length < 3) return;
+      const closed = [...rObj.pts, rObj.pts[0]];
+      const col = new THREE.Color(ZONE_COLORS[rObj.zone] || "#2563eb");
+      ringsGroup.add(makePolyline(closed, col, 0.85));
+    });
+
+    // 4. 当前激活站位：高亮环 + 法向切平面片 + 法向箭头
+    const activeGroup = new THREE.Group();
+
+    // 5. 世界坐标轴与 xOy 平面
+    const axesGroup = buildAxesAndPlane(bbox);
+
+    stage3.rootGroup.add(cavMesh, cavWire, origMesh, origWire, ringsGroup, activeGroup, axesGroup);
+    objs3 = { cavGeom, cavMesh, cavMat, cavWire, origMesh, origMat, origWire, ringsGroup, activeGroup, axesGroup };
+
+    updateStage3ActiveStation();
+    applyStage3VisibilityAndClipping();
+  }
+
+  function updateStage3ActiveStation() {
+    if (!stage3 || !objs3.activeGroup) return;
+    const ag = objs3.activeGroup;
+    disposeGroupChildren(ag);
+
+    const d = curData();
+    const st = d.stations[currentStation];
+    if (!st) return;
+
+    // 3D 世界坐标环
+    const pos = new THREE.Vector3(...st.pos);
+    const nrm = new THREE.Vector3(...st.n).normalize();
+    const bu = new THREE.Vector3(...st.bu);
+    const bv = new THREE.Vector3(...st.bv);
+    const ringPts = (st.o || []).map(uv =>
+      pos.clone().addScaledVector(bu, uv[0]).addScaledVector(bv, uv[1])
+    );
+    const ringUnique = dedupVectors(ringPts, 1e-4, true);
+    if (ringUnique.length >= 3) {
+      const closedPts = [...ringUnique, ringUnique[0].clone()];
+      const ringGeom = new THREE.BufferGeometry().setFromPoints(closedPts);
+      ag.add(new THREE.Line(ringGeom, new THREE.LineBasicMaterial({ color: 0xfacc15 })));
+      const curve = new THREE.CatmullRomCurve3(ringUnique, true);
+      const tube = new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 40, 0.42, 6, true),
+        new THREE.MeshBasicMaterial({ color: 0xeab308 })
+      );
+      ag.add(tube);
+    }
+
+    // 半透明金色法向切平面方框（直观体现切刀面！）
+    const planeSize = Math.max((PART.bbox[4] - PART.bbox[1]) * 0.9, (PART.bbox[5] - PART.bbox[2]) * 1.6, 52);
+    const sqGeom = new THREE.PlaneGeometry(planeSize, planeSize);
+    const sqMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const planeMesh = new THREE.Mesh(sqGeom, sqMat);
+    const basisMat = new THREE.Matrix4().makeBasis(bu, bv, nrm);
+    planeMesh.position.copy(pos);
+    planeMesh.quaternion.setFromRotationMatrix(basisMat);
+    ag.add(planeMesh);
+
+    const framePts = [
+      pos.clone().addScaledVector(bu, -planeSize / 2).addScaledVector(bv, -planeSize / 2),
+      pos.clone().addScaledVector(bu, planeSize / 2).addScaledVector(bv, -planeSize / 2),
+      pos.clone().addScaledVector(bu, planeSize / 2).addScaledVector(bv, planeSize / 2),
+      pos.clone().addScaledVector(bu, -planeSize / 2).addScaledVector(bv, planeSize / 2),
+      pos.clone().addScaledVector(bu, -planeSize / 2).addScaledVector(bv, -planeSize / 2)
+    ];
+    ag.add(new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(framePts),
+      new THREE.LineBasicMaterial({ color: 0xd97706, transparent: true, opacity: 0.85 })
+    ));
+
+    // 法向箭头
+    ag.add(new THREE.ArrowHelper(nrm, pos, 28, 0xdc2626, 7, 3.5));
+
+    // 渐进复原截断 drawRange
+    const progressive = document.getElementById("chkProgressive").checked;
+    const triEnds = d.cav_mesh.tri_end || [];
+    if (progressive && triEnds.length > currentStation) {
+      objs3.cavGeom.setDrawRange(0, triEnds[currentStation]);
+    } else {
+      objs3.cavGeom.setDrawRange(0, Infinity);
+    }
+    stage3.requestRender();
+  }
+
+  function applyStage3VisibilityAndClipping() {
+    if (!stage3 || !objs3.cavMesh) return;
+    const showCav = document.getElementById("chkCavSolid").checked;
+    const cavMode = document.getElementById("selCavColor").value;
+    const showOrig = document.getElementById("chkOrigSolid").checked;
+    const origOp = parseInt(document.getElementById("rngOrigOpacity").value, 10) / 100;
+    document.getElementById("lblOrigOpacity").textContent = Math.round(origOp * 100) + "%";
+
+    objs3.cavMesh.visible = showCav;
+    objs3.cavWire.visible = document.getElementById("chkCavWire").checked;
+    objs3.origMesh.visible = showOrig;
+    objs3.origWire.visible = document.getElementById("chkOrigWire").checked;
+    objs3.ringsGroup.visible = document.getElementById("chkRings3").checked;
+    objs3.axesGroup.visible = document.getElementById("chkAxes3").checked;
+
+    const isHeat = cavMode === "heatmap" && objs3.cavGeom._rawDev && objs3.cavGeom._rawDev.length > 0;
+    objs3.cavMat.vertexColors = isHeat;
+    objs3.cavMat.color.setHex(isHeat ? 0xffffff : 0x3b82f6);
+    objs3.cavMat.needsUpdate = true;
+    document.getElementById("colorbar3").style.display = isHeat ? "block" : "none";
+
+    objs3.origMat.opacity = origOp;
+    objs3.origMat.transparent = origOp < 0.99;
+    objs3.origMat.depthWrite = origOp >= 0.99;
+    objs3.origMat.needsUpdate = true;
+
+    // 剖切平面设置
+    const clipEnabled = document.getElementById("chkClip").checked;
+    const clipAxis = document.getElementById("selClipAxis").value;
+    const clipPct = parseInt(document.getElementById("rngClipPos").value, 10) / 100;
+    const clipFlip = document.getElementById("chkClipFlip").checked;
+    const clipOrigOnly = document.getElementById("chkClipOrigOnly").checked;
+    const bbox = PART.bbox || [0, -20, -20, 400, 20, 20];
+
+    let axIdx = 2;
+    const nVec = new THREE.Vector3(0, 0, -1);
+    if (clipAxis === "x") { axIdx = 0; nVec.set(-1, 0, 0); }
+    else if (clipAxis === "y") { axIdx = 1; nVec.set(0, -1, 0); }
+    if (clipFlip) nVec.negate();
+    const coord = bbox[axIdx] + clipPct * (bbox[axIdx + 3] - bbox[axIdx]);
+    // 平面方程 n·p + constant = 0 => constant = -n[axIdx]*coord
+    clipPlane.normal.copy(nVec);
+    clipPlane.constant = -nVec.getComponent(axIdx) * coord;
+
+    const activePlanes = clipEnabled ? [clipPlane] : [];
+    objs3.origMat.clippingPlanes = activePlanes;
+    objs3.cavMat.clippingPlanes = (clipEnabled && !clipOrigOnly) ? activePlanes : [];
+    stage3.requestRender();
+  }
+
+  // 面板 3 交互绑定
+  document.querySelectorAll("[data-cam3]").forEach(btn => {
+    btn.addEventListener("click", () => setPresetCamera(stage3, btn.dataset.cam3, PART.bbox));
+  });
+  ["chkCavSolid", "selCavColor", "chkOrigSolid", "rngOrigOpacity", "chkOrigWire",
+   "chkCavWire", "chkRings3", "chkAxes3", "chkClip", "selClipAxis", "rngClipPos",
+   "chkClipFlip", "chkClipOrigOnly"].forEach(id => {
+    document.getElementById(id).addEventListener("input", applyStage3VisibilityAndClipping);
+    document.getElementById(id).addEventListener("change", applyStage3VisibilityAndClipping);
+  });
+  document.getElementById("selHeatScale").addEventListener("change", () => {
+    if (objs3.cavGeom) {
+      const sc = computeHeatmapScale();
+      applyHeatmapColors(objs3.cavGeom, sc);
+      document.getElementById("cbScaleLbl").textContent = `±${sc.toFixed(2)} mm`;
+      document.getElementById("cbMin").textContent = `-${sc.toFixed(2)} (内偏)`;
+      document.getElementById("cbMax").textContent = `+${sc.toFixed(2)} (外偏)`;
+      stage3.requestRender();
+    }
+  });
+  document.getElementById("chkProgressive").addEventListener("change", updateStage3ActiveStation);
+
+  document.getElementById("btnHalfCut").addEventListener("click", () => {
+    document.getElementById("chkClip").checked = true;
+    document.getElementById("selClipAxis").value = "z";
+    document.getElementById("rngClipPos").value = 50;
+    document.getElementById("chkClipFlip").checked = false;
+    document.getElementById("chkClipOrigOnly").checked = true;
+    document.getElementById("chkOrigSolid").checked = true;
+    document.getElementById("rngOrigOpacity").value = 85;
+    applyStage3VisibilityAndClipping();
+  });
+  document.getElementById("btnOffCut").addEventListener("click", () => {
+    document.getElementById("chkClip").checked = false;
+    document.getElementById("rngOrigOpacity").value = 30;
+    applyStage3VisibilityAndClipping();
+  });
+
+  function setStageTheme(light) {
+    const bg = light ? 0xf8fafc : 0x0f172a;
+    [stage3, stage4].forEach(st => {
+      if (!st) return;
+      st.scene.background = new THREE.Color(bg);
+      st.requestRender();
+    });
+    document.getElementById("btnThemeLight").classList.toggle("active", light);
+    document.getElementById("btnThemeDark").classList.toggle("active", !light);
+  }
+  document.getElementById("btnThemeLight").addEventListener("click", () => setStageTheme(true));
+  document.getElementById("btnThemeDark").addEventListener("click", () => setStageTheme(false));
+
+  // -------------------- 面板 4：全管 3D 骨架与型线 --------------------
+  const stage4 = createWebGLStage("host4");
+  let objs4 = {};
+
+  function rebuildStage4ForAlg() {
+    if (!stage4) return;
+    disposeGroupChildren(stage4.rootGroup);
+
+    const d = curData();
+    const sk = d.skeleton || {};
+    const bbox = PART.bbox || [0, -20, -20, 400, 20, 20];
+
+    // 1. 原管件极淡外框
+    const shell = new THREE.Mesh(
+      origGeomShared,
+      new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        roughness: 0.7,
+        transparent: true,
+        opacity: 0.14,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      })
+    );
+
+    // 2. 分色站位环
+    const ringsGroup = new THREE.Group();
+    (sk.rings || []).forEach(rObj => {
+      if (!rObj.pts || rObj.pts.length < 3) return;
+      ringsGroup.add(makePolyline([...rObj.pts, rObj.pts[0]], ZONE_COLORS[rObj.zone] || "#2563eb", 0.75));
+    });
+
+    // 3. 中心线轨迹
+    const clGroup = new THREE.Group();
+    (sk.centerline_segments || []).forEach(seg => {
+      if (seg.pts && seg.pts.length >= 2) {
+        clGroup.add(makeThickTubeLine(seg.pts, ZONE_COLORS[seg.zone] || "#2563eb", 0.7));
+      }
+    });
+
+    // 4. 算法 C：xOy 上/下型线 + 法向切刀箭头
+    const profGroup = new THREE.Group();
+    const pl = sk.profile_lines;
+    const chip4Profile = document.getElementById("chip4Profile");
+    const legendParts = [
+      `<span><i class="dot" style="background:#059669"></i>大径直管段</span>`,
+      `<span><i class="dot" style="background:#2563eb"></i>主体实测</span>`,
+      `<span><i class="dot" style="background:#d97706"></i>端部外推</span>`
+    ];
+    if (pl && pl.upper && pl.lower) {
+      const refSide = pl.reference_side;
+      const rUp = refSide === "upper" ? 1.55 : 0.75;
+      const rLo = refSide === "lower" ? 1.55 : 0.75;
+      if (pl.upper.pts && pl.upper.pts.length >= 2) {
+        profGroup.add(makeThickTubeLine(pl.upper.pts, 0xdb2777, rUp));
+      }
+      if (pl.lower.pts && pl.lower.pts.length >= 2) {
+        profGroup.add(makeThickTubeLine(pl.lower.pts, 0x10b981, rLo));
+      }
+      (pl.normal_samples || []).forEach(sp => {
+        const origin = new THREE.Vector3(...sp.ref);
+        const dir = new THREE.Vector3(...sp.n).normalize();
+        profGroup.add(new THREE.ArrowHelper(dir, origin, 18, 0x7c3aed, 5, 2.5));
+      });
+      chip4Profile.style.display = "block";
+      const refCn = refSide === "upper" ? "上型线 (+Y 侧)" : "下型线 (-Y 侧)";
+      const isManual = pl.reference_mode && pl.reference_mode !== "shorter";
+      const refLen = Number(pl.reference_length_mm ?? pl.shorter_length_mm).toFixed(2);
+      chip4Profile.textContent =
+        isManual
+          ? `算法 C：上型线=${Number(pl.upper.length_mm).toFixed(2)}mm | 下型线=${Number(pl.lower.length_mm).toFixed(2)}mm → 手动指定基准：${refCn} ${refLen}mm（较短侧为${pl.shorter_side === "upper" ? "上型线" : "下型线"}）`
+          : `算法 C：上型线=${Number(pl.upper.length_mm).toFixed(2)}mm | 下型线=${Number(pl.lower.length_mm).toFixed(2)}mm → 自动取较短基准：${refCn}`;
+      legendParts.push(`<span><i class="dot" style="background:#db2777"></i>上型线 (+Y)${refSide === "upper" ? "【基准】" : ""}</span>`);
+      legendParts.push(`<span><i class="dot" style="background:#10b981"></i>下型线 (-Y)${refSide === "lower" ? "【基准】" : ""}</span>`);
+    } else {
+      chip4Profile.style.display = "none";
+    }
+    document.getElementById("legend4").innerHTML = legendParts.join("");
+
+    // 5. 大径端直管段切分盘与轴线
+    const straightGroup = new THREE.Group();
+    const le = (sk.straight_end && sk.straight_end.large_end) || {};
+    if (le.trimmed && le.cut_point && le.end_point && le.axis) {
+      const pEnd = new THREE.Vector3(...le.end_point);
+      const pCut = new THREE.Vector3(...le.cut_point);
+      const ax = new THREE.Vector3(...le.axis).normalize();
+      const len = pCut.distanceTo(pEnd);
+      if (len > 0.5) {
+        straightGroup.add(new THREE.ArrowHelper(ax, pEnd, len + 10, 0x059669, 9, 4.5));
+      }
+      const diskRadius = Math.max((bbox[4] - bbox[1]) * 0.7, 36);
+      const disk = new THREE.Mesh(
+        new THREE.CircleGeometry(diskRadius, 48),
+        new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
+      );
+      disk.position.copy(pCut);
+      disk.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), ax);
+      straightGroup.add(disk);
+
+      const ringEdgePts = [];
+      const tmpU = Math.abs(ax.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const uAx = new THREE.Vector3().crossVectors(ax, tmpU).normalize();
+      const vAx = new THREE.Vector3().crossVectors(ax, uAx).normalize();
+      for (let i = 0; i <= 48; i++) {
+        const ang = (i / 48) * Math.PI * 2;
+        ringEdgePts.push(pCut.clone().addScaledVector(uAx, Math.cos(ang) * diskRadius).addScaledVector(vAx, Math.sin(ang) * diskRadius));
+      }
+      straightGroup.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(ringEdgePts),
+        new THREE.LineBasicMaterial({ color: 0xdc2626 })
+      ));
+    }
+
+    const activeRing4 = new THREE.Group();
+    const axesGroup = buildAxesAndPlane(bbox);
+
+    stage4.rootGroup.add(shell, ringsGroup, clGroup, profGroup, straightGroup, activeRing4, axesGroup);
+    objs4 = { shell, ringsGroup, clGroup, profGroup, straightGroup, activeRing4, axesGroup };
+
+    updateStage4ActiveStation();
+    applyStage4Visibility();
+  }
+
+  function updateStage4ActiveStation() {
+    if (!stage4 || !objs4.activeRing4) return;
+    const g = objs4.activeRing4;
+    disposeGroupChildren(g);
+    const st = curData().stations[currentStation];
+    if (!st) return;
+    const pos = new THREE.Vector3(...st.pos);
+    const bu = new THREE.Vector3(...st.bu);
+    const bv = new THREE.Vector3(...st.bv);
+    const pts = dedupVectors(
+      (st.o || []).map(uv => pos.clone().addScaledVector(bu, uv[0]).addScaledVector(bv, uv[1])),
+      1e-4,
+      true
+    );
+    if (pts.length >= 3) {
+      const curve = new THREE.CatmullRomCurve3(pts, true);
+      g.add(new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 36, 0.55, 6, true),
+        new THREE.MeshBasicMaterial({ color: 0xeab308 })
+      ));
+    }
+    stage4.requestRender();
+  }
+
+  function applyStage4Visibility() {
+    if (!stage4 || !objs4.shell) return;
+    objs4.shell.visible = document.getElementById("chk4Shell").checked;
+    objs4.ringsGroup.visible = document.getElementById("chk4Rings").checked;
+    objs4.clGroup.visible = document.getElementById("chk4Centerline").checked;
+    objs4.profGroup.visible = document.getElementById("chk4Profile").checked;
+    objs4.straightGroup.visible = document.getElementById("chk4Straight").checked;
+    objs4.axesGroup.visible = document.getElementById("chk4Plane").checked;
+    stage4.requestRender();
+  }
+
+  document.querySelectorAll("[data-cam4]").forEach(btn => {
+    btn.addEventListener("click", () => setPresetCamera(stage4, btn.dataset.cam4, PART.bbox));
+  });
+  ["chk4Shell", "chk4Rings", "chk4Centerline", "chk4Profile", "chk4Straight", "chk4Plane"].forEach(id => {
+    document.getElementById(id).addEventListener("change", applyStage4Visibility);
+  });
+
+  // -------------------- 右侧诊断卡片填充 --------------------
+  function renderSideDiagnostics() {
+    const d = curData();
+    const ds = d.dev_stat || {};
+    const cell = (lbl, val) => `<div class="stat-cell"><div class="lbl">${lbl}</div><div class="val">${val}</div></div>`;
+    if (ds.tn !== undefined) {
+      document.getElementById("devQualityTag").textContent = `主体 ${ds.tn} 点 · 端面外伸 ${ds.overhang} mm`;
+      document.getElementById("devStatGrid").innerHTML = [
+        cell("主体 P50 中位偏差", `${Number(ds.tp50).toFixed(3)} mm`),
+        cell("主体 P95 偏差", `${Number(ds.tp95).toFixed(3)} mm`),
+        cell("主体 P99 偏差", `${Number(ds.tp99).toFixed(3)} mm`),
+        cell("主体有符号均值", `${Number(ds.tmean).toFixed(3)} mm`),
+        cell("主体范围 (Min..Max)", `${Number(ds.tmin).toFixed(2)} .. ${Number(ds.tmax).toFixed(2)}`),
+        cell("全管极端值 (含端面)", `${Number(ds.min).toFixed(2)} .. ${Number(ds.max).toFixed(2)}`)
+      ].join("");
+    } else {
+      document.getElementById("devStatGrid").innerHTML = `<div style="grid-column:1/-1;color:#94a3b8">暂无偏差统计</div>`;
+    }
+
+    const stEnd = (d.skeleton && d.skeleton.straight_end) || {};
+    const le = stEnd.large_end || {};
+    const se = stEnd.small_end || {};
+    const canon = PART.canonical || {};
+    const diagLines = [
+      `<div>• <strong>小径端心</strong>：规范于原点 O(0,0,0)；<strong>大径端</strong>：沿 +X 轴；<strong>弯曲面</strong>：位于 xOy 平面拱向 +Y。</div>`,
+      `<div>• <strong>弦长 / 最大侧偏</strong>：${Number(canon.chord_length_mm || 0).toFixed(2)} mm / ${Number(canon.max_lateral_mm || 0).toFixed(2)} mm</div>`
+    ];
+    if (le.trimmed) {
+      const ax = le.axis || [-1, 0, 0];
+      const tiltDeg = (Math.acos(Math.min(1, Math.max(-1, Math.abs(ax[0])))) * 180 / Math.PI).toFixed(1);
+      diagLines.push(`<div style="color:#047857">• <strong>大径直管段已切分独立测量</strong>：长 <b>${Number(le.length_mm).toFixed(2)} mm</b>（与 X 轴夹角约 ${tiltDeg}°），并入 0～${Number(le.length_mm).toFixed(2)} mm（${le.merged_straight_stations || 0} 站）。</div>`);
+    } else {
+      diagLines.push(`<div>• <strong>大径端直管段</strong>：未检出需切分的端直管段。</div>`);
+    }
+    if (se.detected && se.length_mm > 0) {
+      diagLines.push(`<div style="color:#b45309">• <strong>小径端直管段提示</strong>：识别出约 ${Number(se.length_mm).toFixed(2)} mm 直管段（按工艺要求仅提示不切除）。</div>`);
+    }
+    if (d.fallback_mesh) {
+      diagLines.push(`<div style="color:#b91c1c">• <strong>注</strong>：B-rep 放样触发网格兜底：${d.loft_error || ""}</div>`);
+    }
+    document.getElementById("straightDiagBox").innerHTML = diagLines.join("");
+
+    const sc = d.step_cav || {};
+    const sb = d.step_comb || {};
+    let stepHtml = "";
+    if (sc.file) {
+      stepHtml += `<a class="step-dl-btn" href="${sc.file}" download>下载复原外径型腔 (${sc.kb} KB · ${sc.bodies} 实体)</a>`;
+    }
+    if (sb.file) {
+      stepHtml += `<a class="step-dl-btn secondary" href="${sb.file}" download>下载「复原+原管件」对比 (${sb.kb} KB · ${sb.bodies} 实体)</a>`;
+    }
+    if (!stepHtml) stepHtml = `<div style="color:#94a3b8">当前运行跳过 STEP 导出</div>`;
+    document.getElementById("stepExportBox").innerHTML = stepHtml;
+
+    const warns = d.warnings || [];
+    document.getElementById("warnList").innerHTML = warns.length
+      ? warns.map(w => `<li>${w}</li>`).join("")
+      : "<li>所有测量检查项通过。</li>";
+  }
+
+  // -------------------- 全局站位同步与动画 --------------------
+  function setActiveStation(idx, fromScroll = false) {
+    const sts = curData().stations;
+    if (!sts.length) return;
+    currentStation = Math.max(0, Math.min(sts.length - 1, idx));
+    document.getElementById("stationSlider2").value = currentStation;
+    document.getElementById("stationSlider3").value = currentStation;
+    renderStationDetail();
+    if (!fromScroll) scrollThumbIntoView(currentStation);
+    renderThumbGrid();
+    drawCurveChart("canvasPerim", "p", "mm", "hoverPerim");
+    drawCurveChart("canvasWall", "t", "mm", "hoverWall");
+    updateStage3ActiveStation();
+    updateStage4ActiveStation();
+  }
+
+  document.getElementById("stationSlider2").addEventListener("input", e => setActiveStation(parseInt(e.target.value, 10)));
+  document.getElementById("stationSlider3").addEventListener("input", e => setActiveStation(parseInt(e.target.value, 10)));
+  document.getElementById("btnPrev1").addEventListener("click", () => setActiveStation(currentStation - 1));
+  document.getElementById("btnNext1").addEventListener("click", () => setActiveStation(currentStation + 1));
+  document.getElementById("btnPrev10").addEventListener("click", () => setActiveStation(currentStation - 10));
+  document.getElementById("btnNext10").addEventListener("click", () => setActiveStation(currentStation + 10));
+
+  function stopPlay() {
+    playing = false;
+    if (playTimer) clearInterval(playTimer);
+    playTimer = null;
+    document.getElementById("btnPlayLoft").textContent = "▶ 演示逐站复原";
+  }
+
+  document.getElementById("btnPlayLoft").addEventListener("click", () => {
+    if (playing) {
+      stopPlay();
+      return;
+    }
+    const sts = curData().stations;
+    if (!sts.length) return;
+    document.getElementById("chkProgressive").checked = true;
+    if (currentStation >= sts.length - 2) currentStation = 0;
+    playing = true;
+    document.getElementById("btnPlayLoft").textContent = "⏸ 暂停动画";
+    const step = Math.max(1, Math.round(sts.length / 95));
+    playTimer = setInterval(() => {
+      if (currentStation + step >= sts.length - 1) {
+        setActiveStation(sts.length - 1);
+        stopPlay();
+      } else {
+        setActiveStation(currentStation + step);
+      }
+    }, 45);
+  });
+
+  // -------------------- 面板 5：多算法对比 --------------------
+  const CMP_METRICS = [
+    { k: "length", label: "全长（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "stations", label: "有效站数", fmt: v => String(v) },
+    { k: "loft_rings_count", label: "放样环数（型腔）", fmt: v => String(v) },
+    { k: "t_median", label: "壁厚中位（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "t_min", label: "壁厚最小（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "t_max", label: "壁厚最大（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "d_min", label: "等效外径最小（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "d_max", label: "等效外径最大（mm）", fmt: v => fmtNum(v, 3) },
+    { k: "coverage_ratio", label: "截面覆盖率", fmt: v => (v == null ? "—" : (v * 100).toFixed(2) + " %") },
+    { k: "extrapolated_count", label: "端部外推站数", fmt: v => (v == null ? "—" : String(v)) },
+    { k: "bbox_dim", label: "包围盒尺寸 XYZ（mm）", fmt: v => (Array.isArray(v) ? v.map(x => fmtNum(x, 2)).join(" × ") : "—") },
+    { k: "volume", label: "体积（mm³）", fmt: v => (v == null ? "—" : Math.round(v).toLocaleString()) },
+    { k: "station_axis_definition", label: "站位轴定义", txt: true },
+    { k: "center_definition", label: "中心线定义", txt: true },
+    { k: "review", label: "需人工复核", fmt: v => (v ? "是" : "否") },
+  ];
+
+  let cmpAxisMode = "frac";   // frac | abs
+
+  function fmtNum(v, n) {
+    if (v == null || Number.isNaN(v)) return "—";
+    return Number(v).toFixed(n);
+  }
+
+  function cmpAxis(pair) {
+    if (cmpAxisMode === "abs") {
+      return {
+        axis: pair.abs_axis || [],
+        tA: pair.t_a_abs, tB: pair.t_b_abs, tD: pair.t_diff_abs, tS: pair.t_stat_abs,
+        dA: pair.d_eq_a_abs, dB: pair.d_eq_b_abs, dD: pair.d_eq_diff_abs, dS: pair.d_eq_stat_abs,
+        xLabel: "绝对弧长 s（mm）", xFmt: v => v.toFixed(0),
+      };
+    }
+    return {
+      axis: pair.frac_axis || [],
+      tA: pair.t_a_frac, tB: pair.t_b_frac, tD: pair.t_diff_frac, tS: pair.t_stat_frac,
+      dA: pair.d_eq_a_frac, dB: pair.d_eq_b_frac, dD: pair.d_eq_diff_frac, dS: pair.d_eq_stat_frac,
+      xLabel: "轴向相对位置（%）", xFmt: v => (v * 100).toFixed(0),
+    };
+  }
+
+  function drawCmpOverlay(canvas, xs, seriesList, yUnit, xFmt, xLabel) {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(280, Math.floor(rect.width || canvas.parentElement.clientWidth - 20));
+    const h = 216;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const allY = [];
+    seriesList.forEach(s => (s.y || []).forEach(v => { if (Number.isFinite(v)) allY.push(v); }));
+    if (!xs.length || !allY.length) return;
+    let yMin = Math.min(...allY), yMax = Math.max(...allY);
+    const pad = Math.max((yMax - yMin) * 0.12, 0.02);
+    yMin -= pad; yMax += pad;
+    const xMin = xs[0], xMax = xs[xs.length - 1];
+
+    const padL = 54, padR = 14, padT = 12, padB = 30;
+    const pw = w - padL - padR, ph = h - padT - padB;
+    const xOf = v => padL + ((v - xMin) / Math.max(xMax - xMin, 1e-9)) * pw;
+    const yOf = v => padT + ph - ((v - yMin) / Math.max(yMax - yMin, 1e-9)) * ph;
+
+    ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b"; ctx.font = "10px Consolas, monospace";
+    for (let i = 0; i <= 4; i++) {
+      const yv = yMin + (yMax - yMin) * (i / 4), yy = yOf(yv);
+      ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+      ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillText(yv.toFixed(2), padL - 5, yy);
+    }
+    for (let i = 0; i <= 5; i++) {
+      const xv = xMin + (xMax - xMin) * (i / 5), xx = xOf(xv);
+      ctx.beginPath(); ctx.moveTo(xx, padT); ctx.lineTo(xx, padT + ph); ctx.stroke();
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText(xFmt(xv), xx, padT + ph + 6);
+    }
+    ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(xLabel + " / " + yUnit, padL + pw / 2, h - 2);
+
+    seriesList.forEach(s => {
+      ctx.save();
+      ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 2;
+      if (s.dash) ctx.setLineDash(s.dash);
+      ctx.beginPath();
+      let started = false;
+      (s.y || []).forEach((yv, i) => {
+        if (!Number.isFinite(yv)) { started = false; return; }
+        const x = xOf(xs[i]), y = yOf(yv);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      });
+      ctx.stroke(); ctx.restore();
+    });
+  }
+
+  function drawCmpDiff(canvas, xs, diff, stat, xFmt, xLabel, unit) {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(280, Math.floor(rect.width || canvas.parentElement.clientWidth - 20));
+    const h = 216;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const vals = (diff || []).filter(v => Number.isFinite(v));
+    if (!xs.length) return;
+    let lim = 1e-6;
+    vals.forEach(v => { lim = Math.max(lim, Math.abs(v)); });
+    if (stat && Number.isFinite(stat.p95)) lim = Math.max(lim, stat.p95);
+    lim *= 1.15;
+    const yMin = -lim, yMax = lim;
+    const xMin = xs[0], xMax = xs[xs.length - 1];
+    const dec = lim >= 0.5 ? 2 : (lim >= 0.05 ? 3 : 4);
+
+    const padL = 54, padR = 14, padT = 12, padB = 30;
+    const pw = w - padL - padR, ph = h - padT - padB;
+    const xOf = v => padL + ((v - xMin) / Math.max(xMax - xMin, 1e-9)) * pw;
+    const yOf = v => padT + ph - ((v - yMin) / Math.max(yMax - yMin, 1e-9)) * ph;
+
+    ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b"; ctx.font = "10px Consolas, monospace";
+    for (let i = 0; i <= 4; i++) {
+      const yv = yMin + (yMax - yMin) * (i / 4), yy = yOf(yv);
+      ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+      ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      const shown = Math.abs(yv) < Math.pow(10, -dec) / 2 ? 0 : yv;
+      ctx.fillText(shown.toFixed(dec), padL - 5, yy);
+    }
+    for (let i = 0; i <= 5; i++) {
+      const xv = xMin + (xMax - xMin) * (i / 5), xx = xOf(xv);
+      ctx.beginPath(); ctx.moveTo(xx, padT); ctx.lineTo(xx, padT + ph); ctx.stroke();
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText(xFmt(xv), xx, padT + ph + 6);
+    }
+
+    // ±P95 包络
+    if (stat && Number.isFinite(stat.p95)) {
+      [stat.p95, -stat.p95].forEach(v => {
+        ctx.save();
+        ctx.strokeStyle = "rgba(217,119,6,0.75)";
+        ctx.setLineDash([6, 4]); ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(padL, yOf(v)); ctx.lineTo(padL + pw, yOf(v)); ctx.stroke();
+        ctx.restore();
+      });
+    }
+    // 零线
+    ctx.strokeStyle = "#cbd5e1"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, yOf(0)); ctx.lineTo(padL + pw, yOf(0)); ctx.stroke();
+
+    ctx.save();
+    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let started = false;
+    (diff || []).forEach((v, i) => {
+      if (!Number.isFinite(v)) { started = false; return; }
+      const x = xOf(xs[i]), y = yOf(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
+    ctx.stroke(); ctx.restore();
+
+    ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(xLabel + " / 差值 " + unit, padL + pw / 2, h - 2);
+  }
+
+  function renderAlgCompare() {
+    const cmp = PART.alg_compare || {};
+    const algs = cmp.algs || [];
+    const basic = cmp.basic || {};
+    const tag = document.getElementById("cmpAlgTag");
+    if (tag) {
+      tag.textContent = algs.length
+        ? `参与对比算法：${algs.join(" / ")}${cmp.excluded_alg ? "（已排除算法 " + cmp.excluded_alg + "）" : ""}`
+        : "该管件仅一种算法可测，无横向对比";
+    }
+
+    const tbl = document.getElementById("cmpBasicTable");
+    if (tbl) {
+      if (!algs.length) {
+        tbl.innerHTML = `<thead><tr><th>指标</th><th>—</th></tr></thead>`;
+      } else {
+        const head = [`<thead><tr><th>指标</th>`,
+          ...algs.map(a => `<th style="color:${ALG_COLORS[a] || "#334155"}">算法 ${a}</th>`),
+          algs.length > 1 ? `<th>极差（max−min）</th>` : "",
+          `</tr></thead>`].join("");
+        const rows = CMP_METRICS.map(m => {
+          const cells = algs.map(a => {
+            const v = (basic[a] || {})[m.k];
+            if (m.txt) return `<td class="txt">${v ? String(v) : "—"}</td>`;
+            if (m.k === "review") return `<td>${(basic[a] || {}).requires_review ? "是" : "否"}</td>`;
+            return `<td>${m.fmt(v)}</td>`;
+          });
+          let rangeCell = "";
+          if (algs.length > 1) {
+            if (m.k === "bbox_dim") {
+              const dims = algs.map(a => (basic[a] || {}).bbox_dim || []);
+              const rng = [0, 1, 2].map(i => {
+                const vs = dims.map(d => d[i]).filter(v => Number.isFinite(v));
+                return vs.length > 1 ? Math.max(...vs) - Math.min(...vs) : NaN;
+              });
+              rangeCell = `<td class="range">${rng.map(r => Number.isFinite(r) ? r.toFixed(2) : "—").join(" / ")}</td>`;
+            } else if (!m.txt && m.k !== "review" && m.k !== "stations" && m.k !== "loft_rings_count") {
+              const vs = algs.map(a => (basic[a] || {})[m.k]).filter(v => Number.isFinite(v));
+              rangeCell = `<td class="range">${vs.length > 1 ? fmtNum(Math.max(...vs) - Math.min(...vs), 3) : "—"}</td>`;
+            } else {
+              rangeCell = `<td class="range">—</td>`;
+            }
+          }
+          return `<tr><td>${m.label}</td>${cells.join("")}${rangeCell}</tr>`;
+        }).join("");
+        tbl.innerHTML = head + `<tbody>${rows}</tbody>`;
+      }
+    }
+
+    const notesEl = document.getElementById("cmpNotes");
+    if (notesEl) {
+      const notes = (cmp.notes || []).filter(Boolean);
+      if (notes.length) {
+        notesEl.style.display = "";
+        notesEl.innerHTML = `<strong>说明：</strong><ul>${notes.map(n => `<li>${n}</li>`).join("")}</ul>`;
+      } else {
+        notesEl.style.display = "none";
+      }
+    }
+
+    const host = document.getElementById("cmpPairs");
+    if (!host) return;
+    const pairs = cmp.pairs || [];
+    if (!pairs.length) {
+      host.innerHTML = `<div style="margin-top:14px;color:#94a3b8;font-size:12.5px">该管件只有一种算法测出结果，没有可对比的算法组合。</div>`;
+      return;
+    }
+    host.innerHTML = pairs.map((p, pi) => {
+      const ax = cmpAxis(p);
+      const statTxtOf = st => {
+        if (!st || !Number.isFinite(st.p95)) return "—";
+        const p95 = st.p95, mx = st.max;
+        const d = v => (v >= 0.5 ? v.toFixed(2) : v >= 0.05 ? v.toFixed(3) : v >= 0.005 ? v.toFixed(4) : v.toExponential(2));
+        return `P95 ≈ ${d(p95)} mm · max ≈ ${d(mx)} mm`;
+      };
+      const statTxt = statTxtOf(cmpAxisMode === "abs" ? p.t_stat_abs : p.t_stat_frac);
+      const statDTxt = statTxtOf(cmpAxisMode === "abs" ? p.d_eq_stat_abs : p.d_eq_stat_frac);
+      return `
+        <div class="cmp-pair">
+          <div class="cmp-pair-hd">
+            <strong>算法 ${p.a} ↔ 算法 ${p.b}</strong>
+            <span class="cmp-stat">全长差 <b>${Number(p.length_diff || 0).toFixed(3)} mm</b></span>
+            <span class="cmp-stat">${p.a}: <b>${Number(p.length_a || 0).toFixed(3)}</b> mm / ${p.b}: <b>${Number(p.length_b || 0).toFixed(3)}</b> mm</span>
+            <span class="cmp-stat">公共轴向重叠段 <b>${Number(p.overlap_mm || 0).toFixed(2)} mm</b></span>
+          </div>
+          <div class="cmp-charts">
+            <div class="cmp-chart-box">
+              <div class="cmp-chart-title">壁厚逐站对比 <span class="hint">${p.a} 实线 / ${p.b} 虚线</span></div>
+              <canvas class="cmp-canvas" id="cmpT-ov-${pi}"></canvas>
+              <div class="cmp-legend">
+                <span><i style="background:${ALG_COLORS[p.a] || "#64748b"}"></i>算法 ${p.a}</span>
+                <span><i style="background:${ALG_COLORS[p.b] || "#0ea5e9"}"></i>算法 ${p.b}</span>
+              </div>
+            </div>
+            <div class="cmp-chart-box">
+              <div class="cmp-chart-title">壁厚差值（${p.a} − ${p.b}） <span class="hint">${statTxt}</span></div>
+              <canvas class="cmp-canvas" id="cmpT-df-${pi}"></canvas>
+              <div class="cmp-legend"><span><i style="background:#dc2626"></i>差值</span><span><i style="background:#d97706"></i>±P95</span></div>
+            </div>
+            <div class="cmp-chart-box">
+              <div class="cmp-chart-title">等效外径逐站对比 <span class="hint">${p.a} 实线 / ${p.b} 虚线</span></div>
+              <canvas class="cmp-canvas" id="cmpD-ov-${pi}"></canvas>
+              <div class="cmp-legend">
+                <span><i style="background:${ALG_COLORS[p.a] || "#64748b"}"></i>算法 ${p.a}</span>
+                <span><i style="background:${ALG_COLORS[p.b] || "#0ea5e9"}"></i>算法 ${p.b}</span>
+              </div>
+            </div>
+            <div class="cmp-chart-box">
+              <div class="cmp-chart-title">等效外径差值（${p.a} − ${p.b}） <span class="hint">${statDTxt}</span></div>
+              <canvas class="cmp-canvas" id="cmpD-df-${pi}"></canvas>
+              <div class="cmp-legend"><span><i style="background:#dc2626"></i>差值</span><span><i style="background:#d97706"></i>±P95</span></div>
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+
+    pairs.forEach((p, pi) => {
+      const ax = cmpAxis(p);
+      drawCmpOverlay(document.getElementById(`cmpT-ov-${pi}`), ax.axis,
+        [{ y: ax.tA, color: ALG_COLORS[p.a] || "#64748b", width: 2.2 },
+         { y: ax.tB, color: ALG_COLORS[p.b] || "#0ea5e9", width: 1.8, dash: [6, 4] }],
+        "mm", ax.xFmt, ax.xLabel);
+      drawCmpDiff(document.getElementById(`cmpT-df-${pi}`), ax.axis, ax.tD,
+        cmpAxisMode === "abs" ? p.t_stat_abs : p.t_stat_frac, ax.xFmt, ax.xLabel, "mm");
+      drawCmpOverlay(document.getElementById(`cmpD-ov-${pi}`), ax.axis,
+        [{ y: ax.dA, color: ALG_COLORS[p.a] || "#64748b", width: 2.2 },
+         { y: ax.dB, color: ALG_COLORS[p.b] || "#0ea5e9", width: 1.8, dash: [6, 4] }],
+        "mm", ax.xFmt, ax.xLabel);
+      drawCmpDiff(document.getElementById(`cmpD-df-${pi}`), ax.axis, ax.dD,
+        cmpAxisMode === "abs" ? p.d_eq_stat_abs : p.d_eq_stat_frac, ax.xFmt, ax.xLabel, "mm");
+    });
+  }
+
+  // -------------------- 算法切换与初始化 --------------------
+  function switchAlgorithm(alg) {
+    stopPlay();
+    currentAlg = alg;
+    const sts = curData().stations;
+    const maxIdx = Math.max(0, sts.length - 1);
+    document.getElementById("stationSlider2").max = maxIdx;
+    document.getElementById("stationSlider3").max = maxIdx;
+    currentStation = Math.min(currentStation, maxIdx);
+
+    renderTopMeta();
+    renderSideDiagnostics();
+    rebuildStage3ForAlg();
+    rebuildStage4ForAlg();
+    setActiveStation(currentStation);
+  }
+
+  window.addEventListener("resize", () => {
+    drawCurveChart("canvasPerim", "p", "mm", "hoverPerim");
+    drawCurveChart("canvasWall", "t", "mm", "hoverWall");
+    renderStationDetail();
+    renderThumbGrid();
+    renderAlgCompare();
+  });
+
+  const cmpAxisSel = document.getElementById("cmpAxisMode");
+  if (cmpAxisSel) {
+    cmpAxisSel.addEventListener("change", () => {
+      cmpAxisMode = cmpAxisSel.value;
+      renderAlgCompare();
+    });
+  }
+
+  switchAlgorithm(currentAlg);
+  renderAlgCompare();
+  setPresetCamera(stage3, "iso", PART.bbox);
+  setPresetCamera(stage4, "xoy", PART.bbox);
+})();
+</script>
+</body>
+</html>

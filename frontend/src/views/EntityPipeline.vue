@@ -67,6 +67,31 @@
         <span class="panel-title">新增管件</span>
         <span class="hint">（可一次选多个 .stp/.step；同名文件覆盖旧件、件名保持一致；后台子进程测量，按本机核数自动分配、当前 {{ uploadParallel }} 路并行）</span>
       </template>
+      <GpuPluginBar scope="entity" compact />
+      <div class="upload-row" style="margin-bottom: 8px; gap: 14px; flex-wrap: wrap">
+        <span class="hint">测量算法：</span>
+        <el-radio-group v-model="measureAlgorithm" size="small" :disabled="uploading || running">
+          <el-radio-button value="A">A：中心线法向（默认）</el-radio-button>
+          <el-radio-button value="B">B：+X向切片</el-radio-button>
+          <el-radio-button value="C">C：型线法向</el-radio-button>
+        </el-radio-group>
+        <el-radio-group
+          v-if="measureAlgorithm === 'C'"
+          v-model="profileReference"
+          size="small"
+          :disabled="uploading || running"
+        >
+          <el-radio-button value="shorter">自动较短（默认）</el-radio-button>
+          <el-radio-button value="upper">上型线 (+Y)</el-radio-button>
+          <el-radio-button value="lower">下型线 (-Y)</el-radio-button>
+        </el-radio-group>
+        <el-switch
+          v-model="trimLargeStraight"
+          :disabled="uploading || running"
+          active-text="大径端直管段智能识别分离"
+          inactive-text="不切除直管段"
+        />
+      </div>
       <div class="upload-row">
         <el-upload
           ref="uploaderRef"
@@ -670,6 +695,11 @@
           <span>中心线 {{ profile.length_mm }} mm</span>
           <span>壁厚 {{ profile.wall.min_mm }}–{{ profile.wall.max_mm }} mm（中位 {{ profile.wall.median_mm }}）</span>
           <span>周长 {{ profile.perimeter.min_mm }}–{{ profile.perimeter.max_mm }} mm</span>
+          <el-tag v-if="profileStraightFill" size="small" type="info" class="seg-tag">
+            直线段预测量：判定 {{ profileStraightFill.probe_count }} 站 / 填充
+            {{ profileStraightFill.filled_stations }} 站（非实测）/ 节省
+            {{ profileStraightFill.saved_cuts }} 次切面
+          </el-tag>
         </div>
         <div class="chart-row">
           <div class="chart-box">
@@ -700,74 +730,68 @@
 
     <el-card shadow="never" class="page-card">
       <template #header>
-        <span class="panel-title">外径形腔路线</span>
-        <span class="hint">（每件可单独覆盖默认路线；影响下一次「运行」）</span>
+        <span class="panel-title">外径形腔配置（外壁实体Demo 新方法）</span>
+        <span class="hint">（统一直接从源 STEP 提取外壁，固定对齐坐标：小径端原点 O · 大径端 +X · 对称面 xOy）</span>
       </template>
       <div class="route-pref-row">
         <div class="route-pref-field">
-          <span class="route-pref-label">路线</span>
+          <span class="route-pref-label">分型模式</span>
           <el-select
-            v-model="routePref.impl"
+            v-model="routePref.parting_mode"
             :disabled="!currentPart || routePrefSaving"
-            style="width: 132px"
-            @change="(value) => changeRoutePref('impl', value)"
+            style="width: 210px"
+            @change="(value) => changeRoutePref('parting_mode', value)"
           >
-            <el-option v-for="impl in routePref.impls" :key="impl" :label="implLabel(impl)" :value="impl" />
+            <el-option label="1–2 截面最长竖直线段（默认）" value="ab" />
+            <el-option label="C–D 斜对角" value="cd" />
+            <el-option label="仅生成外壁实体" value="none" />
           </el-select>
-          <span class="hint">121 = v1 口径 + 参考保形，更慢但分型更稳</span>
         </div>
-        <div class="route-pref-field">
-          <span class="route-pref-label">方向</span>
+        <div v-if="routePref.parting_mode !== 'none'" class="route-pref-field">
+          <span class="route-pref-label">输出结构</span>
           <el-select
-            v-model="directionSelect"
+            v-model="routePref.parting_topology"
             :disabled="!currentPart || routePrefSaving"
-            style="width: 132px"
+            style="width: 195px"
+            @change="(value) => changeRoutePref('parting_topology', value)"
           >
-            <el-option
-              v-for="dir in routePref.directions"
-              :key="dir"
-              :label="directionLabel(dir)"
-              :value="dir"
-            />
-            <el-option label="手动角度（绕 Z）" value="angle" />
+            <el-option label="四面实体（拟合外壁，默认）" value="four" />
+            <el-option label="保留原曲面（实际分型边）" value="exact" />
           </el-select>
-          <span class="hint">auto = 平面弯取弯曲平面法向（直管回退对称轴）</span>
         </div>
-        <div class="route-pref-field">
-          <span class="route-pref-label">角度</span>
+        <div v-if="routePref.parting_mode === 'cd'" class="route-pref-field">
+          <span class="route-pref-label">斜对角角度</span>
           <el-input-number
-            v-model="manualAngle"
-            :min="-180"
-            :max="180"
+            v-model="routePref.parting_angle"
+            :min="-89"
+            :max="89"
             :step="1"
-            :precision="2"
+            :precision="1"
             size="small"
             :disabled="!currentPart || routePrefSaving"
             style="width: 120px"
           />
-          <el-button size="small" :loading="routePrefSaving" :disabled="!currentPart" @click="applyAngle">
+          <el-button size="small" :loading="routePrefSaving" :disabled="!currentPart" @click="applyShapingAngle">
             应用
           </el-button>
-          <span class="hint">° 绕 Z 轴、从 +X 逆时针为正（−27 ≈ 弯平面法向）</span>
+          <span class="hint">°（0° &lt; |角度| &lt; 90°）</span>
         </div>
       </div>
       <div class="route-pref-meta">
-        <el-tag v-if="routePref.effective" size="small" type="success">
-          生效：{{ routePref.effective.impl || routePref.impl }} · 端部口径
-          {{ routePref.effective.end_treatment || (routePref.impl === '121' ? 'v1' : 'c1') }}
+        <el-tag size="small" type="success">
+          生效：{{ shapingPrefSummary }} · 固定对齐坐标
         </el-tag>
         <el-tag v-if="routePrefSaving" size="small" type="info">保存中…</el-tag>
         <span v-if="routePrefLoading" class="hint">读取中…</span>
       </div>
       <div class="hint route-pref-note">
-        c1 = 按实测外径（默认）；121 = 与 2052 同路径的参考保形，分型更稳但耗时更长。
-        切换后下次「运行」生效，已存在的产物仍按缓存复用。
+        1–2 截面最长竖直线段 + 四面实体为默认方案；切换参数保存后下一次「运行」生效（会自动重算该件外径形腔）。
       </div>
     </el-card>
 
     <el-card shadow="never" class="page-card">
       <template #header>
-        <span class="panel-title">5 类模型与产物</span>
+        <span class="panel-title">{{ modelRows.length || 6 }} 类模型与产物</span>
         <span class="hint">（每类给出原模型 + 默认路线实体化件；缺失可点「运行」补齐）</span>
       </template>
       <el-table :data="modelRows" size="small" border stripe>
@@ -873,6 +897,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import GpuPluginBar from '@/components/GpuPluginBar.vue'
 import {
   downloadFile,
   getImportQueue,
@@ -909,6 +934,9 @@ const job = ref(null)
 const status = ref({})
 
 const plane = ref('xz')
+const measureAlgorithm = ref('A')
+const profileReference = ref('shorter')
+const trimLargeStraight = ref(true)
 const pickedFiles = ref([])
 const uploaderRef = ref(null)
 const uploading = ref(false)
@@ -926,28 +954,31 @@ const measurementLabel = computed(() => {
   if (Number.isFinite(grid) && grid > step + 1e-9) parts.push(`归档 ${grid} mm`)
   return parts.join(' / ')
 })
+/** 直线段预测量摘要：来自 /api/entity/profile 的 straight_fill 字段；旧接口没有该字段时为空。 */
+const profileStraightFill = computed(() => {
+  const stats = profile.value?.straight_fill || profile.value?.analysis_quality?.straight_fill
+  return stats && stats.enabled ? stats : null
+})
 const routePref = reactive({
   impl: 'c1',
   direction: 'auto',
+  parting_mode: 'ab',
+  parting_topology: 'four',
+  parting_angle: 45.0,
   effective: null,
   impls: ['c1', '121'],
   directions: ['auto', 'X', 'Y', 'Z'],
 })
 const routePrefLoading = ref(false)
 const routePrefSaving = ref(false)
-const manualAngle = ref(-27)
-const directionSelect = computed({
-  get() {
-    const value = String(routePref.direction || 'auto')
-    return value.startsWith('angle:') ? 'angle' : value
-  },
-  set(value) {
-    if (value === 'angle') {
-      applyAngle()
-    } else {
-      changeRoutePref('direction', value)
-    }
-  },
+const shapingPrefSummary = computed(() => {
+  const mode = routePref.parting_mode || 'ab'
+  const topo = routePref.parting_topology || 'four'
+  const ang = Number(routePref.parting_angle ?? 45)
+  if (mode === 'none') return '仅生成外壁实体'
+  const head = mode === 'ab' ? '1–2 截面最长竖直线段' : `C–D 斜对角 (${ang}°)`
+  const tail = topo === 'four' ? '四面实体' : '保留原曲面'
+  return `${head} · ${tail}`
 })
 
 const RUNNING_STATES = ['running', 'stopping', 'queued', 'pending']
@@ -1361,7 +1392,7 @@ async function maybeAutoGenerate() {
   const s = summary.value
   if (!s || s.error) return          // 没有测量结果，先不自动跑
   if (hasModelOutput()) return       // 已经有实体产物
-  ElMessage.info('检测到该件已测量、但还没有实体，自动开始生成 5 类模型…')
+  ElMessage.info(`检测到该件已测量、但还没有实体，自动开始生成 ${modelRows.value.length || 6} 类模型…`)
   const ok = await startRun()
   // 只有真的启动成功才记下；若是 409（正在上传测量）等失败，等上传结束后
   // loadFlow 会再进来重试，不会因为一次失败就永久跳过。
@@ -1391,6 +1422,9 @@ async function startRun() {
       routes: null,
       force: false,
       ensure_design: false,
+      algorithm: measureAlgorithm.value,
+      trim_large_straight: trimLargeStraight.value,
+      profile_reference: measureAlgorithm.value === 'C' ? profileReference.value : 'shorter',
     })
     if (!data.success) {
       ElMessage.error(data.message || '启动失败')
@@ -1622,9 +1656,17 @@ async function doUpload() {
   uploading.value = true
   uploadPercent.value = 0
   try {
-    const data = await uploadParts(pickedFiles.value, (percent) => {
-      uploadPercent.value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)))
-    })
+    const data = await uploadParts(
+      pickedFiles.value,
+      (percent) => {
+        uploadPercent.value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)))
+      },
+      {
+        algorithm: measureAlgorithm.value,
+        trimLargeStraight: trimLargeStraight.value,
+        profileReference: measureAlgorithm.value === 'C' ? profileReference.value : undefined,
+      },
+    )
     const submitted = Array.isArray(data?.tasks) ? data.tasks : []
     const count = Number(data?.count) || submitted.length || pickedFiles.value.length
     const parallel = Number(data?.parallel) || uploadParallel.value
@@ -1775,13 +1817,20 @@ function onPartChange() {
 
 function applyRoutePref(data) {
   const payload = data?.route_pref || data || {}
+  const modelPref = payload?.models?.['成型_外径形腔'] || {}
   if (payload.impl) routePref.impl = String(payload.impl)
-  if (payload.direction) {
-    routePref.direction = String(payload.direction)
-    if (routePref.direction.startsWith('angle:')) {
-      const value = Number.parseFloat(routePref.direction.slice(6))
-      if (Number.isFinite(value)) manualAngle.value = value
-    }
+  if (payload.direction) routePref.direction = String(payload.direction)
+  routePref.parting_mode = String(
+    data?.parting_mode || data?.effective?.parting_mode || modelPref.parting_mode || 'ab'
+  )
+  routePref.parting_topology = String(
+    data?.parting_topology || data?.effective?.parting_topology || modelPref.parting_topology || 'four'
+  )
+  const rawAng = data?.parting_angle ?? data?.effective?.parting_angle ?? modelPref.parting_angle
+  if (rawAng !== undefined && rawAng !== null && Number.isFinite(Number(rawAng))) {
+    routePref.parting_angle = Number(rawAng)
+  } else {
+    routePref.parting_angle = 45.0
   }
   if (Array.isArray(payload.impls) && payload.impls.length) routePref.impls = payload.impls
   if (Array.isArray(payload.directions) && payload.directions.length) {
@@ -1802,48 +1851,41 @@ async function loadRoutePref() {
   }
 }
 
-function applyAngle() {
-  const value = Number(manualAngle.value)
-  if (!Number.isFinite(value)) {
-    ElMessage.warning('请输入 −180～180 之间的角度')
+function applyShapingAngle() {
+  const value = Number(routePref.parting_angle)
+  if (!Number.isFinite(value) || Math.abs(value) <= 0 || Math.abs(value) >= 90) {
+    ElMessage.warning('斜对角角度绝对值必须大于 0° 且小于 90°')
     return
   }
-  changeRoutePref('direction', `angle:${value.toFixed(2)}`)
+  changeRoutePref('parting_angle', value)
 }
 
 async function changeRoutePref(field, value) {
   if (!currentPart.value) return
-  const previous = { impl: routePref.impl, direction: routePref.direction }
+  const previous = {
+    parting_mode: routePref.parting_mode,
+    parting_topology: routePref.parting_topology,
+    parting_angle: routePref.parting_angle,
+  }
   routePrefSaving.value = true
   try {
     const payload = {
       model: '成型_外径形腔',
-      impl: routePref.impl,
-      direction: routePref.direction,
+      parting_mode: routePref.parting_mode,
+      parting_topology: routePref.parting_topology,
+      parting_angle: routePref.parting_angle,
       [field]: value,
     }
     applyRoutePref(await setRoutePref(currentPart.value, payload))
-    ElMessage.success('路线偏好已保存，下次运行生效')
+    ElMessage.success('外径形腔分型配置已保存，下次运行生效')
   } catch (err) {
-    routePref.impl = previous.impl
-    routePref.direction = previous.direction
-    ElMessage.error(err?.response?.data?.message || '路线偏好保存失败，已回滚')
+    routePref.parting_mode = previous.parting_mode
+    routePref.parting_topology = previous.parting_topology
+    routePref.parting_angle = previous.parting_angle
+    ElMessage.error(err?.response?.data?.message || '配置保存失败，已回滚')
   } finally {
     routePrefSaving.value = false
   }
-}
-
-function implLabel(key) {
-  if (key === '121') return '121（保形）'
-  if (key === 'c1') return 'c1（默认）'
-  return key || '—'
-}
-
-function directionLabel(key) {
-  if (key === 'auto') return 'auto（自动）'
-  if (key === 'angle') return '手动角度（绕 Z）'
-  if (!key) return '—'
-  return String(key).toUpperCase()
 }
 
 onMounted(async () => {

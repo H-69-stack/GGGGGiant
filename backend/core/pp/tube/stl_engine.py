@@ -1,9 +1,9 @@
 """STL tube analysis engine — implements algorithms A and B in one place.
 
-The only behavioural difference between A and B is whether we PCA-rotate
-the mesh so the long axis aligns with +Z before the first slicing pass.
-Everything downstream (centerline build, secondary cut, end-trimming) is
-identical.
+Algorithm A PCA-rotates the mesh so the long axis aligns with +Z before the
+first slicing pass (then inverse-rotates back), followed by normal sections.
+Algorithm B takes one measured cut on x=const planes only; its mileage is
+x_max-x and it never builds a centerline spline or extrapolates ends.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from .geometry import (
     trim_and_extrapolate_centerline,
     trim_and_extrapolate_series,
 )
-from .workers import stl_secondary_cut_chunk, stl_slice_z_chunk
+from .workers import stl_secondary_cut_chunk, stl_slice_x_chunk, stl_slice_z_chunk
 
 logger = logging.getLogger(__name__)
 
@@ -260,38 +260,38 @@ def _serialize_mesh(mesh: "trimesh.Trimesh") -> bytes:
     return mesh.export(file_type="stl")
 
 
-def _parallel_slice_z(
+def _parallel_slice_axis(
     mesh: "trimesh.Trimesh",
-    z_values: np.ndarray,
+    coord_values: np.ndarray,
     *,
+    slice_axis: str = "z",
     progress_cb: Optional[Callable[[int, str], None]] = None,
     progress_lo: int = 10,
     progress_hi: int = 55,
 ) -> List[dict]:
-    """Slice the mesh at every Z in `z_values` using a process pool.
-
-    Falls back to the in-process worker if multiprocessing is unavailable
-    or there are very few slices.
-    """
-    n_total = len(z_values)
+    """Slice the mesh along ``slice_axis`` ('z' or 'x') using a process pool."""
+    n_total = len(coord_values)
     if n_total == 0:
         return []
+
+    axis_key = "x" if str(slice_axis).lower() == "x" else "z"
+    worker_fn = stl_slice_x_chunk if axis_key == "x" else stl_slice_z_chunk
 
     cpu = max(1, (os.cpu_count() or 2) - 1)
     chunk_size = max(8, math.ceil(n_total / (cpu * 4)))
 
     if n_total < 16 or cpu == 1:
         mesh_bytes = _serialize_mesh(mesh)
-        results = stl_slice_z_chunk((mesh_bytes, z_values.tolist()))
-        results.sort(key=lambda r: r["z"])
+        results = worker_fn((mesh_bytes, coord_values.tolist()))
+        results.sort(key=lambda r: r[axis_key])
         _progress(progress_cb, progress_hi, "一次切割完成")
         return results
 
     mesh_bytes = _serialize_mesh(mesh)
-    chunks = [(mesh_bytes, z_values[i: i + chunk_size].tolist()) for i in range(0, n_total, chunk_size)]
+    chunks = [(mesh_bytes, coord_values[i: i + chunk_size].tolist()) for i in range(0, n_total, chunk_size)]
 
     chunk_results, timed_out = _run_pool_with_timeout(
-        stl_slice_z_chunk,
+        worker_fn,
         chunks,
         max_workers=cpu,
         stage="一次切割",
@@ -305,16 +305,34 @@ def _parallel_slice_z(
             results.extend(chunk_res)
 
     # 超时或并行结果稀薄：兜底跑一次全量串行，保证一定有输出。
-    if timed_out or len(results) < len(z_values) * 0.5:
+    if timed_out or len(results) < len(coord_values) * 0.5:
         logger.warning(
             "一次切割并行结果不足（%d/%d，timed_out=%s），回退串行",
-            len(results), len(z_values), timed_out,
+            len(results), len(coord_values), timed_out,
         )
-        results = stl_slice_z_chunk((mesh_bytes, z_values.tolist()))
+        results = worker_fn((mesh_bytes, coord_values.tolist()))
         _progress(progress_cb, progress_hi, "一次切割（串行兜底）完成")
 
-    results.sort(key=lambda r: r["z"])
+    results.sort(key=lambda r: r[axis_key])
     return results
+
+
+def _parallel_slice_z(
+    mesh: "trimesh.Trimesh",
+    z_values: np.ndarray,
+    *,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    progress_lo: int = 10,
+    progress_hi: int = 55,
+) -> List[dict]:
+    return _parallel_slice_axis(
+        mesh,
+        z_values,
+        slice_axis="z",
+        progress_cb=progress_cb,
+        progress_lo=progress_lo,
+        progress_hi=progress_hi,
+    )
 
 
 def _parallel_secondary_cut(
@@ -396,6 +414,8 @@ def _filter_outlier_sections(raw: List[dict]) -> List[dict]:
 
 def _build_centerline_from_centroids(
     raw_sections: List[dict],
+    *,
+    slice_axis: str = "z",
 ) -> Tuple[np.ndarray, List[dict]]:
     """Preserve the shaped core and linearly replace only local end values.
 
@@ -405,14 +425,19 @@ def _build_centerline_from_centroids(
     raw_sections = _filter_outlier_sections(raw_sections)
     if len(raw_sections) < 4:
         raise ValueError(f"有效切片太少: {len(raw_sections)}")
-    centroids = np.array([[r['centroid_2d'][0], r['centroid_2d'][1], r['z']]
-                          for r in raw_sections], dtype=float)
+    axis_key = "x" if str(slice_axis).lower() == "x" else "z"
+    if axis_key == "x":
+        centroids = np.array([[r['x'], r['centroid_2d'][0], r['centroid_2d'][1]]
+                              for r in raw_sections], dtype=float)
+    else:
+        centroids = np.array([[r['centroid_2d'][0], r['centroid_2d'][1], r['z']]
+                              for r in raw_sections], dtype=float)
     n = len(centroids)
     if n > 32:
         trim = 10
         centroids[trim:-trim] = smooth_centerline_savgol(centroids[trim:-trim], window=11, poly=3)
         centroids = trim_and_extrapolate_centerline(centroids, trim=trim, n_fit=10,
-                                                   stations=np.array([r['z'] for r in raw_sections]))
+                                                   stations=np.array([r[axis_key] for r in raw_sections]))
     return centroids, raw_sections
 
 
@@ -713,6 +738,118 @@ def _format_output(
     }
 
 
+def _analyze_stl_fixed_x(mesh, *, sparse_step_mm, progress_callback):
+    from .fixed_x_engine import _fixed_x_grid, _no_end_treatment, validate_fixed_x_coverage
+    from .station_plan import station_step_mm
+
+    bbox = mesh.bounds
+    bounds = [float(bbox[0][0]), float(bbox[0][1]), float(bbox[0][2]),
+              float(bbox[1][0]), float(bbox[1][1]), float(bbox[1][2])]
+    x_max = float(bounds[3])
+    step_mm = float(station_step_mm())
+    xs = _fixed_x_grid(bounds, step_mm)
+    primary = _parallel_slice_axis(
+        mesh, xs, slice_axis="x", progress_cb=progress_callback,
+        progress_lo=10, progress_hi=88,
+    )
+    by_x = {round(float(item["x"]), 8): item for item in primary}
+    ordered = []
+    for x in xs:
+        item = by_x.get(round(float(x), 8))
+        inner = item.get("inner_2d") if item is not None else None
+        wt_val = item.get("wall_thickness") if item is not None else None
+        try:
+            wt_ok = wt_val is not None and math.isfinite(float(wt_val)) and float(wt_val) > 0
+        except (TypeError, ValueError):
+            wt_ok = False
+        if inner is None or np.asarray(inner, dtype=float).ndim != 2 or len(inner) < 3 or not wt_ok:
+            item = None
+        ordered.append(item)
+    coverage, missing_large, missing_small = validate_fixed_x_coverage(
+        xs, [item is not None for item in ordered]
+    )
+    rows = []
+    rejected = []
+    for index, (x, sec) in enumerate(zip(xs, ordered)):
+        if sec is None:
+            rejected.append({"index": index, "position": [float(x), 0.0, 0.0],
+                             "normal": [-1.0, 0.0, 0.0], "reason": "no_valid_two_loop_section"})
+            continue
+        position = np.array([x, float(sec["centroid_2d"][0]), float(sec["centroid_2d"][1])])
+        outer = np.asarray(sec["outer_2d"], dtype=float)[:, [1, 0]]
+        inner = np.asarray(sec["inner_2d"], dtype=float)[:, [1, 0]]
+        basis = np.array([[0., 0., 1.], [0., 1., 0.]])
+        outline = position + outer @ basis
+        inner_outline = position + inner @ basis
+        thickness = float(sec["wall_thickness"])
+        row = {
+            "index": len(rows), "position": position.tolist(), "normal": [-1.0, 0.0, 0.0],
+            "basis_u": [0.0, 0.0, 1.0], "basis_v": [0.0, 1.0, 0.0],
+            "perimeter": float(sec["perimeter"]),
+            "wall_thickness": thickness, "wall_thickness_min": thickness,
+            "wall_thickness_max": thickness, "wall_thickness_mean": thickness,
+            "cumulative_length": float(x_max - x),
+            "measurement_status": "measured", "station_source": "fixed_x_measured",
+            "normal_deviation_deg": 0.0, "centroid_residual_mm": 0.0,
+            "outer_2d": outer.tolist(), "inner_2d": inner.tolist(),
+            "outline_3d": outline.tolist(), "inner_outline_3d": inner_outline.tolist(),
+        }
+        size = principal_extents_2d(row["outer_2d"])
+        if size:
+            row["x_length"], row["y_length"] = map(float, size)
+        rows.append(row)
+    rows.sort(key=lambda row: row["cumulative_length"])
+    first_s = float(rows[0]["cumulative_length"])
+    for index, row in enumerate(rows):
+        row["cumulative_length"] = float(row["cumulative_length"] - first_s)
+        row["index"] = index
+    lengths = np.asarray([row["cumulative_length"] for row in rows])
+    points = np.asarray([row["position"] for row in rows])
+    walls = np.asarray([row["wall_thickness"] for row in rows])
+    sparse = []
+    for index in sparse_indices_by_arc_length(lengths, step_mm=sparse_step_mm):
+        row = rows[index]
+        sparse.append({key: row[key] for key in (
+            "position", "perimeter", "wall_thickness", "cumulative_length", "index"
+        )} | {"outline": row["outline_3d"] + [row["outline_3d"][0]]})
+    volume = None
+    try:
+        if mesh.is_watertight and float(mesh.volume) > 0:
+            volume = float(mesh.volume)
+    except Exception:  # noqa: BLE001
+        pass
+    if volume is None:
+        volume = _estimate_wall_volume(
+            lengths, [row["outer_2d"] for row in rows], [row["inner_2d"] for row in rows],
+            np.asarray([row["perimeter"] for row in rows]), walls,
+        )
+    quality = {
+        "engine": "fixed_x_measured_stl_v1", "backend": "local_trimesh_fixed_x",
+        "center_definition": "outer_area_centroid_of_planes_normal_to_x",
+        "station_axis_definition": "x_first_measured_minus_section_x",
+        "station_step_mm": step_mm, "measurement_station_step_mm": step_mm,
+        "coverage_ratio": coverage, "measured_station_count": len(rows),
+        "end_missing_mm": [missing_large, missing_small],
+        "extrapolated_station_count": 0, "extrapolated_end_lengths_mm": [0.0, 0.0],
+        "end_treatment": _no_end_treatment(), "max_normal_deviation_deg": 0.0,
+        "p95_normal_deviation_deg": 0.0, "max_centroid_residual_mm": 0.0,
+        "rejected_sections": rejected, "review_station_count": 0,
+        "requires_review": False, "warnings": [],
+    }
+    return {
+        "algorithm": "B", "source_format": "stl", "analysis_quality": quality,
+        "sections_full": rows, "sections": sparse, "center_line_points": points.tolist(),
+        "center_line_length": float(lengths[-1]),
+        "centerline_endpoint_length": float(np.linalg.norm(points[-1] - points[0])),
+        "actual_z_length": float(np.linalg.norm(points[-1] - points[0])),
+        "bounding_box": bounds, "volume": volume,
+        "wall_thickness_stats": {
+            "median_mm": float(np.median(walls)), "mean_mm": float(walls.mean()),
+            "min_mm": float(walls.min()), "max_mm": float(walls.max()), "count": len(walls),
+        },
+    }
+
+
 def analyze_stl_tube(
     file_path: str,
     *,
@@ -731,6 +868,13 @@ def analyze_stl_tube(
         logger.info("mesh 加载完成: verts=%d faces=%d, +%.2fs",
                     len(mesh.vertices), len(mesh.faces), time.monotonic() - t0)
 
+        if algorithm.upper() == "B":
+            out = _analyze_stl_fixed_x(
+                mesh, sparse_step_mm=sparse_step_mm, progress_callback=progress_callback
+            )
+            _progress(progress_callback, 100, "算法 B：固定 X 实测完成")
+            return out
+
         if algorithm.upper() == "A":
             _progress(progress_callback, 6, "PCA 主轴对齐...")
             vertices = mesh.vertices
@@ -741,26 +885,31 @@ def analyze_stl_tube(
             work_mesh = trimesh.Trimesh(vertices=rotated_verts, faces=mesh.faces)
             inverse_rotation = rotation.T
             inverse_translation = center
+            slice_axis = "z"
         else:
-            _progress(progress_callback, 6, "B 算法：跳过旋转，使用原始坐标...")
+            _progress(progress_callback, 6, "B 算法：沿 +X 轴（法向 [1,0,0]）直接切片...")
             work_mesh = mesh
             inverse_rotation = None
             inverse_translation = None
+            slice_axis = "x"
 
         bounds = work_mesh.bounds
-        z_min = float(bounds[0][2]) + 0.2
-        z_max = float(bounds[1][2]) - 0.2
-        if z_max - z_min < 5.0:
-            return {"error": f"模型 Z 方向范围太小: {z_max - z_min:.1f}mm"}
+        axis_idx = 0 if slice_axis == "x" else 2
+        coord_min = float(bounds[0][axis_idx]) + 0.2
+        coord_max = float(bounds[1][axis_idx]) - 0.2
+        if coord_max - coord_min < 5.0:
+            axis_label = "X" if slice_axis == "x" else "Z"
+            return {"error": f"模型 {axis_label} 方向范围太小: {coord_max - coord_min:.1f}mm"}
 
-        z_values = np.arange(z_min, z_max + 1e-9, _SLICE_STEP_MM)
-        _progress(progress_callback, 10, f"开始一次切割 ({len(z_values)} 个截面)...")
-        logger.info("开始一次切割: n=%d z_range=[%.2f, %.2f] +%.2fs",
-                    len(z_values), z_min, z_max, time.monotonic() - t0)
+        coord_values = np.arange(coord_min, coord_max + 1e-9, _SLICE_STEP_MM)
+        _progress(progress_callback, 10, f"开始一次切割 ({len(coord_values)} 个截面)...")
+        logger.info("开始一次切割: axis=%s n=%d range=[%.2f, %.2f] +%.2fs",
+                    slice_axis, len(coord_values), coord_min, coord_max, time.monotonic() - t0)
 
-        primary = _parallel_slice_z(
+        primary = _parallel_slice_axis(
             work_mesh,
-            z_values,
+            coord_values,
+            slice_axis=slice_axis,
             progress_cb=progress_callback,
             progress_lo=10,
             progress_hi=55,
@@ -770,7 +919,9 @@ def analyze_stl_tube(
             return {"error": f"有效一次切割截面太少: {len(primary)}"}
 
         _progress(progress_callback, 56, "构建中心线...")
-        centerline_work, primary_filtered = _build_centerline_from_centroids(primary)
+        centerline_work, primary_filtered = _build_centerline_from_centroids(
+            primary, slice_axis=slice_axis
+        )
         tangents = centerline_tangents(centerline_work)
         logger.info("中心线构建完成: n=%d, +%.2fs", len(centerline_work), time.monotonic() - t0)
 

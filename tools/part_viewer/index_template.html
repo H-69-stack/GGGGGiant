@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>管件测量与站位三维复原可视化 — 总览</title>
+<style>
+  :root {
+    --bg: #f4f7fb;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --line: #dbe4f0;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.5;
+  }
+  header {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%);
+    color: #fff;
+    padding: 26px 32px;
+    border-bottom: 1px solid #1e293b;
+  }
+  header h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+  }
+  header p {
+    margin: 0;
+    font-size: 13px;
+    color: #cbd5e1;
+  }
+  main {
+    max-width: 1420px;
+    margin: 24px auto 48px;
+    padding: 0 24px;
+  }
+  .meta-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill.green { background: var(--green-soft); color: var(--green); }
+  .pill.amber { background: var(--amber-soft); color: var(--amber); }
+  .pill.purple { background: var(--purple-soft); color: var(--purple); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    overflow: hidden;
+    margin-bottom: 22px;
+  }
+  .card-hd {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #f8fafc;
+  }
+  .card-hd h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: middle;
+  }
+  th {
+    background: #f8fafc;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  tr:hover td { background: #f8fbff; }
+  .btn {
+    display: inline-block;
+    padding: 6px 14px;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #fff;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #1d4ed8; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(410px, 1fr));
+    gap: 18px;
+  }
+  .part-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  }
+  .part-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .part-title {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .part-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .alg-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .alg-box {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: #f8fafc;
+    font-size: 12px;
+  }
+  .alg-box .alg-name {
+    font-weight: 700;
+    color: var(--ink);
+    margin-bottom: 4px;
+  }
+  .alg-box .alg-val {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .step-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .step-links a {
+    color: var(--accent);
+    text-decoration: none;
+    background: var(--accent-soft);
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  .step-links a:hover { text-decoration: underline; }
+  .mono { font-variant-numeric: tabular-nums; font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>管件测量与站位三维复原高清可视化系统（WebGL 离线版）</h1>
+  <p>统一规范坐标系（小径端在原点 O、大径端沿 +X、弯曲面在 xOy 拱向 +Y）· 算法 A/B/C 同件切换 · 大径直管段智能识别 · 站位渐进复原与有符号偏差热图</p>
+</header>
+<main>
+  <div class="meta-bar">
+    <div>构建时间：<span id="builtAt" class="mono"></span> · 共有 <strong id="partCount">0</strong> 个管件页面</div>
+    <div>提示：请通过 <code>open_viewer.cmd</code> 启动本地服务打开，可直接下载规范化复原 STEP 模型。</div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <h2>汇总对比表（规范坐标系 + 算法 A / B / C 站位复原偏差）</h2>
+      <span class="pill">单位：mm · 主体有效区间 P95 / P99</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>管件名称</th>
+            <th>算法</th>
+            <th>外径范围 (mm)</th>
+            <th>壁厚范围 (mm)</th>
+            <th>大径直管段</th>
+            <th>算法 A 主体 P95 / P99</th>
+            <th>算法 B 主体 P95 / P99</th>
+            <th>算法 C 主体 P95 / P99</th>
+            <th>算法 C 基准型线</th>
+            <th>页面体积</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="summaryTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid" id="cardGrid"></div>
+</main>
+<script>
+const INDEX_DATA = __DATA__;
+document.getElementById('builtAt').textContent = INDEX_DATA.built_at || '';
+const items = INDEX_DATA.items || [];
+document.getElementById('partCount').textContent = String(items.length);
+
+function fmtDev(algObj) {
+  if (!algObj || !algObj.dev_stat) return '<span style="color:#94a3b8">-</span>';
+  const st = algObj.dev_stat;
+  const p95 = (st.tp95 !== undefined ? st.tp95 : st.p95);
+  const p99 = (st.tp99 !== undefined ? st.tp99 : st.p99);
+  const cls = p95 <= 0.15 ? 'green' : (p95 <= 0.40 ? 'amber' : 'purple');
+  return `<span class="pill ${cls} mono">${Number(p95).toFixed(3)} / ${Number(p99).toFixed(3)}</span>`;
+}
+
+const tbody = document.getElementById('summaryTbody');
+const grid = document.getElementById('cardGrid');
+
+items.forEach(it => {
+  const algs = it.algorithms || {};
+  const tr = document.createElement('tr');
+  const straightTxt = it.large_straight_mm > 0
+    ? `<span class="pill green">${it.large_straight_mm.toFixed(2)} mm</span>`
+    : '<span style="color:#94a3b8">无明显直段</span>';
+  const refSide = algs.C && algs.C.profile_ref
+    ? `<span class="pill purple">${algs.C.profile_ref}</span>`
+    : '<span style="color:#94a3b8">-</span>';
+  const algBadges = Object.keys(algs).join(' / ');
+  tr.innerHTML = `
+    <td><a href="${it.href}" style="font-weight:700;color:#1d4ed8;text-decoration:none">${it.name}</a><div style="font-size:11px;color:#64748b">${it.file}</div></td>
+    <td><span class="pill">${algBadges}</span></td>
+    <td class="mono">${it.d_min.toFixed(2)} – ${it.d_max.toFixed(2)}</td>
+    <td class="mono">${it.t_min.toFixed(3)} – ${it.t_max.toFixed(3)}</td>
+    <td>${straightTxt}</td>
+    <td>${fmtDev(algs.A)}</td>
+    <td>${fmtDev(algs.B)}</td>
+    <td>${fmtDev(algs.C)}</td>
+    <td>${refSide}</td>
+    <td class="mono">${it.size_mb.toFixed(2)} MB</td>
+    <td><a class="btn" href="${it.href}">进入三维视图</a></td>
+  `;
+  tbody.appendChild(tr);
+
+  const card = document.createElement('div');
+  card.className = 'part-card';
+  const algBoxesHtml = ['A', 'B', 'C'].map(k => {
+    const a = algs[k];
+    if (!a) return `<div class="alg-box"><div class="alg-name">算法 ${k}</div><div class="alg-val">未生成</div></div>`;
+    const st = a.dev_stat || {};
+    const p95 = st.tp95 !== undefined ? st.tp95 : (st.p95 || 0);
+    const p50 = st.tp50 !== undefined ? st.tp50 : (st.p50 || 0);
+    return `
+      <div class="alg-box">
+        <div class="alg-name">算法 ${k}</div>
+        <div class="alg-val">长度 ${Number(a.length).toFixed(1)} mm · ${a.stations} 站</div>
+        <div class="alg-val">P50 ${Number(p50).toFixed(3)} · P95 ${Number(p95).toFixed(3)} mm</div>
+      </div>
+    `;
+  }).join('');
+
+  const stepLinks = [];
+  ['A', 'B', 'C'].forEach(k => {
+    const a = algs[k];
+    if (a && a.step_cav && a.step_cav.file) {
+      stepLinks.push(`<a href="${a.step_cav.file}" download>[${k}] 复原外径型腔 (${a.step_cav.kb}KB)</a>`);
+    }
+    if (a && a.step_comb && a.step_comb.file) {
+      stepLinks.push(`<a href="${a.step_comb.file}" download>[${k}] 复原+原管件 (${a.step_comb.kb}KB)</a>`);
+    }
+  });
+
+  card.innerHTML = `
+    <div class="part-card-top">
+      <div>
+        <div class="part-title">${it.name}</div>
+        <div class="part-sub">外径 ${it.d_min.toFixed(2)}–${it.d_max.toFixed(2)} mm · 壁厚 ${it.t_min.toFixed(3)}–${it.t_max.toFixed(3)} mm</div>
+      </div>
+      <a class="btn" href="${it.href}">打开 3D 可视化</a>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px">
+      ${it.large_straight_mm > 0 ? `<span class="pill green">大径直管段 ${it.large_straight_mm.toFixed(2)} mm</span>` : '<span class="pill">无大径直管段切分</span>'}
+      ${it.small_straight_tip ? `<span class="pill amber">${it.small_straight_tip}</span>` : ''}
+      ${algs.C && algs.C.profile_ref ? `<span class="pill purple">算法 C 基准：${algs.C.profile_ref}</span>` : ''}
+    </div>
+    <div class="alg-grid">${algBoxesHtml}</div>
+    <div class="step-links">${stepLinks.join('')}</div>
+  `;
+  grid.appendChild(card);
+});
+</script>
+</body>
+</html>

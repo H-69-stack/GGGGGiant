@@ -21,6 +21,7 @@ from core.entity import contracts  # noqa: E402
 #: (key, op, op_label, name, contour, slug, c1_kind) —— 顺序即注册表顺序（§5）。
 EXPECTED_MODELS = (
     ("成型_外径形腔", "shaping", "成型", "外径形腔", "outer", "shaping_cavity", "measured_outer"),
+    ("成型_芯轴", "shaping", "成型", "芯轴", "solid", "shaping_mandrel", "mandrel"),
     ("扩口_扩口腔体", "belling", "扩口", "扩口腔体", "solid", "belling_cavity", "selfref"),
     ("扩口_扩口芯轴", "belling", "扩口", "扩口芯轴", "solid", "belling_mandrel", "selfref"),
     ("压扁_压扁模型", "flattening", "压扁", "压扁模型", "solid", "flattening_model", "selfref"),
@@ -38,10 +39,11 @@ class ModelRegistryTest(unittest.TestCase):
         self.assertEqual(tuple(contracts.END_TREATMENTS), ("c1", "v1"))
         self.assertEqual(contracts.DEFAULT_END_TREATMENT, "c1")
 
-    def test_five_models_in_registry_order(self):
-        self.assertEqual(len(contracts.MODELS), 5)
+    def test_six_models_in_registry_order(self):
+        self.assertEqual(len(contracts.MODELS), 6)
         self.assertEqual(tuple(m.key for m in contracts.MODELS), tuple(row[0] for row in EXPECTED_MODELS))
         self.assertEqual(tuple(contracts.MODEL_KEYS), tuple(row[0] for row in EXPECTED_MODELS))
+        self.assertEqual(contracts.default_route("成型_芯轴"), "c1")
 
     def test_model_def_fields(self):
         for row in EXPECTED_MODELS:

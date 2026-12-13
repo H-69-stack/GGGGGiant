@@ -919,3 +919,52 @@ algorithm_version
 10 mm 种子 + 2 轮 **0.3677 mm**。斜切椭圆的质心偏置沿管面方向，样条残差看不见它，
 所以「少切一轮」不是精度换时间的线性交易，而是直接丢掉收尾那一轮纠偏。
 只有明确接受精度下降时才调这些变量；日常不要动。
+
+### 14.3 直线段预测量（等截面免精测填充，2.0.1.5.1127 起，实验特性·默认关闭）
+
+- 目的：STP 管件的长直段法向读数沿轴向几乎不变，逐毫米切面是纯开销。开启后只在少量
+  「判定站」精测，相邻判定站的判据通过就把中间 1 mm 站位按两端读数混合成合成截面
+  （`measurement_status='interpolated'`、`station_source='straight_fill'`、`straight_fill=True`），
+  省掉几何切面（`analysis_quality.cuts.fine` 显著下降）。
+- 默认关闭：`GTAPP_STRAIGHT_PROBES=0` 且请求未带参数时，测量链路与旧行为逐位一致
+  （只有 `analysis_quality` 里的统计口径字段按下面说明修正）。
+- 请求方式：`POST /api/pp/upload`（multipart）增加可选字段 `measurement`，JSON 形如
+  `{"straight_probes":"auto","straight_fill":"const","straight_end_mm":15,"straight_span_mm":40}`；
+  也可以直接用独立表单字段 `straight_probes` / `straight_fill` / `straight_end_mm` / `straight_span_mm`。
+  非法值返回 400 `{"success": false, "message": "测量选项无效：..."}`。取值：`probes` 为 `"auto"`
+  或 0–200 整数；`fill` 为 `const|linear|off`；`end` 0–50；`span` 5–200。
+- 环境变量（请求级值 > 环境变量 > 默认）：`GTAPP_STRAIGHT_PROBES`（`0/off` 关闭，`auto/on` 自动，
+  默认 0）、`GTAPP_STRAIGHT_FILL`（`const|linear|off`，默认 `const`）、`GTAPP_STRAIGHT_END_MM`
+  （默认 15）、`GTAPP_STRAIGHT_SPAN_MM`（默认 40）、`GTAPP_STRAIGHT_CURV_RADIUS_MM`（默认 2000）、
+  `GTAPP_STRAIGHT_PERIM_MM`（0.02）、`GTAPP_STRAIGHT_WALL_MM`（0.005）、
+  `GTAPP_STRAIGHT_RADIAL_MM`（0.01）。生效值写入 `analysis_quality.straight_fill`。
+- 判定站规划：仅当 `station_step_mm <= 1` 时生效；自动站数
+  `N = clamp(ceil(弧长/span)+1, 4, 200)`；要求总站数 ≥ `N+8`；判定站按 `linspace` 均匀覆盖首末站。
+  两端各 `effective_end = max(straight_end_mm, fit_window+2)`（`fit_window` 默认 10）内强制 1 mm
+  精测，保证端部 `complete_ends` 有连续实测站，避免「找不到连续可靠的端部拟合区间」。
+- 四项判据（相邻判定站之间）：中心线最大曲率 ≤ `1/曲率半径下限`；`|Δ周长| ≤ perim_tol`；
+  `|Δ壁厚| ≤ wall_tol`；两端轮廓径向签名差 ≤ `radial_tol`。另加**跨度硬上限** `span_mm`：
+  区间弧长超过 `span` 时即使读数一致也不填充（改为逐站精测），防止长直段合成轮廓误差累积。
+- 填充方式：`const` 取两端平均（weight=0.5）；`linear` 按弧长权重混合；填充行是浅拷贝 +
+  全新轮廓列表，不携带 `fill_from_mm/fill_to_mm` 等会随后续端部平移失真的缓存字段，
+  `thickness_sample_count=0`。
+- 质量字段：`analysis_quality.straight_fill` **始终是完整 dict**（关闭时 `enabled=false`，`reason` 说明原因）：
+  `enabled/reason/arc_length_mm/probe_count/probe_spacing_mm/end_mm/span_mm/fill_mode/`
+  `thresholds{perim_mm,wall_mm,radial_mm,curvature_radius_mm}/planned_stations/measured_fine_stations/`
+  `filled_stations/filled_ratio/intervals/passed_intervals/blocked_intervals/max_interval_mm/`
+  `saved_cuts/suspect_fill_rows`。同时新增实测口径 `analysis_quality.wall_thickness_stats`
+  （排除 straight_fill 与外推行）、`analysis_quality.measured_station_count`；
+  `station_step_mm` 现在是真实步距、`coverage_ratio = 实测精测站 / 计划站`。
+- 复核传播：填充行本身不参与法向复核；若它两侧被 `needs_review` / 缺测站夹住，整段填充值不可信，
+  该行改成 `measurement_status='needs_review'`、`straight_fill_bracketed=True`，计入
+  `straight_fill.suspect_fill_rows`。
+- 统计口径与下游：实测站计数（`measured_station_count`、`giant_adapter` meta 的
+  `measured_stations`、`giant_sections.station_source_counts()`）一律排除 straight_fill；
+  壁厚分段 `detect_wall_thickness_segments(..., include_straight_fill=False)` 默认只用实测行。
+  **但 c1 / 模具几何下游看到的是混合行**：填充行带完整外/内轮廓和壁厚，会参与放样与型腔计算
+  （这正是免测的收益来源），只是不能当成实测读数做质量统计。
+- 缓存：`core/entity/settings.measurement_signature()` 除 `GTAPP_STATION_MM/_GRID` 外还纳入解析后的
+  直线段选项（fill/probes/end/span），开启后自动换缓存文件名，不会命中旧口径缓存。
+- 注意：STL 引擎不支持探测，显式请求时忽略并记 warning；`straight_fill=off` 等价于关闭；
+  判定站测量失败时缺口会补测（不会盲目填充）；真实数据建议先小批量打开对照 `cuts.fine`
+  与 `saved_cuts`，确认直段判定阈值适用于当前管型。

@@ -16,9 +16,10 @@ from core.pp.mandrel_d0 import (
     assign_draw_blank_d0,
     route_max_d0,
 )
+from .common import LegacyOptCommonMixin
 
 #5.10 21:40 修改外径计算直径方式，忽略前5mm
-class OPT_Normal_TP:
+class OPT_Normal_TP(LegacyOptCommonMixin):
     """管件成型工艺参数优化器，使用遗传算法求解最优工艺参数"""
 
     # 默认子目标权重（与原硬编码值保持一致）
@@ -122,18 +123,6 @@ class OPT_Normal_TP:
         """计算管件总长度：修正后的中心线/图纸长度，不用 actual_z_length。"""
         self.L = require_process_length(self.analysis_results)
         self.L4 = float(self.analysis_results.get('L4') or 0)
-
-    def _calculate_Ln_length(self, D0, T0, L0, T2, Dn,T1,L1) -> float:
-        """计算pt抽段长度,减去扩口段长度后使用T2估算最大长度"""
-        material_cross_section_area = np.pi * ((D0 / 2) ** 2 - ((D0 / 2) - T0) ** 2)  # mm²
-        if material_cross_section_area <= 0:
-            raise ValueError(
-                f"素材截面积计算结果为零或负值: {material_cross_section_area}，无法计算素材长度。请检查D0={D0}和T0={T0}是否合理。")
-        Ln_cross_section_area = np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T2) ** 2) # pt抽段截面积
-        flare_length = L1 + self.add3
-        V_kuo = flare_length * np.pi * ((Dn / 2) ** 2 - ((Dn / 2) - T1) ** 2) # 扩口段体积
-        Ln = round((L0 * material_cross_section_area - V_kuo) / Ln_cross_section_area + flare_length, self.l_precision)
-        return float(Ln)
 
 
     def _initialize_population(self, population_size=None) -> List[Dict[str, float]]:
@@ -476,33 +465,6 @@ class OPT_Normal_TP:
         return self._enforce_individual_constraints(variant)
 
  
-
-    def _get_solution_description(self, index, fitness):
-        """根据方案索引和适应度生成描述"""
-        descriptions = [
-            "方案一",  # 对应索引0
-            "方案二",  # 对应索引1
-            "方案三"  # 对应索引2
-        ]
-        # 确保索引与下拉框匹配
-        # 下拉框显示的是方案1，2，3（对应实际索引值1，2，3）
-        # 而descriptions数组索引是0，1，2
-        actual_index = 0
-        if index == 0:
-            actual_index = 0  # 最佳方案 - 显示为"方案一"
-        elif index == 1:
-            actual_index = 0  # 方案1 - 显示为"方案一"
-        elif index == 2:
-            actual_index = 1  # 方案2 - 显示为"方案二"
-        elif index == 3:
-            actual_index = 2  # 方案3 - 显示为"方案三"
-        else:
-            # 防止索引越界，默认使用最后一个描述
-            actual_index = min(index - 1, len(descriptions) - 1)
-            if actual_index < 0:
-                actual_index = 0
-
-        return descriptions[actual_index]
 
 
     def _convert_ga_result_to_optimization_result(self, ga_result):

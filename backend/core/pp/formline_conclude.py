@@ -134,20 +134,3 @@ def analyze_formline_from_data(centerline_perimeter_records, tolerance=2.5,
     analysis_summary = analyzer.get_analysis_summary(straight_segments, data_info)
     analysis_summary['success'] = True
     return analysis_summary
-
-
-def analyze_formline_for_streamlit(tolerance=2.5, min_segment_length=20.0, trend_tolerance=0.01, min_point_count=100):
-    """Streamlit 兼容壳：从 st.session_state 取数据，内部调用 analyze_formline_from_data"""
-    try:
-        import streamlit as st
-        if 'analysis_results' not in st.session_state:
-            return {'success': False, 'error_message': '无数据', 'has_segments': False, 'segment_count': 0, 'segments': [], 'statistics': {}, 'data_info': {}}
-        analysis_results = st.session_state.analysis_results
-        if analysis_results is None or 'wall_thickness_data' not in analysis_results:
-            return {'success': False, 'error_message': '无数据', 'has_segments': False, 'segment_count': 0, 'segments': [], 'statistics': {}, 'data_info': {}}
-        data = analysis_results['wall_thickness_data']
-        if data is None or data.empty:
-            return {'success': False, 'error_message': '无数据', 'has_segments': False, 'segment_count': 0, 'segments': [], 'statistics': {}, 'data_info': {}}
-        return analyze_formline_from_data(data, tolerance, min_segment_length, trend_tolerance, min_point_count)
-    except ImportError:
-        return {'success': False, 'error_message': '不在 Streamlit 环境中', 'has_segments': False, 'segment_count': 0, 'segments': [], 'statistics': {}, 'data_info': {}}

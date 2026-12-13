@@ -17,7 +17,7 @@ OUT = Path(__file__).resolve().parent / "自行车抽管软件操作说明书.do
 SHOT = ROOT / "reports"
 
 APP = "自行车抽管软件"
-VER = "2.0.1.5.1127"
+VER = "2.0.1.5.1123"
 DATE = "2026年9月"
 
 NAVY = RGBColor(0x1F, 0x3A, 0x5F)

@@ -317,11 +317,17 @@ def _extrapolated(anchor, station, fit, normal, u, v, side, shape=None):
     return row
 
 
-def complete_ends(sections, planes, options=None):
+def complete_ends(sections, planes, options=None, *, skip_start=False, fixed_bounds=None):
     """Freeze full station coordinates, then replace end values without re-lengthing.
 
     ``planes`` are ordered from the first to the last section. Original station
     differences and fractional last stations are retained exactly.
+    When ``skip_start=True``, the start (large-perimeter) side is treated as
+    already covered (e.g. by the split end-straight segment) and is not
+    trimmed or extrapolated; only the end (small-perimeter) side is extrapolated.
+    When ``fixed_bounds=(s_lo, s_hi)`` is supplied (e.g. Algorithm C shorter
+    profile arc length), the axial bounds are anchored directly instead of
+    projecting centerline slopes to end planes.
     """
     options = end_options(options)
     rows = copy.deepcopy(sections)
@@ -338,64 +344,145 @@ def complete_ends(sections, planes, options=None):
     if len(good) < 6:
         raise ValueError('可靠截面不足，无法推算端部')
     stable_start,stable_end=_stable_candidates(rows,1,window),_stable_candidates(rows,-1,window)
-    if not stable_start or not stable_end:
+    if not stable_end or (not skip_start and not stable_start):
         raise ValueError('找不到连续可靠的端部拟合区间')
-    first, last = stable_start[0], stable_end[-1]
-    fits = [_fit(rows, first, 1, window), _fit(rows, last, -1, window)]
-    bounds = [_boundary_station(rows[i], fit['position'], plane) for i,fit,plane in zip((first,last), fits, planes)]
-    bounds = [0. if abs(value) < 1e-9 else value for value in bounds]
-    if bounds[0] >= raw_s[first] or bounds[1] <= raw_s[last]:
-        raise ValueError('端面未包围可靠测量区间，请检查模型端面或轴向')
+    if fixed_bounds is not None:
+        bounds = [float(fixed_bounds[0]), float(fixed_bounds[1])]
+        bounds = [0. if abs(value) < 1e-9 else value for value in bounds]
+        first = 0 if skip_start else stable_start[0]
+        last = stable_end[-1]
+    else:
+        last = stable_end[-1]
+        fit_end = _fit(rows, last, -1, window)
+        bound_end = _boundary_station(rows[last], fit_end['position'], planes[1])
+        if skip_start:
+            first = 0
+            if stable_start:
+                s_anchor = stable_start[0]
+                fit_start = _fit(rows, s_anchor, 1, window)
+                bound_start = _boundary_station(rows[s_anchor], fit_start['position'], planes[0])
+                bound_start = min(float(bound_start), float(raw_s[0]))
+            else:
+                bound_start = float(raw_s[0])
+            bounds = [bound_start, float(bound_end)]
+        else:
+            first = stable_start[0]
+            fit_start = _fit(rows, first, 1, window)
+            bounds = [_boundary_station(rows[first], fit_start['position'], planes[0]), bound_end]
+        bounds = [0. if abs(value) < 1e-9 else value for value in bounds]
+        if (not skip_start and bounds[0] >= raw_s[first]) or bounds[1] <= raw_s[last]:
+            raise ValueError('端面未包围可靠测量区间，请检查模型端面或轴向')
     total = bounds[1]-bounds[0]
+    if total <= 0:
+        raise ValueError('端部边界总长度无效')
     # The reference length is fixed before requested end exclusions are applied.
     for row in rows:
         row['cumulative_length'] -= bounds[0]
     positions = np.array([r['cumulative_length'] for r in rows])
-    wanted_start = positions[first] if options['start_trim_mm'] is None else options['start_trim_mm']
     wanted_end = total-positions[last] if options['end_trim_mm'] is None else options['end_trim_mm']
-    start_candidates = [i for i in _stable_candidates(rows,1,window) if positions[i] >= wanted_start-1e-8]
     end_candidates = [i for i in _stable_candidates(rows,-1,window) if positions[i] <= total-wanted_end+1e-8]
-    if not start_candidates or not end_candidates:
+    if not end_candidates:
         raise ValueError('端部舍弃长度超出模型范围')
-    first, last = start_candidates[0], end_candidates[-1]
-    if last-first < 5 or positions[last]-positions[first] < window*2:
-        raise ValueError('两端舍弃后可靠区间不足两个拟合窗口')
-    start_fit = _fit(rows[first:last+1], 0, 1, window)
-    end_fit = _fit(rows[first:last+1], last-first, -1, window)
+    last = end_candidates[-1]
+    if skip_start:
+        first = 0
+        if last - first < 3 or positions[last] - positions[first] < window:
+            raise ValueError('两端舍弃后可靠区间不足一个拟合窗口')
+    else:
+        wanted_start = positions[first] if options['start_trim_mm'] is None else options['start_trim_mm']
+        start_candidates = [i for i in _stable_candidates(rows,1,window) if positions[i] >= wanted_start-1e-8]
+        if not start_candidates:
+            raise ValueError('端部舍弃长度超出模型范围')
+        first = start_candidates[0]
+        if last-first < 5 or positions[last]-positions[first] < window*2:
+            raise ValueError('两端舍弃后可靠区间不足两个拟合窗口')
+
+    sub = rows[first:last+1]
+    start_fit = None if skip_start else _fit(sub, 0, 1, window)
+    end_fit = _fit(sub, last-first, -1, window)
     shape_fits, shape_fallbacks = [], []
-    for anchor_local, side in ((0, 1), (last-first, -1)):
+    if skip_start:
+        shape_fits.append(None)
+        shape_fallbacks.append(None)
+    else:
         shape = None
         reason = None
         if options['shape_extrapolation'] == 'c1':
             try:
-                shape = _shape_fit(rows[first:last+1], anchor_local, side, window)
+                shape = _shape_fit(sub, 0, 1, window)
             except ValueError as exc:
                 reason = str(exc)
         shape_fits.append(shape)
         shape_fallbacks.append(reason)
+    shape_end = None
+    reason_end = None
+    if options['shape_extrapolation'] == 'c1':
+        try:
+            shape_end = _shape_fit(sub, last-first, -1, window)
+        except ValueError as exc:
+            reason_end = str(exc)
+    shape_fits.append(shape_end)
+    shape_fallbacks.append(reason_end)
+
     # Add missing end stations. Keep every existing interior station unchanged.
-    head = np.r_[0., np.arange(1., max(0.,positions[0]), 1.)]
-    head = head[head < positions[0]-1e-7]
+    if skip_start:
+        head = np.empty(0, dtype=float)
+    else:
+        head = np.r_[0., np.arange(1., max(0.,positions[0]), 1.)]
+        head = head[head < positions[0]-1e-7]
     tail = np.r_[np.arange(np.floor(positions[-1])+1, total, 1.), total]
     tail = tail[tail > positions[-1]+1e-7]
-    grid = np.r_[head, positions, tail]
+    if skip_start:
+        grid = np.r_[positions, tail]
+    else:
+        grid = np.r_[head, positions, tail]
     grid = grid[(grid >= -1e-7)&(grid <= total+1e-7)]
     result = []
     details = []
-    for end_idx, (anchor_idx, fit, plane, endpoint, name) in enumerate(
-            ((first,start_fit,planes[0],0.,'start'),(last,end_fit,planes[1],total,'end'))):
+    if skip_start:
+        details.append({
+            'side': 'start',
+            'trim_length_mm': 0.0,
+            'anchor_station_mm': float(positions[0]),
+            'boundary': planes[0],
+            'perimeter_slope': 0.0,
+            'wall_slope': 0.0,
+            'position_slope': [0.0, 0.0, 0.0],
+            'shape_extrapolation': 'none',
+            'shape_mode_count': 0,
+            'shape_fallback': None,
+            'skipped_by_straight_segment': True,
+        })
+        iter_specs = ((1, last, end_fit, planes[1], total, 'end'),)
+    else:
+        iter_specs = (
+            (0, first, start_fit, planes[0], 0., 'start'),
+            (1, last, end_fit, planes[1], total, 'end'),
+        )
+    for end_idx, anchor_idx, fit, plane, endpoint, name in iter_specs:
         anchor = rows[anchor_idx]
         shape = shape_fits[end_idx]
         shape_fallback = shape_fallbacks[end_idx]
         slope = fit['position']
-        # Preserve the local fitted direction and meet the CAD end plane at the
-        # existing endpoint station; never recompute length from adjusted XYZ.
-        plane_n = np.asarray(plane['normal'])
-        factor = float((np.array(plane['point'])-anchor['position'])@plane_n)/((endpoint-anchor['cumulative_length'])*float(slope@plane_n))
-        if not np.isfinite(factor) or factor <= 0:
-            raise ValueError('端部线性外推方向反转')
-        fit['position'] = slope*factor
-        normal = fit['position']/np.linalg.norm(fit['position'])
+        plane_n = np.asarray(plane['normal'], float)
+        delta_ep = endpoint - anchor['cumulative_length']
+        denom = delta_ep * float(slope @ plane_n)
+        if abs(delta_ep) < 1e-7:
+            # 锚点已落在端面上，无需外推，仅保留单位切向用于元信息
+            norm_s = float(np.linalg.norm(slope))
+            normal = slope / norm_s if norm_s > 1e-12 else np.asarray(anchor['normal'], float)
+        else:
+            # Preserve the local fitted direction and meet the CAD end plane at the
+            # existing endpoint station; never recompute length from adjusted XYZ.
+            if fixed_bounds is not None or abs(denom) < 1e-12:
+                norm_s = float(np.linalg.norm(slope))
+                normal = slope / norm_s if norm_s > 1e-12 else np.asarray(anchor['normal'], float)
+            else:
+                factor = float((np.array(plane['point'])-anchor['position'])@plane_n)/denom
+                if not np.isfinite(factor) or factor <= 0:
+                    raise ValueError('端部线性外推方向反转')
+                fit['position'] = slope*factor
+                normal = fit['position']/np.linalg.norm(fit['position'])
         u = np.array(anchor['basis_u']);u -= normal*(u@normal);u /= np.linalg.norm(u)
         v = np.cross(normal,u)
         fit.update(normal=normal,u=u,v=v)
@@ -408,7 +495,7 @@ def complete_ends(sections, planes, options=None):
                         'shape_fallback':shape_fallback})
     source_by_s={r['cumulative_length']:r for r in rows}
     for station in grid:
-        if station < positions[first]-1e-7:
+        if (not skip_start) and station < positions[first]-1e-7:
             f=start_fit; row=_extrapolated(rows[first],station,f,f['normal'],f['u'],f['v'],'start',shape_fits[0])
         elif station > positions[last]+1e-7:
             f=end_fit; row=_extrapolated(rows[last],station,f,f['normal'],f['u'],f['v'],'end',shape_fits[1])
@@ -426,6 +513,7 @@ def complete_ends(sections, planes, options=None):
               'shape_fallback_count':sum(s is None for s in shape_fits),
               'measured_interval_mm':[float(positions[first]),float(positions[last])],
               'reference_offset_mm':float(-bounds[0]),
+              'skip_start':bool(skip_start),
               'contour_policy':'anchor_shape_plus_measured_shape_gradient_c1' if use_c1
                               else 'nearest_reliable_shape_scaled_to_linear_perimeter_and_wall'}
     return result,metadata

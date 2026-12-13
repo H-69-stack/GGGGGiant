@@ -1,9 +1,18 @@
 import api from './index'
+import { saveBlob } from '../utils/download'
 
 /** 一体化流水线 API 封装（后端蓝图 /api/entity） */
 
 export function getStatus() {
   return api.get('/api/entity/status').then((res) => res.data)
+}
+
+export function getGpuStatus(probe = true) {
+  return api.get('/api/entity/gpu-status', { params: { probe: probe ? '1' : '0' } }).then((res) => res.data)
+}
+
+export function toggleGpu(enabled, probe = true) {
+  return api.post('/api/entity/gpu-toggle', { enabled: Boolean(enabled), probe: Boolean(probe) }).then((res) => res.data)
 }
 
 export function getParts() {
@@ -44,9 +53,16 @@ export function setRoutePref(part, payload = {}) {
 }
 
 /** 上传新管件（multipart，字段 file）：后台测量并入库。 */
-export function uploadPart(file, onProgress) {
+export function uploadPart(file, onProgress, options = {}) {
   const formData = new FormData()
   formData.append('file', file)
+  if (options.algorithm) formData.append('algorithm', String(options.algorithm))
+  if (options.trimLargeStraight !== undefined) {
+    formData.append('trim_large_straight', options.trimLargeStraight ? '1' : '0')
+  }
+  if (options.profileReference) {
+    formData.append('profile_reference', String(options.profileReference))
+  }
   const config = { headers: { 'Content-Type': 'multipart/form-data' } }
   if (typeof onProgress === 'function') {
     config.onUploadProgress = (event) => {
@@ -57,9 +73,16 @@ export function uploadPart(file, onProgress) {
 }
 
 /** 批量上传新管件（multipart，字段 files）：一次提交多个，后台并行测量入库。 */
-export function uploadParts(files, onProgress) {
+export function uploadParts(files, onProgress, options = {}) {
   const formData = new FormData()
   Array.from(files || []).forEach((file) => formData.append('files', file))
+  if (options.algorithm) formData.append('algorithm', String(options.algorithm))
+  if (options.trimLargeStraight !== undefined) {
+    formData.append('trim_large_straight', options.trimLargeStraight ? '1' : '0')
+  }
+  if (options.profileReference) {
+    formData.append('profile_reference', String(options.profileReference))
+  }
   const config = { headers: { 'Content-Type': 'multipart/form-data' } }
   if (typeof onProgress === 'function') {
     config.onUploadProgress = (event) => {
@@ -122,10 +145,6 @@ export function getJobFiles(jobId) {
     .then((res) => res.data)
 }
 
-export function downloadUrl(relPath) {
-  return `/api/entity/download?path=${encodeURIComponent(relPath)}`
-}
-
 /**
  * 下载 out_root 内的 STEP / 报告。
  * 走 axios 以携带 X-Auth-Token，再用 blob 触发浏览器保存。
@@ -149,14 +168,7 @@ export async function downloadFile(relPath, name = '') {
     }
   }
 
-  const blobUrl = window.URL.createObjectURL(new Blob([res.data]))
-  const link = document.createElement('a')
-  link.href = blobUrl
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  window.URL.revokeObjectURL(blobUrl)
+  saveBlob(new Blob([res.data]), filename)
   return filename
 }
 
@@ -195,6 +207,5 @@ export default {
   getJobs,
   getJob,
   getJobFiles,
-  downloadUrl,
   downloadFile,
 }

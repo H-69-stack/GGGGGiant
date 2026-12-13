@@ -186,6 +186,29 @@ def _analysis_dict(analysis: Any) -> dict:
     raise TypeError(f"无法识别的测量结果类型：{type(analysis).__name__}")
 
 
+def _qa_overlay(
+    part: str,
+    analysis: dict,
+    *,
+    log: Optional[Callable[[str], None]] = None,
+) -> tuple[dict, dict]:
+    """套用工艺页 QA 修正后的形线（见 :mod:`core.entity.qa_overlay`）。
+
+    取不到 QA 记录、或 QA 层自身出错时**原样返回** ``analysis``：成型/扩口/压扁/压弯
+    的导出绝不能因为 QA 覆盖失败而整体失败（与"单类失败只记 skipped"同一条纪律）。
+    """
+    try:
+        from . import qa_overlay
+    except Exception as exc:  # pragma: no cover - 只可能出现在残缺安装里
+        _emit(log, f"[{part}] QA 覆盖层不可用：{type(exc).__name__}: {exc}")
+        return analysis, {"applied": False, "reason": f"import 失败：{exc}"}
+    try:
+        return qa_overlay.apply(part, analysis, log=log)
+    except Exception as exc:
+        _emit(log, f"[{part}] QA 覆盖失败，改用原始实测：{type(exc).__name__}: {exc}")
+        return analysis, {"applied": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 # ---------------------------------------------------------------------------
 # S0 · 测量
 # ---------------------------------------------------------------------------
@@ -196,14 +219,20 @@ def _meta_from_analysis(analysis: dict, end_treatment: str) -> dict:
     sections = analysis.get("sections_full") or []
     quality = analysis.get("analysis_quality") or {}
     wall = analysis.get("wall_thickness_stats") or {}
+    measured_sections = [s for s in sections
+                         if (s or {}).get("measurement_status") != "extrapolated"
+                         and not (s or {}).get("straight_fill")]
     meta = {
         "engine": quality.get("engine"),
         "center_line_length_mm": round(_f(analysis.get("center_line_length")), 3),
         "stations": len(sections),
-        # 与 run_outer_cavity 一致：外推站位不算「实测」
-        "measured_stations": sum(
-            1 for s in sections if (s or {}).get("measurement_status") != "extrapolated"
+        # 外推站位与直线段填充站位都不是实测读数（与 run_outer_cavity 口径一致）。
+        "measured_stations": len(measured_sections),
+        "fill_stations": sum(1 for s in sections if (s or {}).get("straight_fill")),
+        "extrapolated_stations": sum(
+            1 for s in sections if (s or {}).get("measurement_status") == "extrapolated"
         ),
+        "straight_fill": quality.get("straight_fill"),
         "station_step_mm": quality.get("station_step_mm"),
         "max_normal_deviation_deg": quality.get("max_normal_deviation_deg"),
         "max_centroid_residual_mm": quality.get("max_centroid_residual_mm"),
@@ -300,6 +329,31 @@ def derive_analysis(analysis: dict, end_treatment: str, log: Any = None) -> dict
     return derived
 
 
+def _cache_matches_options(
+    analysis: dict,
+    algorithm: str,
+    trim_large_straight: bool,
+    profile_reference: str = "shorter",
+) -> bool:
+    if not isinstance(analysis, dict):
+        return False
+    alg = str(algorithm or "A").upper()
+    cached_alg = str(analysis.get("algorithm") or "A").upper()
+    if cached_alg != alg:
+        return False
+    seg_meta = analysis.get("end_straight_segments")
+    if isinstance(seg_meta, dict) and seg_meta.get("enabled") is not None:
+        if bool(seg_meta.get("enabled")) != bool(trim_large_straight):
+            return False
+    if alg == "C":
+        from ..pp.tube.profile_engine import normalize_profile_reference
+        expected_mode = normalize_profile_reference(profile_reference)
+        cached_mode = str((analysis.get("profile_lines") or {}).get("reference_mode") or "shorter").strip().lower()
+        if cached_mode != expected_mode:
+            return False
+    return True
+
+
 def measure(
     step_path: Optional[str] = None,
     *legacy: Any,
@@ -308,6 +362,8 @@ def measure(
     cache_path: Optional[str] = None,
     force: bool = False,
     algorithm: str = DEFAULT_ALGORITHM,
+    trim_large_straight: bool = True,
+    profile_reference: str = "shorter",
     log: Optional[Callable[[str], None]] = None,
     src_step: Optional[str] = None,
 ) -> MeasureResult:
@@ -360,28 +416,38 @@ def measure(
             f"未知端部口径：{end_treatment}（可选：{', '.join(contracts.END_TREATMENTS)}）"
         )
     algorithm = (algorithm or DEFAULT_ALGORITHM).upper()
+    if algorithm not in ("A", "B", "C"):
+        raise ValueError(f"未知测量算法：{algorithm}（可选：A / B / C）")
+    trim_large_straight = bool(trim_large_straight)
+    from ..pp.tube.profile_engine import normalize_profile_reference
+    profile_reference = normalize_profile_reference(profile_reference)
     if cache_path is None:
         cache_path = str(settings.measured_path(part, end_treatment))
     cache_path = os.path.abspath(os.fspath(cache_path))
 
     started = time.monotonic()
-    # --- 缓存命中：直接读 JSON，不再碰 OCP
+    # --- 缓存命中：直接读 JSON，不再碰 OCP（算法或直管段开关变化时不误命中旧缓存）
     if os.path.isfile(cache_path) and not force:
         analysis = _read_cache(cache_path)
-        seconds = time.monotonic() - started
+        if _cache_matches_options(analysis, algorithm, trim_large_straight, profile_reference):
+            seconds = time.monotonic() - started
+            _emit(
+                log,
+                f"[{part}] 复用测量缓存 {os.path.basename(cache_path)}"
+                f"（算法{algorithm}，{len(analysis.get('sections_full') or [])} 个站位，{seconds:.2f} s）",
+            )
+            return MeasureResult(
+                analysis=analysis,
+                meta=_meta_from_analysis(analysis, end_treatment),
+                part=part,
+                path=cache_path,
+                end_treatment=end_treatment,
+                cached=True,
+                seconds=round(seconds, 3),
+            )
         _emit(
             log,
-            f"[{part}] 复用测量缓存 {os.path.basename(cache_path)}"
-            f"（{len(analysis.get('sections_full') or [])} 个站位，{seconds:.2f} s）",
-        )
-        return MeasureResult(
-            analysis=analysis,
-            meta=_meta_from_analysis(analysis, end_treatment),
-            part=part,
-            path=cache_path,
-            end_treatment=end_treatment,
-            cached=True,
-            seconds=round(seconds, 3),
+            f"[{part}] 已有缓存参数不一致（需算法{algorithm}/直管段={trim_large_straight}/型线={profile_reference}），重新测量…",
         )
 
     # --- 另一口径已有缓存：只重算端部，不重新解析 STEP（15–58 min → 约 20 s）
@@ -392,7 +458,10 @@ def measure(
     derive_allowed = not force or not os.path.isfile(cache_path)
     if derive_allowed and os.path.isfile(other_path):
         try:
-            derived = derive_analysis(_read_cache(other_path), end_treatment, log=log)
+            other_data = _read_cache(other_path)
+            if not _cache_matches_options(other_data, algorithm, trim_large_straight, profile_reference):
+                raise ValueError("另一口径缓存的算法、直管段开关或基准型线与当前请求不一致")
+            derived = derive_analysis(other_data, end_treatment, log=log)
             _write_cache(cache_path, derived)
             seconds = time.monotonic() - started
             meta = _meta_from_analysis(derived, end_treatment)
@@ -426,6 +495,10 @@ def measure(
     def _progress(pct: int, message: str) -> None:
         _emit(log, f"[{part}] {int(pct):3d}% {message}")
 
+    canonical_step_path = os.path.join(
+        os.path.dirname(cache_path),
+        f"{part}_canonical.stp",
+    )
     analysis = analyze_tube(
         step_path,
         "stp",
@@ -433,6 +506,9 @@ def measure(
         sparse_step_mm=SPARSE_STEP_MM,
         end_treatment={"shape_extrapolation": end_treatment},
         progress_callback=_progress if log is not None else None,
+        canonical_output_path=canonical_step_path,
+        trim_large_straight=trim_large_straight,
+        profile_reference=profile_reference,
     )
     if not isinstance(analysis, dict) or analysis.get("error"):
         raise RuntimeError((analysis or {}).get("error") or f"[{part}] STP 分析无结果")
@@ -526,6 +602,7 @@ def make_processor(operation: str, sections: list[dict], rows: list[dict], lengt
             wall_thickness=2.0,
             wall_thickness_source="data",
             length_allowance=0.0,
+            match_cavity_length=True,
         )
     elif operation in ("flattening", "bending"):
         flattening_length = min(200.0, length)
@@ -656,6 +733,9 @@ def export_models(
         _emit(log, f"[{part}] {key} 跳过：{reason}")
 
     analysis_dict = _analysis_dict(analysis)
+    # --- 套用工艺页 QA 修正后的形线（件号 → tube_analysis 里最近一条 QA 记录）：
+    # 长度修正 + 周长缩放都复用 profile_qa 的同一套实现；取不到 QA 时原样返回。
+    analysis_dict, qa_info = _qa_overlay(part, analysis_dict, log=log)
     sections = analysis_dict.get("sections_full") or []
     if not isinstance(sections, list) or len(sections) < 2:
         reason = f"测量结果缺少 sections_full（现有 {len(sections) if sections else 0} 个站位）"
@@ -733,6 +813,9 @@ def export_models(
 
     for key in keys:
         model = contracts.model_def(key)
+        if key == "成型_芯轴":
+            _skip(key, "成型_芯轴直接基于源 STEP 提取内腔，无需中间模型导出")
+            continue
         started = time.monotonic()
         step_file = os.path.join(out, f"{model.slug if naming == 'slug' else model.key}.stp")
         try:
@@ -756,6 +839,12 @@ def export_models(
         )
         if model.op in axis_source and key in ("压扁_压扁模型", "压弯_压弯模型"):
             record["axis_source"] = axis_source[model.op]
+        # 数据来源留痕：QA 覆盖生效时标注 tube_id / 站位变化，便于报告与追溯。
+        if qa_info.get("applied"):
+            record["data_source"] = "qa"
+            record["qa_tube_id"] = qa_info.get("tube_id")
+        else:
+            record["data_source"] = "measured"
         results[key] = contracts.json_safe(record)
         _emit(
             log,

@@ -59,7 +59,10 @@ class StepUploadTests(unittest.TestCase):
                 self.assertGreater(len(info['center_line']['points']), 50)
                 sampling = client.get('/api/pp/thickness-data/' + sid).json
                 self.assertGreater(len(sampling['samples']), 50)
-                self.assertGreater(max(abs(s['z']) for s in sampling['samples']), 50)
+                # 管件已自动预处理至规范坐标系（小径端在原点、大径端朝 +X、弯管在 xOy）
+                self.assertTrue((info.get('canonical_preprocessing') or {}).get('applied'))
+                self.assertGreater(max(s['x'] for s in sampling['samples']), 50)
+                self.assertLess(max(abs(s['z']) for s in sampling['samples']), 1.0)
                 # Latest upstream requires an explicit automatic/manual profile choice.
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid}).status_code, 409)
                 self.assertEqual(client.post('/api/pp/apply-to-optimization', json={'session_id': sid, 'profile_choice': 'auto'}).status_code, 200)

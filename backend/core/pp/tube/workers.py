@@ -111,6 +111,51 @@ def stl_slice_z_chunk(args) -> List[dict]:
     return out
 
 
+def stl_slice_x_chunk(args) -> List[dict]:
+    """Slice a trimesh.Trimesh at multiple X coordinates (plane normal = +X, parallel to yOz).
+
+    args = (mesh_bytes, x_values)
+    Returns a list of dicts (one per successful slice), with centroid_2d in (y, z).
+    """
+    mesh_bytes, x_values = args
+    mesh = _load_mesh_from_bytes(mesh_bytes)
+    if mesh is None:
+        return []
+
+    out: List[dict] = []
+    plane_normal = np.array([1.0, 0.0, 0.0])
+    u_axis = np.array([0.0, 1.0, 0.0])
+    v_axis = np.array([0.0, 0.0, 1.0])
+    for x in x_values:
+        try:
+            origin = np.array([float(x), 0.0, 0.0], dtype=float)
+            section = mesh.section(plane_origin=origin, plane_normal=plane_normal)
+            if section is None:
+                continue
+            polylines, all_pts = _section_polylines_2d(section, u_axis, v_axis, origin)
+            if not polylines and len(all_pts) < 3:
+                continue
+            data = hull_and_inner(all_pts if len(all_pts) >= 3 else None, polylines_2d=polylines)
+            if data is None:
+                continue
+            outer = data["outer_2d"]
+            inner = data["inner_2d"]
+            cy, cz = data["centroid"]
+            outer_centered = outer - np.array([cy, cz])
+            inner_centered = (inner - np.array([cy, cz])) if inner is not None else None
+            out.append({
+                "x": float(x),
+                "centroid_2d": [cy, cz],
+                "perimeter": data["perimeter"],
+                "wall_thickness": data["wall_thickness"],
+                "outer_2d": outer_centered.tolist(),
+                "inner_2d": inner_centered.tolist() if inner_centered is not None else None,
+            })
+        except Exception:
+            continue
+    return out
+
+
 def stl_secondary_cut_chunk(args) -> List[dict]:
     """Compute perpendicular cross-sections at the given centerline points.
 
@@ -166,6 +211,6 @@ def stl_secondary_cut_chunk(args) -> List[dict]:
 
 
 # ─────────────────────────── STP workers ───────────────────────────
-# STP processing is delegated to `section_worker.py` via subprocess.
-# The functions below are placeholders so future in-process workers can
-# share the same dispatcher.
+# STP measurement runs in-process through core/pp/tube/brep_engine.py
+# (section workers are pooled by section_pool.py). The functions below are
+# placeholders so future in-process workers can share the same dispatcher.

@@ -11,6 +11,18 @@ export function saveBlob(data, filename) {
   window.URL.revokeObjectURL(url)
 }
 
+/** 将表格行数据导出为 CSV（带 UTF-8 BOM，Excel 可直接打开）。 */
+export function saveCsv(filename, rows) {
+  if (!rows?.length) return
+  const headers = Object.keys(rows[0])
+  const lines = rows.map((row) => headers.map((h) => {
+    const val = String(row[h] ?? '')
+    return val.includes(',') || val.includes('"') ? `"${val.replace(/"/g, '""')}"` : val
+  }))
+  const csv = [headers.join(','), ...lines.map((r) => r.join(','))].join('\n')
+  saveBlob(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }), filename)
+}
+
 async function readBlobJsonMessage(data) {
   const blob = data instanceof Blob ? data : new Blob([data])
   const text = await blob.text()

@@ -50,6 +50,8 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from core.common.env import env_bool
+
 logger = logging.getLogger(__name__)
 
 WORKERS_ENV = 'GTAPP_MEASURE_WORKERS'
@@ -152,7 +154,7 @@ def measurement_workers() -> int:
     显式设置 ``GTAPP_MEASURE_WORKERS`` 时完全尊重用户（只夹在 1..32）；
     否则取 min(物理核数, 8, 内存允许数)，并在日志里说明压到了多少。
     """
-    if os.environ.get(PARALLEL_ENV, '1').strip().lower() in ('0', 'false', 'no', 'off'):
+    if not env_bool(PARALLEL_ENV, True):
         return 1
     raw = os.environ.get(WORKERS_ENV, '').strip()
     if raw:

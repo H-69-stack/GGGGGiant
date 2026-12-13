@@ -1,0 +1,9 @@
+{
+  "url": "http://<cloud-ip>:5888",
+  "token": "<X-API-Key>",
+  "timeout_s": 1800,
+  "health_timeout_s": 3,
+  "poll_s": 0.4,
+  "step_mode": "base64",
+  "fallback": true
+}

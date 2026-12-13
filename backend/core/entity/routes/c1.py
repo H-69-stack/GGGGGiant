@@ -154,6 +154,32 @@ def run(spec: ModelSpec, ctx: PipelineContext) -> RouteResult:
     return result
 
 
+def _qa_source(
+    spec: ModelSpec,
+    measured: str,
+    log: Callable[[Any], None],
+) -> tuple[Any, dict]:
+    """优先用「实测缓存 + QA 形线覆盖」的 analysis dict，退回原始缓存路径。
+
+    c1 路原本直接读 ``measured.json``，与 ``giant_adapter.export_models`` 里
+    已接入的 QA 覆盖层形成分叉（pipe 路吃 QA、成型路吃原始实测）。这里统一口径，
+    覆盖层不可用时仍按原路径跑，绝不因为 QA 侧异常让成型失败。
+    """
+    try:
+        from .. import qa_overlay
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ! [c1] QA 覆盖层导入失败，改用原始实测：{type(exc).__name__}: {exc}")
+        return measured, {"applied": False, "reason": "qa_overlay 导入失败"}
+    try:
+        derived, info = qa_overlay.apply_to_cache(spec.part, measured, log=log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ! [c1] QA 覆盖层异常，改用原始实测：{type(exc).__name__}: {exc}")
+        return measured, {"applied": False, "reason": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(derived, dict):
+        return measured, dict(info or {"applied": False})
+    return derived, dict(info or {"applied": True})
+
+
 # ------------------------------------------------------------------ 主流程
 
 
@@ -185,7 +211,8 @@ def _execute(
     log(f"  [c1] {spec.part} / {spec.key}：{keys['label']} ← {os.path.basename(measured)}")
 
     load_started = time.perf_counter()
-    sections, info = _load_sections(measured, options, log)
+    source, qa_info = _qa_source(spec, measured, log)
+    sections, info = _load_sections(source, options, log)
     load_seconds = time.perf_counter() - load_started
     if len(sections) < 4:
         raise ValueError(
@@ -196,6 +223,12 @@ def _execute(
         f"  [c1] {spec.part} / {spec.key}：{len(sections)} 站放样"
         f"（源 {info.get('raw') if info.get('raw') is not None else '?'} 站）"
     )
+    if qa_info.get("applied"):
+        log(
+            f"  [c1] {spec.part} / {spec.key}：形线取工艺页 QA 修正"
+            f"（tube_id={qa_info.get('tube_id')}，"
+            f"{qa_info.get('sections_before')} → {qa_info.get('sections_after')} 站）"
+        )
 
     # 分型方向：手动 spec.direction 优先；auto 用规则方向（冲突仍回落实测帧）
     direction = _resolve_direction(category, sections, log)
@@ -233,6 +266,8 @@ def _execute(
         "end_treatment": getattr(spec, "end_treatment", None),
         "measured": measured,
         "measured_bytes": _file_size(measured),
+        "data_source": "qa" if qa_info.get("applied") else "measured",
+        "qa_overlay": qa_info,
         "loader": info.get("loader") or keys["loader"],
         "stations": len(sections),
         "stations_raw": info.get("raw"),
@@ -376,13 +411,19 @@ def _fill_from_payload(
 
 
 def _load_sections(
-    measured: str,
+    measured: Any,
     options: dict,
     log: Callable[[Any], None],
 ) -> tuple[list, dict]:
-    """外轮廓加载（``vendor.giant_sections.load_giant_sections``）。"""
+    """外轮廓加载（``vendor.giant_sections.load_giant_sections``）。
+
+    ``measured`` 可以是缓存路径，也可以是已套用 QA 形线的 analysis dict：
+    后者让本路线与 ``giant_adapter.export_models`` 用同一份口径，避免
+    「pipe 路吃 QA、c1 路吃原始实测」的分叉。
+    """
+    source = measured
     sections = _giant().load_giant_sections(
-        str(measured),
+        source,
         step_mm=options["step_mm"],
         half_samples=options["half_samples"],
         smooth_passes=options["smooth_passes"],

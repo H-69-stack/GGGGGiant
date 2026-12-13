@@ -11,7 +11,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import Alignment
 
 from core.common.db import MoldDB
-from core.common.file_utils import remove_readonly, ensure_dir, export_zip_path, safe_export_stem
+from core.common.file_utils import export_zip_path, safe_export_stem
 from core.common.params import df_to_dict
 from core.normal.tube_model import TubeModelClass
 from core.normal.molds.normal_molds import (

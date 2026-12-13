@@ -145,6 +145,32 @@ def _pipe_mode(ctx) -> str:
     return mode if mode in ("headless", "bridge", "auto") else "headless"
 
 
+def _model_data_source(spec, ctx, key: str) -> dict:
+    """该模型 STEP 的来源（``qa`` / ``measured``），由 prepare/导出阶段记在 ctx 上。
+
+    pipe 路的输入是 ``00_models/<键>.stp``，那份 STEP 是 ``export_models`` 生成的，
+    QA 覆盖是否生效只有那里知道。这里只做透传，取不到就不写这两个键。
+    """
+    store = getattr(ctx, "_entity_data_sources", None)
+    if not isinstance(store, dict) or not store:
+        return {}
+    entry = store.get(str(getattr(spec, "part", "") or ""))
+    if not isinstance(entry, dict):
+        for value in store.values():  # 件号对不上时退一步按 key 找
+            if isinstance(value, dict) and isinstance(value.get(str(key)), dict):
+                entry = value
+                break
+    if not isinstance(entry, dict):
+        return {}
+    record = entry.get(str(key))
+    if not isinstance(record, dict):
+        return {}
+    out = {"data_source": record.get("data_source") or "measured"}
+    if record.get("qa_tube_id") is not None:
+        out["qa_tube_id"] = record.get("qa_tube_id")
+    return out
+
+
 # --------------------------------------------------------------------------- 执行
 def _run_bridge(spec, out_dir, opts, logs):
     """走 GUI 桥 18766；失败抛异常由调用方降级。"""
@@ -385,10 +411,14 @@ def run(spec, ctx) -> RouteResult:
     report_json = work_dir / "report.json"
     if report_json.is_file():
         report["_report_json"] = str(report_json)
+    extra_artifacts = {"work_dir": str(work_dir)}
+    source = _model_data_source(spec, ctx, key)
+    if source:
+        extra_artifacts.update(source)
     result = _normalize(spec, report, dst_step=dst_step, dst_stl=dst_stl,
                         direction_option=direction_option, label=label, rule=rule,
                         logs=logs, seconds=time.time() - t0,
-                        extra_artifacts={"work_dir": str(work_dir)})
+                        extra_artifacts=extra_artifacts)
 
     # 5.1) 主进程复检交付 STEP：FreeCAD 侧 report 只是被检对象的自述，
     #      checks.inspect_step 才是权威口径（4 面 / 1 实体 / 0 自由边 / 2 分型边）。

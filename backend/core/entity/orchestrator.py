@@ -161,6 +161,19 @@ def scan_parts(src_dir: Optional[str] = None) -> list[str]:
 
 def c1_impl(part: str, key: str, prefs=None) -> str:
     """该「件 + 模型」在 c1 侧跑哪个实现（决策在编排器，不在 routes）。"""
+    if key == "成型_芯轴":
+        return "整面芯轴(3面)"
+    if key == "成型_外径形腔":
+        sp = route_prefs.resolve_shaping_pref(prefs, part, key)
+        mode = sp["parting_mode"]
+        topo = sp["parting_topology"]
+        ang = float(sp["parting_angle"])
+        if mode == "none":
+            return "外壁实体(对齐)"
+        ang_str = str(int(ang)) if ang.is_integer() else f"{ang:g}"
+        head = "1-2" if mode == "ab" else f"C-D{ang_str}°"
+        tail = "四面" if topo == "four" else "原曲面"
+        return f"外壁实体({head}{tail})"
     if uses_reference_route(part, key, prefs):
         return "121保形"
     if model_def(key).c1_kind == "selfref":
@@ -400,13 +413,20 @@ def _measure(spec: ModelSpec, ctx: PipelineContext, log) -> Any:
     cache_path = spec.measured_path or str(
         settings.measured_path(spec.part, spec.end_treatment, ctx.out_root)
     )
-    log(f"  [{spec.part}] 测量 {os.path.basename(source)}（口径 {spec.end_treatment}）→ {cache_path}")
+    options = getattr(ctx, "options", None) or {}
+    algorithm = str(options.get("algorithm") or "A").strip().upper()
+    trim_large_straight = bool(options.get("trim_large_straight", True))
+    profile_reference = str(options.get("profile_reference") or "shorter").strip().lower()
+    log(f"  [{spec.part}] 测量 {os.path.basename(source)}（算法 {algorithm}，口径 {spec.end_treatment}）→ {cache_path}")
     measured = giant_adapter.measure(
         spec.part,
         source,
         spec.end_treatment,
         cache_path,
         force=ctx.force,
+        algorithm=algorithm,
+        trim_large_straight=trim_large_straight,
+        profile_reference=profile_reference,
         log=log,
     )
     if not isinstance(ctx.measured, dict):
@@ -480,7 +500,10 @@ def _prepare_models(spec: ModelSpec, ctx: PipelineContext, log, wanted) -> Optio
         return None
 
     source = _source_step(spec.part, ctx)
-    log(f"  [{spec.part}] prepare 子进程：测量（口径 {spec.end_treatment}）+ 导出 {len(wanted)} 类模型")
+    algorithm = str(options.get("algorithm") or "A").strip().upper() if isinstance(options, dict) else "A"
+    trim_large_straight = bool(options.get("trim_large_straight", True)) if isinstance(options, dict) else True
+    profile_reference = str(options.get("profile_reference") or "shorter").strip().lower() if isinstance(options, dict) else "shorter"
+    log(f"  [{spec.part}] prepare 子进程：测量（算法 {algorithm}，口径 {spec.end_treatment}）+ 导出 {len(wanted)} 类模型")
     try:
         result = runner(
             part=spec.part,
@@ -489,6 +512,9 @@ def _prepare_models(spec: ModelSpec, ctx: PipelineContext, log, wanted) -> Optio
             out_root=ctx.out_root,
             models=wanted,
             force=ctx.force,
+            algorithm=algorithm,
+            trim_large_straight=trim_large_straight,
+            profile_reference=profile_reference,
             log=log,
             stop_event=_stop_event(ctx),
         )
@@ -520,6 +546,14 @@ def _prepare_models(spec: ModelSpec, ctx: PipelineContext, log, wanted) -> Optio
             paths = {}
             ctx._entity_measured_paths = paths
         paths[spec.part] = os.path.abspath(measured_path)
+    # 数据来源留痕：00_models 是用 QA 修正形线还是原始实测导出的（pipe / selfref 吃这份 STEP）
+    sources = result.get("data_sources") if isinstance(result, dict) else None
+    if isinstance(sources, dict) and sources:
+        store = getattr(ctx, "_entity_data_sources", None)
+        if not isinstance(store, dict):
+            store = {}
+            ctx._entity_data_sources = store
+        store[spec.part] = dict(sources)
     log(f"  [{spec.part}] prepare 完成：{len(models)} 类模型")
     return models
 
@@ -531,7 +565,7 @@ def _measure_export_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
     from . import giant_adapter  # 延迟导入
 
     models_dir = os.path.join(spec.out_dir, MODELS_SUBDIR)
-    wanted = [key for key in (tuple(ctx.models) or contracts.MODEL_KEYS)]
+    wanted = [key for key in (tuple(ctx.models) or contracts.MODEL_KEYS) if key != "成型_芯轴"]
     log(f"  [{part}] 导出 {len(wanted)} 类模型 → {models_dir}")
     exported = giant_adapter.export_models(part, measured, models_dir, models=wanted, log=log) or {}
     if not isinstance(exported, dict):
@@ -544,6 +578,23 @@ def _measure_export_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
         extra = _exported_step(value)
         if extra:
             models.setdefault(str(key), os.path.abspath(extra))
+
+    sources = {}
+    for key, record in (exported or {}).items():
+        if not isinstance(record, dict) or record.get("status") != "ok":
+            continue
+        entry = {"data_source": record.get("data_source") or "measured"}
+        if record.get("qa_tube_id") is not None:
+            entry["qa_tube_id"] = record.get("qa_tube_id")
+        if record.get("axis_source"):
+            entry["axis_source"] = record.get("axis_source")
+        sources[str(key)] = entry
+    if sources:
+        store = getattr(ctx, "_entity_data_sources", None)
+        if not isinstance(store, dict):
+            store = {}
+            ctx._entity_data_sources = store
+        store[part] = sources
     return models
 
 
@@ -561,7 +612,7 @@ def _part_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
     if part in store and not ctx.force:
         return store[part]
 
-    wanted = [key for key in (tuple(ctx.models) or contracts.MODEL_KEYS)]
+    wanted = [key for key in (tuple(ctx.models) or contracts.MODEL_KEYS) if key != "成型_芯轴"]
     models = _prepare_models(spec, ctx, log, wanted)
     if models is None:
         models = _measure_export_models(spec, ctx, log)
@@ -574,16 +625,18 @@ def _part_models(spec: ModelSpec, ctx: PipelineContext, log) -> dict:
 def route_module_for(part: str, key: str, route: str, prefs=None):
     """按契约选出该「件 + 模型 + 路线」的实现模块。
 
-    c1 侧由编排器决定（不交给 routes 互相猜；``prefs`` 显式 121 时也走 selfref）：
-
-    * ``c1_kind == "selfref"``（扩口腔体 / 扩口芯轴 / 压扁 / 压弯）→ ``routes.selfref``
-    * ``uses_reference_route``（2052-2 的外径形腔，或偏好里显式 121）→ ``routes.selfref``
-    * 其余（五件的外径形腔）→ ``routes.c1``（C1 外推）
+    * ``成型_外径形腔`` 在 ``c1`` 路线统一走 ``routes.outer_envelope``（外壁实体Demo 新方法）；
+    * 其余模型 ``c1_kind == "selfref"`` 走 ``routes.selfref``；
+    * ``pipe`` 走 ``routes.pipe``。
     """
     if route == "pipe":
         return _import_route("pipe", part, key)
     if route != "c1":
         raise ValueError(f"未知路线：{route}（可选：{', '.join(ROUTES)}）")
+    if key == "成型_外径形腔":
+        return _import_route("outer_envelope", part, key)
+    if key == "成型_芯轴":
+        return _import_route("mandrel", part, key)
     want_selfref = model_def(key).c1_kind == "selfref" or uses_reference_route(part, key, prefs)
     return _import_route("selfref" if want_selfref else "c1", part, key)
 
@@ -762,6 +815,25 @@ def _read_back_result(spec: ModelSpec, route: str, ctx: PipelineContext) -> Opti
     return None
 
 
+def _shaping_cache_stale(spec: ModelSpec, route: str, result: Optional[RouteResult], ctx: PipelineContext) -> bool:
+    if spec.key != "成型_外径形腔" or route != "c1" or result is None:
+        return False
+    if result.rule != "outer_envelope":
+        return False
+    artifacts = result.artifacts if isinstance(result.artifacts, dict) else {}
+    sp = route_prefs.resolve_shaping_pref(_ctx_prefs(ctx), spec.part, spec.key)
+    if artifacts.get("parting_mode") != sp["parting_mode"]:
+        return True
+    if sp["parting_mode"] != "none":
+        if artifacts.get("parting_topology") != sp["parting_topology"]:
+            return True
+    if sp["parting_mode"] == "cd":
+        old_ang = artifacts.get("parting_angle_deg")
+        if old_ang is None or abs(float(old_ang) - float(sp["parting_angle"])) > 1e-4:
+            return True
+    return False
+
+
 def _cached_result(spec: ModelSpec, route: str, ctx: PipelineContext, log) -> Optional[RouteResult]:
     """``out_path(route)`` 已存在且没 ``--force`` → 直接复用，不重算。"""
     if ctx.force or not getattr(ctx, "resume", True):
@@ -771,6 +843,8 @@ def _cached_result(spec: ModelSpec, route: str, ctx: PipelineContext, log) -> Op
         return None
 
     result = _read_back_result(spec, route, ctx)
+    if _shaping_cache_stale(spec, route, result, ctx):
+        return None
     if result is None:
         result = RouteResult(part=spec.part, key=spec.key, route=route, status=STATUS_CACHED)
     result.part = spec.part
@@ -809,7 +883,12 @@ def _cached_path(spec: ModelSpec, route: str, ctx: PipelineContext) -> str:
     if ctx.force or not getattr(ctx, "resume", True):
         return ""
     path = spec.out_path(route)
-    return path if os.path.isfile(path) else ""
+    if not os.path.isfile(path):
+        return ""
+    if spec.key == "成型_外径形腔" and route == "c1":
+        if _shaping_cache_stale(spec, route, _read_back_result(spec, route, ctx), ctx):
+            return ""
+    return path
 
 
 def _read_back_models(part_dir: str) -> dict[str, str]:
@@ -954,11 +1033,16 @@ def _run_specs(specs: list[ModelSpec], ctx: PipelineContext, part: str) -> PartR
         for spec in specs
         for route in (routes or (default_route(spec.key),))
     )
+    needs_measure_export = any(
+        not (spec.key in ("成型_外径形腔", "成型_芯轴") and route == "c1")
+        for spec in specs
+        for route in (routes or (default_route(spec.key),))
+    )
     if all_cached:
         models = _read_back_models(specs[0].out_dir)
         report.models = dict(models)
         log(f"  [{part}] 全部 {cells} 条产物已存在，跳过测量/导出")
-    elif not stopped:
+    elif not stopped and needs_measure_export:
         try:
             models = _part_models(specs[0], ctx, log)
             report.models = dict(models)
@@ -969,6 +1053,8 @@ def _run_specs(specs: list[ModelSpec], ctx: PipelineContext, part: str) -> PartR
                 raise  # 停止请求：上抛给 API/CLI 按 stopped 收尾，不记 error
             prepare_error = f"{type(exc).__name__}: {exc}"
             log(f"[{part}] 测量/导出失败，该件所有路线记为 error：{prepare_error}")
+    elif not stopped:
+        log(f"  [{part}] 仅生成成型实体（直接基于源 STEP 提取，跳过截面测量）")
 
     # prepare 子进程可能把 measured 落在它自己算的路径上（一般是同一份缓存）
     measured_map = getattr(ctx, "_entity_measured_paths", None)

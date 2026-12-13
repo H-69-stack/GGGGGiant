@@ -46,6 +46,7 @@
 import { ref, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
+import { saveCsv } from '@/utils/download'
 
 const searchForm = reactive({
   moldType: 'AD01'
@@ -83,21 +84,7 @@ async function handleSearch() {
 
 function downloadCsv() {
   if (!tableData.value.length) return
-  const headers = Object.keys(tableData.value[0])
-  const rows = tableData.value.map(row => headers.map(h => {
-    const val = String(row[h] ?? '')
-    return val.includes(',') || val.includes('"') ? `"${val.replace(/"/g, '""')}"` : val
-  }))
-  const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n')
-  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.setAttribute('download', `DC0128_${searchForm.moldType}_data.csv`)
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  URL.revokeObjectURL(url)
+  saveCsv(`DC0128_${searchForm.moldType}_data.csv`, tableData.value)
 }
 </script>
 
