@@ -16,8 +16,6 @@ _LICENSE_PROTECTED_PREFIXES = (
     '/api/taper/',
     '/api/pp/',
     '/api/rfm/',
-    '/api/rotation/',
-    '/api/entity/',
 )
 
 # 无需登录的 auth 接口（其余 /api/auth/ 默认需登录）
@@ -149,8 +147,6 @@ def create_app():
     from api.pp import pp_bp
     from api.pp_qa import pp_qa_bp
     from api.rfm import rfm_bp
-    from api.rotation import rotation_bp
-    from api.entity import entity_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(normal_bp, url_prefix='/api/normal')
@@ -164,8 +160,6 @@ def create_app():
         app.register_blueprint(pp_dev_bp, url_prefix='/api/pp/dev')
         hydrate_dev_session()
     app.register_blueprint(rfm_bp, url_prefix='/api/rfm')
-    app.register_blueprint(rotation_bp, url_prefix='/api/rotation')
-    app.register_blueprint(entity_bp, url_prefix='/api/entity')
 
     @app.route('/api/version')
     def _api_version():

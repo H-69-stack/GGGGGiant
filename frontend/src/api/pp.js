@@ -7,6 +7,21 @@ export const ppApi = {
   uploadStatus(id) {
     return api.get(`/api/pp/upload-status?id=${encodeURIComponent(id)}`)
   },
+  batchMeasureSubmit(formData) {
+    return api.post('/api/pp/batch-measure/submit', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    })
+  },
+  batchMeasureTasks() {
+    return api.get('/api/pp/batch-measure/tasks')
+  },
+  batchMeasureCancel(taskId = '') {
+    return api.post('/api/pp/batch-measure/cancel', taskId ? { task_id: taskId } : {})
+  },
+  batchMeasureClear() {
+    return api.post('/api/pp/batch-measure/clear', {})
+  },
   gpuStatus(probe = true) {
     return api.get(`/api/pp/gpu-status?probe=${probe ? '1' : '0'}`)
   },

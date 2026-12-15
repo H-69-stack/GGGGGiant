@@ -33,11 +33,7 @@ API_PREFIX_WORKROLES: tuple[tuple[str, FrozenSet[str]], ...] = (
 )
 
 # 仅需登录、不限制 workrole 的 API
-API_LOGIN_ONLY_PREFIXES: tuple[str, ...] = (
-    '/api/rotation/',
-    # 实体化流水线：任何登录用户可用，但必须登录
-    '/api/entity/',
-)
+API_LOGIN_ONLY_PREFIXES: tuple[str, ...] = ()
 
 # 业务 API 前缀合集（需登录）
 BUSINESS_API_PREFIXES: tuple[str, ...] = tuple(

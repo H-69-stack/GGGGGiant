@@ -23,6 +23,7 @@
         </template>
         <el-menu-item index="/upload/introduction">模块介绍</el-menu-item>
         <el-menu-item index="/upload/model">模型文件上传</el-menu-item>
+        <el-menu-item index="/upload/batch">批量排队测量</el-menu-item>
       </el-sub-menu>
 
       <!-- Process Optimization / 工艺优化 -->
@@ -82,12 +83,6 @@
         <el-menu-item index="/rfm/shaping" :disabled="!rfmStore.hasSession">成型</el-menu-item>
       </el-sub-menu>
 
-      <!-- Entity pipeline / 一体化流水线 -->
-      <el-menu-item index="/entity">
-        <el-icon><Cpu /></el-icon>
-        <span>一体化流水线</span>
-      </el-menu-item>
-
       <!-- Admin -->
       <el-sub-menu index="admin" v-if="authStore.isAdmin">
         <template #title>
@@ -97,15 +92,6 @@
         <el-menu-item index="/admin/users">用户管理</el-menu-item>
         <el-menu-item index="/admin/register">注册用户</el-menu-item>
         <el-menu-item index="/admin/deployment">部署设置</el-menu-item>
-      </el-sub-menu>
-
-      <!-- Tools -->
-      <el-sub-menu index="tools">
-        <template #title>
-          <el-icon><Tools /></el-icon>
-          <span>工具</span>
-        </template>
-        <el-menu-item index="/tools/rotation">模型旋转</el-menu-item>
       </el-sub-menu>
 
       <!-- Account -->

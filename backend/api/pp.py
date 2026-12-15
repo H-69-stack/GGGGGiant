@@ -1,4 +1,5 @@
 """Process Planning API — Upload, analyze, optimize."""
+import hashlib
 import math
 import json
 import os
@@ -7,6 +8,7 @@ import threading
 import time
 import logging
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from flask import Blueprint, request, jsonify, send_file
@@ -385,6 +387,180 @@ def pp_gpu_toggle():
     })
 
 
+def _analyze_tube_file_to_session_results(
+    *,
+    save_path: str,
+    canonical_path: str,
+    original_filename: str,
+    file_type: str,
+    algorithm: str,
+    sparse_step_mm: float,
+    progress_callback,
+    endpoint_options: dict,
+    use_gpu_override,
+    trim_large_straight: bool,
+    profile_reference: str,
+    measurement_kwargs: dict,
+):
+    """Run analyze_tube + canonical mesh + records + QA + formline assembly."""
+    is_stp = file_type == 'stp'
+    t_stp = time.perf_counter()
+    analysis = analyze_tube(
+        save_path,
+        file_type=file_type,
+        algorithm=algorithm,
+        sparse_step_mm=sparse_step_mm,
+        progress_callback=progress_callback,
+        end_treatment=endpoint_options,
+        use_gpu=use_gpu_override,
+        canonical_output_path=canonical_path,
+        trim_large_straight=trim_large_straight,
+        profile_reference=profile_reference,
+        **measurement_kwargs,
+    )
+    stp_elapsed_s = time.perf_counter() - t_stp
+
+    if 'error' in analysis:
+        return None, save_path, stp_elapsed_s, analysis['error']
+
+    effective_path = canonical_path if os.path.isfile(canonical_path) else save_path
+
+    mesh_source = 'stl_file'
+    mesh_data = None
+    if is_stp:
+        # STP: tessellate the canonicalized STEP so 3D preview aligns with measurements
+        try:
+            from core.pp.step_analyzer import read_step
+            from core.pp.mesh_converter import shape_to_mesh
+            shape = read_step(effective_path)
+            mesh_data = shape_to_mesh(shape, tolerance=0.3)
+            mesh_source = 'generated'
+        except Exception as exc:
+            logger.warning("STP 网格生成失败: %s", exc)
+            mesh_source = 'generated'
+
+    session_results = {
+        'algorithm': analysis.get('algorithm', algorithm),
+        'sparse_step_mm': sparse_step_mm,
+        'center_line': {
+            'points': analysis.get('center_line_points', []),
+            'total_length': analysis.get('center_line_length', 0),
+        },
+        'sections': analysis.get('sections', []),
+        'sections_full': analysis.get('sections_full', []),
+        'thickness_stats': analysis.get('wall_thickness_stats'),
+        'analysis_quality': analysis.get('analysis_quality'),
+        'canonical_preprocessing': analysis.get('canonical_preprocessing'),
+        'end_straight_segments': analysis.get('end_straight_segments'),
+        'profile_lines': analysis.get('profile_lines'),
+        'trim_large_straight': trim_large_straight,
+        'profile_reference': profile_reference,
+        'bounding_box': analysis.get('bounding_box', []),
+        'mesh_source': mesh_source,
+        'mesh_data': mesh_data,
+        'centerline_length': analysis.get('center_line_length', 0),
+        # actual_z_length 语义已被替换为中心线两端点直线距离（end-to-end）。
+        'actual_z_length': analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
+        # 明示字段名：中心线两端点距离
+        'centerline_endpoint_length': analysis.get(
+            'centerline_endpoint_length',
+            analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
+        ),
+        'volume': analysis.get('volume', 0),
+    }
+
+    cl_pts = session_results['center_line']['points']
+    is_bended = False
+    bend_angle = 0.0
+    if cl_pts and len(cl_pts) > 10:
+        pts_arr = np.array(cl_pts)
+        is_bended = is_tube_bended(pts_arr, angle_threshold=2.0)
+        bend_angle = calculate_bend_angle(pts_arr)
+
+    session_results['is_bended'] = is_bended
+    session_results['bend_angle'] = bend_angle
+    session_results['engineer_bending_decision'] = None
+    session_results['final_bending_decision'] = 'program'
+    session_results['from_database'] = False
+
+    from core.pp.section_records import records_from_sections
+    sections_full = session_results.get('sections_full', [])
+    dense_sections = analysis.get('sections_dense') or sections_full
+    wt_data = records_from_sections(dense_sections)
+    session_results['wall_thickness_data'] = wt_data
+    session_results['centerline_perimeter_data'] = wt_data
+
+    try:
+        from core.pp.profile_qa.pipeline import initialize_qa_from_records
+        session_results['qa'] = initialize_qa_from_records(
+            wt_data,
+            centerline_length=session_results.get('centerline_length'),
+            profile_source='stp_raw',
+            original_filename=original_filename,
+        )
+    except Exception as qa_exc:
+        logger.warning("PP profile QA failed (analysis kept): %s", qa_exc, exc_info=True)
+        session_results['qa'] = {
+            'status': 'QA_INVALID_INPUT',
+            'reason': 'qa_internal_error',
+            'warnings': ['形线质量检查内部异常，请重试或改用手工数据。'],
+            'raw_profile': None,
+        }
+
+    analyze_formline_from_data(
+        wt_data, tolerance=1.0, min_segment_length=50.0,
+        trend_tolerance=0.01, min_point_count=30
+    )
+    session_results['L4'] = 0.0
+    session_results['formline_length'] = (
+        session_results.get('centerline_length')
+        or session_results.get('actual_z_length')
+        or 0.0
+    )
+    session_results['segments'] = {}
+    return session_results, effective_path, stp_elapsed_s, None
+
+
+def _persist_source_file_copy(
+    src_path: str,
+    original_name: str,
+    fallback_ext: str = '',
+) -> tuple[str | None, str]:
+    """Copy uploaded/canonical model into PP_TUBE_SAVED_DIR, preserving CAD extension."""
+    if not src_path or not os.path.exists(src_path):
+        return None, ''
+    file_hash = ''
+    saved_path = None
+    try:
+        os.makedirs(PP_TUBE_SAVED_DIR, exist_ok=True)
+        safe_orig = secure_filename(original_name) or 'tube'
+        if not safe_orig.lower().endswith(('.stp', '.step', '.stl')):
+            ext = os.path.splitext(src_path)[1].lower()
+            if ext not in ('.stp', '.step', '.stl'):
+                ext = os.path.splitext(original_name)[1].lower()
+            if ext not in ('.stp', '.step', '.stl') and fallback_ext:
+                norm_fb = '.' + str(fallback_ext).strip().lstrip('.').lower()
+                if norm_fb in ('.stp', '.step', '.stl'):
+                    ext = norm_fb
+            if ext in ('.stp', '.step', '.stl'):
+                safe_orig = f"{safe_orig}{ext}"
+        unique_prefix = uuid.uuid4().hex[:8]
+        saved_path = os.path.join(PP_TUBE_SAVED_DIR, f"{unique_prefix}_{safe_orig}")
+        shutil.copy2(src_path, saved_path)
+        try:
+            h = hashlib.sha256()
+            with open(saved_path, 'rb') as fh:
+                for chunk in iter(lambda: fh.read(1 << 16), b''):
+                    h.update(chunk)
+            file_hash = h.hexdigest()
+        except Exception:
+            file_hash = ''
+    except Exception as exc:
+        logger.warning("复制源文件失败，将跳过源文件保存: %s", exc)
+        saved_path = None
+    return saved_path, file_hash
+
+
 # ─────────────────────────── Upload ───────────────────────────
 
 @pp_bp.route('/upload', methods=['POST'])
@@ -480,130 +656,32 @@ def upload():
                         sess['progress'] = {'pct': pct, 'message': msg, 'done': False, 'error': None}
 
             file_type = 'stp' if is_stp else 'stl'
-            t_stp = time.perf_counter()
-            analysis = analyze_tube(
-                save_path,
-                file_type=file_type,
-                algorithm=algorithm,
-                sparse_step_mm=sparse_step_mm,
-                progress_callback=progress_cb,
-                end_treatment=endpoint_options,
-                use_gpu=use_gpu_override,
-                canonical_output_path=canonical_path,
-                trim_large_straight=trim_large_straight,
-                profile_reference=profile_reference,
-                **measurement_kwargs,
+            session_results, effective_path, stp_elapsed_s, err_msg = (
+                _analyze_tube_file_to_session_results(
+                    save_path=save_path,
+                    canonical_path=canonical_path,
+                    original_filename=file.filename,
+                    file_type=file_type,
+                    algorithm=algorithm,
+                    sparse_step_mm=sparse_step_mm,
+                    progress_callback=progress_cb,
+                    endpoint_options=endpoint_options,
+                    use_gpu_override=use_gpu_override,
+                    trim_large_straight=trim_large_straight,
+                    profile_reference=profile_reference,
+                    measurement_kwargs=measurement_kwargs,
+                )
             )
-            stp_elapsed_s = time.perf_counter() - t_stp
-
-            if 'error' in analysis:
+            if err_msg or session_results is None:
                 with _session_lock:
                     _pp_sessions[session_id]['progress'] = {
-                        'pct': 0, 'message': analysis['error'], 'done': True, 'error': analysis['error']
+                        'pct': 0, 'message': err_msg or '分析失败', 'done': True, 'error': err_msg or '分析失败'
                     }
                 return
 
-            effective_path = canonical_path if os.path.isfile(canonical_path) else save_path
             with _session_lock:
                 if session_id in _pp_sessions:
                     _pp_sessions[session_id]['file_path'] = effective_path
-
-            mesh_source = 'stl_file'
-            mesh_data = None
-            if is_stp:
-                # STP: tessellate the canonicalized STEP so 3D preview aligns with measurements
-                try:
-                    from core.pp.step_analyzer import read_step
-                    from core.pp.mesh_converter import shape_to_mesh
-                    shape = read_step(effective_path)
-                    mesh_data = shape_to_mesh(shape, tolerance=0.3)
-                    mesh_source = 'generated'
-                except Exception as exc:
-                    logger.warning("STP 网格生成失败: %s", exc)
-                    mesh_source = 'generated'
-
-            session_results = {
-                'algorithm': analysis.get('algorithm', algorithm),
-                'sparse_step_mm': sparse_step_mm,
-                'center_line': {
-                    'points': analysis.get('center_line_points', []),
-                    'total_length': analysis.get('center_line_length', 0),
-                },
-                'sections': analysis.get('sections', []),
-                'sections_full': analysis.get('sections_full', []),
-                'thickness_stats': analysis.get('wall_thickness_stats'),
-                'analysis_quality': analysis.get('analysis_quality'),
-                'canonical_preprocessing': analysis.get('canonical_preprocessing'),
-                'end_straight_segments': analysis.get('end_straight_segments'),
-                'profile_lines': analysis.get('profile_lines'),
-                'trim_large_straight': trim_large_straight,
-                'profile_reference': profile_reference,
-                'bounding_box': analysis.get('bounding_box', []),
-                'mesh_source': mesh_source,
-                'mesh_data': mesh_data,
-                'centerline_length': analysis.get('center_line_length', 0),
-                # actual_z_length 语义已被替换为中心线两端点直线距离（end-to-end）。
-                # 旧版用 mesh 包围盒 Z 跨度，对弯管会显著偏短；新值对直/弯管都成立。
-                'actual_z_length': analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
-                # 明示字段名：中心线两端点距离
-                'centerline_endpoint_length': analysis.get(
-                    'centerline_endpoint_length',
-                    analysis.get('actual_z_length', analysis.get('center_line_length', 0)),
-                ),
-                'volume': analysis.get('volume', 0),
-            }
-
-            # Bend detection from center_line_points
-            cl_pts = session_results['center_line']['points']
-            is_bended = False
-            bend_angle = 0.0
-            if cl_pts and len(cl_pts) > 10:
-                pts_arr = np.array(cl_pts)
-                is_bended = is_tube_bended(pts_arr, angle_threshold=2.0)
-                bend_angle = calculate_bend_angle(pts_arr)
-
-            session_results['is_bended'] = is_bended
-            session_results['bend_angle'] = bend_angle
-            session_results['engineer_bending_decision'] = None
-            session_results['final_bending_decision'] = 'program'
-            session_results['from_database'] = False
-
-            # Build wall_thickness_data for optimization compatibility.
-            # 归档网格（GTAPP_STATION_GRID）可以粗于 1 mm，但计算层必须仍是 1 mm：
-            # 分析结果里带 sections_dense 时用它，否则走 records_from_sections 的自动铺密。
-            from core.pp.section_records import records_from_sections
-            sections_full = session_results.get('sections_full', [])
-            dense_sections = analysis.get('sections_dense') or sections_full
-            wt_data = records_from_sections(dense_sections)
-            session_results['wall_thickness_data'] = wt_data
-            session_results['centerline_perimeter_data'] = wt_data
-
-            # Formline QA (monotonic / straight / manual). Never overwrites raw records.
-            try:
-                from core.pp.profile_qa.pipeline import initialize_qa_from_records
-                session_results['qa'] = initialize_qa_from_records(
-                    wt_data,
-                    centerline_length=session_results.get('centerline_length'),
-                    profile_source='stp_raw',
-                    original_filename=file.filename,
-                )
-            except Exception as qa_exc:
-                logger.warning("PP profile QA failed (analysis kept): %s", qa_exc, exc_info=True)
-                session_results['qa'] = {
-                    'status': 'QA_INVALID_INPUT',
-                    'reason': 'qa_internal_error',
-                    'warnings': ['形线质量检查内部异常，请重试或改用手工数据。'],
-                    'raw_profile': None,
-                }
-
-            # Formline analysis
-            fl_result = analyze_formline_from_data(
-                wt_data, tolerance=1.0, min_segment_length=50.0,
-                trend_tolerance=0.01, min_point_count=30
-            )
-            session_results['L4'] = 0.0
-            session_results['formline_length'] = session_results.get('centerline_length') or session_results.get('actual_z_length') or 0.0
-            session_results['segments'] = {}
 
             progress_cb(100, '分析完成')
 
@@ -632,6 +710,384 @@ def upload():
     thread.start()
 
     return jsonify({'success': True, 'session_id': session_id})
+
+
+# ─────────────────────────── Batch Queued Measurement ───────────────────────────
+
+_batch_lock = threading.Lock()
+_batch_tasks: dict[str, dict] = {}
+_batch_order: list[str] = []
+_batch_executor: ThreadPoolExecutor | None = None
+_batch_executor_workers: int = 0
+
+
+def _batch_parallel_count() -> int:
+    raw = os.environ.get('GTAPP_BATCH_MEASURE_PARALLEL')
+    if raw is not None and str(raw).strip():
+        try:
+            return max(1, min(8, int(str(raw).strip())))
+        except ValueError:
+            pass
+    # 单路严格排队：每件测量内部已开启多进程剖面计算，单路顺序执行可避免 OCP 多线程竞争与核数过载
+    return 1
+
+
+def _get_batch_executor() -> ThreadPoolExecutor:
+    global _batch_executor, _batch_executor_workers
+    want = _batch_parallel_count()
+    with _batch_lock:
+        if _batch_executor is None or _batch_executor_workers != want:
+            _batch_executor = ThreadPoolExecutor(max_workers=want, thread_name_prefix='pp-batch')
+            _batch_executor_workers = want
+        return _batch_executor
+
+
+def _public_batch_task(task: dict) -> dict:
+    return {
+        'task_id': task['task_id'],
+        'batch_id': task['batch_id'],
+        'filename': task['filename'],
+        'file_type': task['file_type'],
+        'algorithm': task['algorithm'],
+        'profile_reference': task['profile_reference'],
+        'trim_large_straight': task['trim_large_straight'],
+        'status': task['status'],
+        'pct': task['pct'],
+        'message': task['message'],
+        'error': task.get('error'),
+        'tube_id': task.get('tube_id'),
+        'display_name': task.get('display_name'),
+        'centerline_length': task.get('centerline_length'),
+        'sections_count': task.get('sections_count'),
+        'recommended_segments': task.get('recommended_segments'),
+        'created_at': task.get('created_at'),
+        'finished_at': task.get('finished_at'),
+    }
+
+
+def _save_batch_result_to_db(
+    *,
+    effective_path: str,
+    original_name: str,
+    file_type: str,
+    algorithm: str,
+    session_results: dict,
+) -> tuple[int, str, int | None]:
+    """Save batch measurement result into PP_TUBE_DB and compute recommended segment count."""
+    saved_path, file_hash = _persist_source_file_copy(
+        effective_path, original_name, fallback_ext=file_type
+    )
+    rec_segments = None
+    try:
+        wall_info = analyze_uploaded_wall(session_results.get('sections_full') or [])
+        rec_segments = wall_info.get('recommended_segments')
+    except Exception:
+        logger.debug("batch wall recommendation summary skipped", exc_info=True)
+
+    stem = os.path.splitext(original_name)[0] or original_name
+    display_name = f"{stem} [{algorithm}算法]"
+    tube_id, err = save_full_analysis(
+        file_name=original_name,
+        display_name=display_name,
+        source_file_path=saved_path or '',
+        source_file_type=file_type,
+        file_hash=file_hash,
+        payload=session_results,
+        db_path=PP_TUBE_DB,
+        origin='pp',
+    )
+    if tube_id < 0:
+        raise RuntimeError(err or '写入管件数据库失败')
+    return int(tube_id), display_name, rec_segments
+
+
+def _run_batch_task(task_id: str) -> None:
+    with _batch_lock:
+        task = _batch_tasks.get(task_id)
+        if not task or task['status'] != 'queued':
+            return
+        task['status'] = 'running'
+        task['pct'] = 1
+        task['message'] = '开始测量...'
+        save_path = task['save_path']
+        canonical_path = task['canonical_path']
+        original_name = task['filename']
+        file_type = task['file_type']
+        algorithm = task['algorithm']
+        sparse_step_mm = task['sparse_step_mm']
+        use_gpu_override = task['use_gpu_override']
+        trim_large_straight = task['trim_large_straight']
+        profile_reference = task['profile_reference']
+
+    def progress_cb(pct, msg):
+        with _batch_lock:
+            cur = _batch_tasks.get(task_id)
+            if cur and cur['status'] == 'running':
+                cur['pct'] = max(1, min(95, int(pct)))
+                cur['message'] = str(msg or '')
+
+    try:
+        session_results, effective_path, _elapsed, err_msg = _analyze_tube_file_to_session_results(
+            save_path=save_path,
+            canonical_path=canonical_path,
+            original_filename=original_name,
+            file_type=file_type,
+            algorithm=algorithm,
+            sparse_step_mm=sparse_step_mm,
+            progress_callback=progress_cb,
+            endpoint_options={},
+            use_gpu_override=use_gpu_override,
+            trim_large_straight=trim_large_straight,
+            profile_reference=profile_reference,
+            measurement_kwargs={},
+        )
+        if err_msg or session_results is None:
+            raise RuntimeError(err_msg or '测量失败')
+
+        with _batch_lock:
+            cur = _batch_tasks.get(task_id)
+            if cur:
+                cur['pct'] = 96
+                cur['message'] = '正在写入管件分析数据库...'
+
+        tube_id, display_name, rec_segments = _save_batch_result_to_db(
+            effective_path=effective_path,
+            original_name=original_name,
+            file_type=file_type,
+            algorithm=algorithm,
+            session_results=session_results,
+        )
+        length = round(float(session_results.get('centerline_length') or 0.0), 1)
+        sections_count = len(session_results.get('sections_full') or [])
+        with _batch_lock:
+            cur = _batch_tasks.get(task_id)
+            if cur:
+                cur['status'] = 'done'
+                cur['pct'] = 100
+                cur['message'] = f'已入库：{display_name}'
+                cur['error'] = None
+                cur['tube_id'] = tube_id
+                cur['display_name'] = display_name
+                cur['centerline_length'] = length
+                cur['sections_count'] = sections_count
+                cur['recommended_segments'] = rec_segments
+                cur['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    except Exception as exc:
+        logger.error("Batch measure task %s failed: %s", task_id, exc, exc_info=True)
+        with _batch_lock:
+            cur = _batch_tasks.get(task_id)
+            if cur:
+                cur['status'] = 'failed'
+                cur['pct'] = 0
+                cur['message'] = str(exc)
+                cur['error'] = str(exc)
+                cur['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+@pp_bp.route('/batch-measure/submit', methods=['POST'])
+def batch_measure_submit():
+    """Submit multiple tubes (each with 1..3 selected algorithms) into queued measurement."""
+    uploaded_files = request.files.getlist('files')
+    if not uploaded_files:
+        return jsonify({'success': False, 'message': '请先选择至少一个模型文件'}), 400
+
+    raw_specs = request.form.get('specs')
+    specs_by_idx: dict[int, dict] = {}
+    if raw_specs:
+        try:
+            parsed = json.loads(raw_specs)
+            if not isinstance(parsed, list):
+                raise ValueError('specs 必须是数组')
+            for pos, item in enumerate(parsed):
+                if isinstance(item, dict):
+                    idx = int(item.get('file_index', pos))
+                    specs_by_idx[idx] = item
+        except (TypeError, ValueError) as exc:
+            return jsonify({'success': False, 'message': f'specs 参数无效：{exc}'}), 400
+
+    try:
+        sparse_step_mm = float(request.form.get('sparse_step_mm', 25.0))
+    except (TypeError, ValueError):
+        sparse_step_mm = 25.0
+
+    raw_use_gpu = (request.form.get('use_gpu') or '').strip().lower()
+    if raw_use_gpu in ('1', 'true', 'yes', 'on'):
+        use_gpu_override = True
+    elif raw_use_gpu in ('0', 'false', 'no', 'off'):
+        use_gpu_override = False
+    else:
+        use_gpu_override = None
+
+    batch_id = f"batch_{uuid.uuid4().hex[:10]}"
+    batch_dir = os.path.join(PP_UPLOADS_DIR, batch_id)
+    os.makedirs(batch_dir, exist_ok=True)
+
+    from core.pp.tube.profile_engine import normalize_profile_reference
+
+    created_tasks: list[dict] = []
+    queued_ids: list[str] = []
+
+    for idx, fobj in enumerate(uploaded_files):
+        orig_name = os.path.basename((fobj.filename or '').strip())
+        if not orig_name:
+            continue
+        ext = os.path.splitext(orig_name)[1].lower()
+        is_stp = ext in ('.stp', '.step')
+        is_stl = ext == '.stl'
+        spec = specs_by_idx.get(idx, {})
+
+        algs_raw = spec.get('algorithms')
+        if not isinstance(algs_raw, list) or not algs_raw:
+            algs_raw = ['A']
+        seen_alg: set[str] = set()
+        algorithms: list[str] = []
+        for a in algs_raw:
+            up = str(a or '').strip().upper()
+            if up and up not in seen_alg:
+                seen_alg.add(up)
+                algorithms.append(up)
+
+        trim_val = spec.get('trim_large_straight', True)
+        if isinstance(trim_val, str):
+            trim_large_straight = trim_val.strip().lower() not in ('0', 'false', 'no', 'off')
+        else:
+            trim_large_straight = bool(trim_val)
+
+        try:
+            profile_reference = normalize_profile_reference(spec.get('profile_reference'))
+            profile_ref_err = None
+        except ValueError as exc:
+            profile_reference = 'shorter'
+            profile_ref_err = str(exc)
+
+        safe_orig = secure_filename(orig_name) or f'tube_{idx}{ext}'
+        item_dir = os.path.join(batch_dir, f'{idx}_{uuid.uuid4().hex[:6]}')
+        os.makedirs(item_dir, exist_ok=True)
+        save_path = os.path.join(item_dir, safe_orig)
+        if is_stp or is_stl:
+            fobj.save(save_path)
+
+        file_type = 'stp' if is_stp else ('stl' if is_stl else ext.lstrip('.'))
+
+        for alg in algorithms:
+            task_id = f"bm_{uuid.uuid4().hex[:12]}"
+            canonical_path = os.path.join(item_dir, f"canonical_{task_id}{ext}")
+            now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+            fail_reason = None
+            if not is_stp and not is_stl:
+                fail_reason = '仅支持 .stp / .step / .stl 文件'
+            elif is_stp and not OCP_AVAILABLE:
+                fail_reason = '当前环境未安装 cadquery/OCP，无法分析 STEP 文件'
+            elif alg not in ('A', 'B', 'C'):
+                fail_reason = f'不支持的测量算法：{alg}'
+            elif is_stl and alg == 'C':
+                fail_reason = '算法 C（型线法向截面）仅支持 STEP 文件，不支持 STL'
+            elif profile_ref_err and alg == 'C':
+                fail_reason = profile_ref_err
+
+            record = {
+                'task_id': task_id,
+                'batch_id': batch_id,
+                'filename': orig_name,
+                'file_type': file_type,
+                'algorithm': alg,
+                'profile_reference': profile_reference,
+                'trim_large_straight': trim_large_straight,
+                'sparse_step_mm': sparse_step_mm,
+                'use_gpu_override': use_gpu_override,
+                'save_path': save_path,
+                'canonical_path': canonical_path,
+                'status': 'failed' if fail_reason else 'queued',
+                'pct': 0,
+                'message': fail_reason if fail_reason else '排队中',
+                'error': fail_reason,
+                'tube_id': None,
+                'display_name': None,
+                'centerline_length': None,
+                'sections_count': None,
+                'recommended_segments': None,
+                'created_at': now_str,
+                'finished_at': now_str if fail_reason else None,
+            }
+            with _batch_lock:
+                _batch_tasks[task_id] = record
+                _batch_order.append(task_id)
+            created_tasks.append(_public_batch_task(record))
+            if not fail_reason:
+                queued_ids.append(task_id)
+
+    if not created_tasks:
+        return jsonify({'success': False, 'message': '未收到有效待测文件'}), 400
+
+    executor = _get_batch_executor()
+    for tid in queued_ids:
+        executor.submit(_run_batch_task, tid)
+
+    return jsonify({
+        'success': True,
+        'batch_id': batch_id,
+        'parallel': _batch_parallel_count(),
+        'tasks': created_tasks,
+    })
+
+
+@pp_bp.route('/batch-measure/tasks', methods=['GET'])
+def batch_measure_tasks():
+    """List all batch measurement tasks (newest batch first, preserving submission order within batch)."""
+    with _batch_lock:
+        items = [_public_batch_task(_batch_tasks[tid]) for tid in reversed(_batch_order) if tid in _batch_tasks]
+    return jsonify({
+        'success': True,
+        'parallel': _batch_parallel_count(),
+        'tasks': items,
+    })
+
+
+@pp_bp.route('/batch-measure/cancel', methods=['POST'])
+def batch_measure_cancel():
+    """Cancel one queued task or all queued tasks when task_id is omitted."""
+    data = request.get_json(silent=True) or {}
+    task_id = str(data.get('task_id') or '').strip()
+    cancelled = 0
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+    with _batch_lock:
+        if task_id:
+            task = _batch_tasks.get(task_id)
+            if not task:
+                return jsonify({'success': False, 'message': '任务不存在'}), 404
+            if task['status'] == 'queued':
+                task['status'] = 'cancelled'
+                task['message'] = '已取消排队'
+                task['finished_at'] = now_str
+                cancelled = 1
+        else:
+            for tid in _batch_order:
+                task = _batch_tasks.get(tid)
+                if task and task['status'] == 'queued':
+                    task['status'] = 'cancelled'
+                    task['message'] = '已取消排队'
+                    task['finished_at'] = now_str
+                    cancelled += 1
+    return jsonify({'success': True, 'cancelled': cancelled})
+
+
+@pp_bp.route('/batch-measure/clear', methods=['POST'])
+def batch_measure_clear():
+    """Clear finished (done / failed / cancelled) tasks from the queue view."""
+    removed = 0
+    with _batch_lock:
+        kept: list[str] = []
+        for tid in _batch_order:
+            task = _batch_tasks.get(tid)
+            if not task:
+                continue
+            if task['status'] in ('done', 'failed', 'cancelled'):
+                _batch_tasks.pop(tid, None)
+                removed += 1
+            else:
+                kept.append(tid)
+        _batch_order[:] = kept
+    return jsonify({'success': True, 'removed': removed})
 
 
 @pp_bp.route('/upload-status', methods=['GET'])
@@ -1430,29 +1886,10 @@ def tubes_save():
     file_hash = ''
 
     # Copy the source file into a permanent location so subsequent loads
-    # can re-display the original mesh even after the upload cache is purged.
-    saved_path = None
-    if src_path and os.path.exists(src_path):
-        try:
-            os.makedirs(PP_TUBE_SAVED_DIR, exist_ok=True)
-            safe_orig = secure_filename(original_name) or 'tube'
-            unique_prefix = uuid.uuid4().hex[:8]
-            saved_path = os.path.join(
-                PP_TUBE_SAVED_DIR, f"{unique_prefix}_{safe_orig}"
-            )
-            shutil.copy2(src_path, saved_path)
-            try:
-                import hashlib
-                h = hashlib.sha256()
-                with open(saved_path, 'rb') as fh:
-                    for chunk in iter(lambda: fh.read(1 << 16), b''):
-                        h.update(chunk)
-                file_hash = h.hexdigest()
-            except Exception:
-                file_hash = ''
-        except Exception as exc:
-            logger.warning("复制源文件失败，将跳过源文件保存: %s", exc)
-            saved_path = None
+    # can re-display the original mesh and keep the .stp/.step extension for RFM shaping.
+    saved_path, file_hash = _persist_source_file_copy(
+        src_path, original_name, fallback_ext=src_type
+    )
 
     try:
         tube_id, err = save_full_analysis(

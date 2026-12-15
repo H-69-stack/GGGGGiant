@@ -9,6 +9,13 @@
       :closable="false"
       style="margin-bottom: 12px"
     />
+    <el-alert
+      v-else-if="props.operation === 'shaping' && shapingSourceError && !shapingUploadId"
+      :title="shapingSourceError"
+      type="error"
+      :closable="false"
+      style="margin-bottom: 12px"
+    />
 
     <!-- Shaping direct STEP upload card (always accessible so user can upload/override STEP) -->
     <el-card v-if="props.operation === 'shaping'" class="section-card">
@@ -37,7 +44,7 @@
           当前关联源文件：{{ designSourceName }}
         </el-tag>
         <span class="entity-route-hint">
-          直接基于原始 STEP 管件外壁提取与分型重建；若当前设计原件为 STL 或无源文件，请直接点击上传 .stp/.step。
+          直接基于原始 STEP 管件外壁提取与分型重建；若当前设计未关联原始 STEP 或原件为 STL，请在本页直接上传 .stp / .step 文件。
         </span>
       </div>
     </el-card>
@@ -337,6 +344,7 @@ const shapingSessionId = ref('')
 const envelopePreviewData = ref(null)
 const mandrelPreviewData = ref(null)
 const shapingMandrelError = ref('')
+const shapingSourceError = ref('')
 const canOperate = computed(() => rfmStore.hasSession || (props.operation === 'shaping' && Boolean(shapingUploadId.value)))
 const designSourceName = computed(() => rfmStore.designRecord?.source_file_name || rfmStore.designRecord?.display_name || '')
 const shapingMandrelDetail = computed(() => {
@@ -417,6 +425,7 @@ watch(
     envelopePreviewData.value = null
     mandrelPreviewData.value = null
     shapingMandrelError.value = ''
+    shapingSourceError.value = ''
     entityRoute.value = defaultEntityRoute()
     generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
@@ -596,6 +605,7 @@ async function onShapingStepPick(uploadFile) {
     envelopePreviewData.value = null
     mandrelPreviewData.value = null
     shapingMandrelError.value = ''
+    shapingSourceError.value = ''
     ElMessage.success(`已就绪源 STEP：${shapingUploadName.value}`)
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || 'STEP 上传校验失败')
@@ -606,7 +616,7 @@ async function onShapingStepPick(uploadFile) {
 
 async function handleGenerate() {
   if (!canOperate.value) {
-    ElMessage.warning(props.operation === 'shaping' ? '请先加载数据或上传 STEP 文件' : '请先加载数据')
+    ElMessage.warning(props.operation === 'shaping' ? '请先加载数据或在本页上传原始 STEP 文件' : '请先加载数据')
     return
   }
   generating.value = true
@@ -622,6 +632,7 @@ async function handleGenerate() {
   envelopePreviewData.value = null
   mandrelPreviewData.value = null
   shapingMandrelError.value = ''
+  shapingSourceError.value = ''
   try {
     let sid = ''
     let baseConfig = {}
@@ -639,6 +650,11 @@ async function handleGenerate() {
         entityRoute.value = initRes.data.default_entity_route
       }
       analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
+      if (props.operation === 'shaping' && initRes.data.source_step_error && !shapingUploadId.value) {
+        shapingSourceError.value = initRes.data.source_step_error
+        ElMessage.error(initRes.data.source_step_error)
+        return
+      }
     } else {
       sid = shapingSessionId.value
       sourcePart.value = shapingUploadName.value
@@ -765,7 +781,11 @@ async function handleGenerate() {
             : '模型生成成功',
     )
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || e.message || '生成失败')
+    const msg = e.response?.data?.message || e.message || '生成失败'
+    if (props.operation === 'shaping' && msg.includes('STEP')) {
+      shapingSourceError.value = msg
+    }
+    ElMessage.error(msg)
   } finally {
     generating.value = false
     generatingStage.value = '正在生成模型，请稍候…'

@@ -98,10 +98,12 @@
 
 <script setup>
 import { computed, ref, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Tab3Optimization from './Tab3Optimization.vue'
 import { ppApi } from '@/api/pp'
 
+const route = useRoute()
 const sessionId = ref('')
 const dbSearch = ref('')
 const dbSortKey = ref('created_desc')
@@ -144,6 +146,12 @@ const sortedTubes = computed(() => {
 onMounted(async () => {
   sessionId.value = sessionStorage.getItem('pp_session_id') || ''
   await loadTubes()
+  const qTubeId = Number(route.query?.tube_id || 0)
+  if (qTubeId > 0) {
+    const matched = dbTubes.value.find((t) => Number(t.ID) === qTubeId)
+    await loadTubeIntoOptimization(matched || { ID: qTubeId })
+    return
+  }
   restoreLoadedTubeFromSession()
 })
 

@@ -558,6 +558,23 @@ def _build_processor_from_sess(sess):
     return proc
 
 
+def _is_step_file(path: str) -> bool:
+    """判断文件是否为 STEP（优先看 .stp/.step 后缀，同时兼容历史无后缀 ISO-10303-21 源文件）。"""
+    if not path or not os.path.isfile(path):
+        return False
+    low = path.lower()
+    if low.endswith('.stl'):
+        return False
+    if low.endswith(('.stp', '.step')):
+        return True
+    try:
+        with open(path, 'rb') as fh:
+            head = fh.read(128)
+        return b'ISO-10303-21' in head
+    except OSError:
+        return False
+
+
 def _resolve_shaping_step(sess):
     """解析成型工序所需的原始 STEP 路径；若为 STL 或缺失则明确报错，不回退旧算法。"""
     candidates = []
@@ -609,12 +626,12 @@ def _resolve_shaping_step(sess):
         if low.endswith('.stl'):
             saw_stl = True
             continue
-        if low.endswith(('.stp', '.step')) and os.path.isfile(cand):
+        if _is_step_file(cand):
             return os.path.abspath(cand)
 
     if saw_stl or src_name.lower().endswith('.stl'):
-        raise ValueError('当前管件源格式为 STL（不支持外壁实体成型），请在「成型」页面上传对应的 .stp / .step 原始模型')
-    raise ValueError('未找到该工艺设计对应的原始 STEP 文件，请在「成型」页面上传 .stp / .step 原始模型')
+        raise ValueError('当前管件源格式为 STL（不支持外壁实体与芯轴成型），请在本页上传原始 .stp / .step 文件后再进行成型。')
+    raise ValueError('当前工艺设计未关联原始 STEP 文件，请在本页上传原始 .stp / .step 文件后再进行成型。')
 
 
 def _inspect_shaping_source(sess):

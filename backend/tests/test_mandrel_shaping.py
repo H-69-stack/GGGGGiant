@@ -108,14 +108,24 @@ def test_rfm_shaping_generates_outer_cavity_and_mandrel(app_client, tmp_path):
     if not stp.is_file():
         pytest.skip("缺少 H0A3Z2-DT.stp")
 
-    up_res = client.post(
-        "/api/rfm/shaping/upload-step",
-        headers=headers,
-        data={"file": (io.BytesIO(stp.read_bytes()), "H0A3Z2-DT.stp")},
-        content_type="multipart/form-data",
+    from api import rfm as rfm_api
+
+    sid = "rfm_test_mandrel_shaping"
+    rfm_api._save_sess(
+        sid,
+        {
+            "operation": "shaping",
+            "config": {
+                "parting_mode": "ab",
+                "parting_topology": "four",
+                "parting_angle": 45.0,
+                "mold_enabled": False,
+            },
+            "source_file_path": str(stp),
+            "source_file_name": "H0A3Z2-DT.stp",
+            "part_label": "H0A3Z2-DT",
+        },
     )
-    assert up_res.status_code == 200, up_res.get_data(as_text=True)
-    sid = up_res.get_json()["session_id"]
 
     proc_res = client.post(
         "/api/rfm/process",

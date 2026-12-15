@@ -48,6 +48,11 @@ const routes = [
         name: 'ModelUpload',
         component: () => import('../views/upload/ModelUpload.vue')
       },
+      {
+        path: 'upload/batch',
+        name: 'BatchUpload',
+        component: () => import('../views/upload/BatchUpload.vue')
+      },
       // Process Planning / 工艺优化
       {
         path: 'pp/introduction',
@@ -156,18 +161,6 @@ const routes = [
         name: 'AdminDeployment',
         component: () => import('../views/admin/Deployment.vue'),
         meta: { requiresAdmin: true }
-      },
-      // Entity pipeline / 一体化流水线
-      {
-        path: 'entity',
-        name: 'EntityPipeline',
-        component: () => import('../views/EntityPipeline.vue')
-      },
-      // Tools
-      {
-        path: 'tools/rotation',
-        name: 'RotationTool',
-        component: () => import('../views/tools/Rotation.vue')
       },
     ]
   },

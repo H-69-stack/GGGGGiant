@@ -44,7 +44,7 @@ import { ElMessage } from 'element-plus'
 import api from '@/api/index'
 
 const props = defineProps({
-  /** 'pp' 走 /api/pp/gpu-*，'entity' 走 /api/entity/gpu-*（按角色权限匹配） */
+  /** 统一走 /api/pp/gpu-* */
   scope: { type: String, default: 'pp' },
   compact: { type: Boolean, default: false },
 })
@@ -68,7 +68,7 @@ const status = reactive({
   health_error: null,
 })
 
-const prefix = computed(() => (props.scope === 'entity' ? '/api/entity' : '/api/pp'))
+const prefix = computed(() => '/api/pp')
 
 const slotSummary = computed(() => {
   if (!Array.isArray(status.slots) || !status.slots.length) return ''

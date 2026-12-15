@@ -613,6 +613,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ppApi } from '../../api/pp'
 import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
@@ -625,6 +626,7 @@ import { Chart, registerables } from 'chart.js'
 Chart.register(...registerables)
 
 // ── State ──
+const route = useRoute()
 const isDevBuild = import.meta.env.DEV
 const qaPanelRef = ref(null)
 const qaState = ref(null)
@@ -2759,9 +2761,18 @@ async function handleSaveToDb() {
 }
 
 // ── Lifecycle ──
-onMounted(() => {
+onMounted(async () => {
   initScene()
-  loadTubes()
+  const qTubeId = Number(route.query?.tube_id || 0)
+  if (qTubeId > 0) {
+    loadMode.value = 'db'
+    await nextTick()
+    await loadTubes()
+    const matched = dbTubes.value.find((t) => Number(t.ID) === qTubeId)
+    await handleLoadTube(matched || { ID: qTubeId })
+  } else {
+    loadTubes()
+  }
 })
 
 onUnmounted(() => {

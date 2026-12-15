@@ -54,13 +54,9 @@ def tmp_out(tmp_path, monkeypatch):
     """把 ``settings.OUT_ROOT`` 指到临时目录，避免污染真实 entity_out。"""
     from core.entity import settings
 
-    import api.entity as entity
-
     out_root = tmp_path / 'entity_out'
     out_root.mkdir()
     monkeypatch.setattr(settings, 'OUT_ROOT', out_root)
-    # 工艺摘要按「测量缓存 mtime/size」缓存，换目录后清掉更直观。
-    monkeypatch.setattr(entity, '_SUMMARY_CACHE', {})
     return out_root
 
 
@@ -73,35 +69,3 @@ def tmp_src(tmp_path, monkeypatch):
     src_dir.mkdir()
     monkeypatch.setattr(settings, 'SRC_PARTS_DIR', src_dir)
     return src_dir
-
-
-@pytest.fixture
-def clean_entity_state():
-    """清理 ``_JOBS`` / ``_UPLOAD_TASKS``，保证 stop / jobs 用例互不影响。"""
-    import api.entity as entity
-
-    def _drain():
-        for job in list(entity._JOBS.values()):
-            event = job.get('_stop_event')
-            if event is not None:
-                event.set()
-            thread = job.get('_thread')
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=5)
-        with entity._JOBS_LOCK:
-            entity._JOBS.clear()
-
-        for task in list(entity._UPLOAD_TASKS.values()):
-            task['cancelled'] = True
-            future = task.get('_future')
-            if future is not None:
-                try:
-                    future.result(timeout=5)
-                except Exception:  # noqa: BLE001 - 用例结束后台任务失败即可
-                    pass
-        with entity._UPLOAD_TASKS_LOCK:
-            entity._UPLOAD_TASKS.clear()
-
-    _drain()
-    yield
-    _drain()

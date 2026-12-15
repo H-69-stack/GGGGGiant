@@ -108,17 +108,25 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
     if not stp.is_file():
         pytest.skip("缺少 24TK_2052-2.stp")
 
-    # 1. 免加载设计直接上传 STEP 并生成
-    up_res = client.post(
-        "/api/rfm/shaping/upload-step",
-        headers=headers,
-        data={"file": (io.BytesIO(stp.read_bytes()), "24TK_2052-2.stp")},
-        content_type="multipart/form-data",
+    # 1. 通过成型页上传 STEP 或会话关联 STEP 并生成
+    from api import rfm as rfm_api
+
+    sid = "rfm_test_outer_ok"
+    rfm_api._save_sess(
+        sid,
+        {
+            "operation": "shaping",
+            "config": {
+                "parting_mode": "ab",
+                "parting_topology": "four",
+                "parting_angle": 45.0,
+                "mold_enabled": False,
+            },
+            "source_file_path": str(stp),
+            "source_file_name": "24TK_2052-2.stp",
+            "part_label": "24TK_2052-2",
+        },
     )
-    assert up_res.status_code == 200, up_res.get_data(as_text=True)
-    up_body = up_res.get_json()
-    sid = up_body["session_id"]
-    upload_id = up_body["upload_id"]
 
     proc_res = client.post(
         "/api/rfm/process",
@@ -138,7 +146,7 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
     gen_res = client.post(
         "/api/rfm/generate",
         headers=headers,
-        json={"session_id": sid, "shaping_upload_id": upload_id},
+        json={"session_id": sid},
     )
     assert gen_res.status_code == 200, gen_res.get_data(as_text=True)
     gen_body = gen_res.get_json()
@@ -196,29 +204,33 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
     assert "STL" in bad_res.get_json()["message"]
 
 
-def test_entity_route_pref_and_outer_envelope_orchestrator(app_client, tmp_path, monkeypatch):
+def test_entity_route_pref_and_outer_envelope_orchestrator(tmp_path, monkeypatch):
     from core.entity import contracts, orchestrator, route_prefs, settings
 
-    client, headers = app_client
     out_root = tmp_path / "entity_out"
     out_root.mkdir()
     monkeypatch.setattr(settings, "OUT_ROOT", out_root)
 
-    # 1. route-pref API 读写与角度校验
-    url = "/api/entity/parts/24TK_2052-2/route-pref"
-    bad = client.post(url, headers=headers, json={"model": "成型_外径形腔", "parting_mode": "cd", "parting_angle": 0})
-    assert bad.status_code == 400
-
-    ok = client.post(
-        url,
-        headers=headers,
-        json={"model": "成型_外径形腔", "parting_mode": "cd", "parting_topology": "four", "parting_angle": 30},
+    # 1. route-pref 角度校验与偏好设置（非法角度 0° 回落默认 45.0°）
+    prefs_bad = route_prefs.set_model_pref(
+        {"version": 1, "parts": {}}, "24TK_2052-2", "成型_外径形腔", parting_mode="cd", parting_angle=0
     )
-    assert ok.status_code == 200, ok.get_data(as_text=True)
-    body = ok.get_json()
-    assert body["parting_mode"] == "cd"
-    assert body["parting_topology"] == "four"
-    assert body["parting_angle"] == pytest.approx(30.0)
+    assert route_prefs.get_model_pref(prefs_bad, "24TK_2052-2", "成型_外径形腔")["parting_angle"] == pytest.approx(
+        route_prefs.DEFAULT_SHAPING_ANGLE
+    )
+
+    prefs_cd0 = route_prefs.set_model_pref(
+        {"version": 1, "parts": {}},
+        "24TK_2052-2",
+        "成型_外径形腔",
+        parting_mode="cd",
+        parting_topology="four",
+        parting_angle=30,
+    )
+    pref_val = route_prefs.get_model_pref(prefs_cd0, "24TK_2052-2", "成型_外径形腔")
+    assert pref_val["parting_mode"] == "cd"
+    assert pref_val["parting_topology"] == "four"
+    assert pref_val["parting_angle"] == pytest.approx(30.0)
 
     # 2. orchestrator 仅跑 成型_外径形腔（跳过耗时截面测量）并校验偏好变更缓存失效
     if not (PARTS_DIR / "24TK_2052-2.stp").is_file():

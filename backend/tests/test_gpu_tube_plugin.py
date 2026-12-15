@@ -115,8 +115,7 @@ def test_analyze_tube_gpu_dispatch_straight_skip_and_fallback(isolated_switch, m
         tube_mod.analyze_tube("dummy.stp", "stp")
 
 
-def test_pp_and_entity_gpu_toggle_apis_share_state(isolated_switch, monkeypatch):
-    import api.entity as entity_api
+def test_pp_gpu_toggle_apis_manage_state(isolated_switch, monkeypatch):
     import api.pp as pp_api
 
     # 避免单测访问真实网络
@@ -130,7 +129,6 @@ def test_pp_and_entity_gpu_toggle_apis_share_state(isolated_switch, monkeypatch)
 
     app = Flask(__name__)
     app.register_blueprint(pp_api.pp_bp, url_prefix="/api/pp")
-    app.register_blueprint(entity_api.entity_bp, url_prefix="/api/entity")
     client = app.test_client()
 
     # PP 端点查询（含探测）且不泄露 token
@@ -141,20 +139,20 @@ def test_pp_and_entity_gpu_toggle_apis_share_state(isolated_switch, monkeypatch)
     assert r1.json["gpu"]["has_token"] is True
     assert "secret-token-xyz" not in r1.get_data(as_text=True)
 
-    # 非布尔值返回 400
+    # 非布尔值 / 缺参返回 400
     assert client.post("/api/pp/gpu-toggle", json={"enabled": "yes"}).status_code == 400
-    assert client.post("/api/entity/gpu-toggle", json={}).status_code == 400
+    assert client.post("/api/pp/gpu-toggle", json={}).status_code == 400
 
-    # 在 PP 页关闭 -> Entity 页立即读到关闭状态
+    # 在 PP 页关闭并核对状态
     r2 = client.post("/api/pp/gpu-toggle", json={"enabled": False})
     assert r2.status_code == 200
     assert r2.json["gpu"]["enabled"] is False
-    r3 = client.get("/api/entity/gpu-status?probe=0")
+    r3 = client.get("/api/pp/gpu-status?probe=0")
     assert r3.status_code == 200
     assert r3.json["gpu"]["enabled"] is False
 
-    # 在 Entity 页重新开启 -> PP 页立即读到开启状态
-    r4 = client.post("/api/entity/gpu-toggle", json={"enabled": True, "probe": True})
+    # 重新开启（含探测）并核对状态
+    r4 = client.post("/api/pp/gpu-toggle", json={"enabled": True, "probe": True})
     assert r4.status_code == 200
     assert r4.json["gpu"]["enabled"] is True
     assert r4.json["gpu"]["reachable"] is True
