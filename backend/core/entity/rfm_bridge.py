@@ -31,6 +31,26 @@ MODEL_BY_OP = {
     "bending": "压弯_压弯模型",
 }
 MANDREL_KEY = "扩口_扩口芯轴"
+MAX_VOLUME_REL_DIFF = 0.20
+
+
+def _check_volume_sanity(
+    shape,
+    volume_before: Optional[float],
+    route_name: str,
+    max_rel_diff: float = MAX_VOLUME_REL_DIFF,
+) -> float:
+    """校验实体化后体积是否与原实体一致，拦截样条过冲等严重失真结果。"""
+    from core.common.solid_geometry import volume as shape_volume
+
+    vol_after = float(shape_volume(shape))
+    if volume_before is not None and volume_before > 1e-6:
+        rel = abs(vol_after - float(volume_before)) / float(volume_before)
+        if rel > max_rel_diff:
+            raise RuntimeError(
+                f"{route_name} 体积严重失真（原 {volume_before:.1f} → 后 {vol_after:.1f} mm³，偏差 {rel * 100:.1f}%）"
+            )
+    return vol_after
 
 
 def model_key(operation: str, kind: str = "") -> str:
@@ -251,14 +271,18 @@ def convert_shape(
         if explicit == "121":
             try:
                 out_step = os.path.join(work_dir, "selfref.step")
-                built = _build_selfref(_ensure_source_step(), out_step, key, operation, log)
+                cand = _build_selfref(_ensure_source_step(), out_step, key, operation, log)
+                _check_volume_sanity(_read_shape(cand["step"]), volume_before, "121")
+                built = cand
                 used = "121"
             except Exception as exc:  # noqa: BLE001 - 保形失败退回 pipe
                 fallback_reason = f"121 保形失败：{exc}"
         elif explicit == "c1":
             try:
                 source_sections = sections if (operation == "shaping" and sections) else _sections_payload_from_step(_ensure_source_step())
-                built = _build_c1(source_sections, key, work_dir, log)
+                cand = _build_c1(source_sections, key, work_dir, log)
+                _check_volume_sanity(_read_shape(cand["step"]), volume_before, "c1")
+                built = cand
                 used = "c1"
             except Exception as exc:  # noqa: BLE001 - 退化到 pipe / 保形
                 fallback_reason = f"c1 失败：{exc}"
@@ -266,7 +290,9 @@ def convert_shape(
             pass
         elif default_route == "c1" and sections:
             try:
-                built = _build_c1(sections, key, work_dir, log)
+                cand = _build_c1(sections, key, work_dir, log)
+                _check_volume_sanity(_read_shape(cand["step"]), volume_before, "c1")
+                built = cand
                 used = "c1"
             except Exception as exc:  # noqa: BLE001 - 退化到 pipe / 保形
                 fallback_reason = f"c1 失败：{exc}"
@@ -275,12 +301,16 @@ def convert_shape(
 
         if built is None:
             try:
-                built = _build_pipe(_ensure_source_step(), key, work_dir, log)
+                cand = _build_pipe(_ensure_source_step(), key, work_dir, log)
+                _check_volume_sanity(_read_shape(cand["step"]), volume_before, "pipe")
+                built = cand
                 used = "pipe"
             except Exception as exc:  # noqa: BLE001 - 退化到保形
                 fallback_reason = (fallback_reason + "；" if fallback_reason else "") + f"pipe 失败：{exc}"
                 out_step = os.path.join(work_dir, "selfref.step")
-                built = _build_selfref(_ensure_source_step(), out_step, key, operation, log)
+                cand = _build_selfref(_ensure_source_step(), out_step, key, operation, log)
+                _check_volume_sanity(_read_shape(cand["step"]), volume_before, "selfref")
+                built = cand
                 used = "selfref"
 
         step_path = built["step"]

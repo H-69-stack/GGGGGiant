@@ -672,7 +672,7 @@ def _init(results, operation, design=None, source=None):
         config['belling_length'] = min(float(params.get('L1') or 200), length)
         config['wall_thickness'] = float(params.get('T3') or 2)
         config['wall_thickness_source'] = 'constant' if params.get('T3') else 'data'
-        config['match_cavity_length'] = True
+        config['match_cavity_length'] = False
     if operation in ('flattening', 'bending'):
         config['flattening_length'] = min(float(params.get('L1') or 200), length)
         config['transition_length'] = min(150., max(0., length-config['flattening_length']))
@@ -1264,7 +1264,30 @@ def _generate(kind):
     # 完整保留 xOy 两侧镜像分型线，不再走 FreeCAD pipe 重蒙皮；其余工序照常走流水线。
     entity_info = None
     if mold_info is None:
-        if getattr(proc, 'native_four_face', False):
+        if op == 'belling' and kind in ('', 'mandrel'):
+            try:
+                from core.entity import checks as entity_checks
+                rec = entity_checks.inspect_shape(shape)
+                entity_info = {
+                    'applied': True,
+                    'route': 'native',
+                    'model_key': '扩口_扩口芯轴',
+                    'faces': rec.faces,
+                    'edges': rec.edges,
+                    'solids': rec.solids,
+                    'free_edges': rec.free_edges,
+                    'parting_edges': rec.parting_edges,
+                    'valid': rec.valid,
+                    'volume_before': rec.volume_mm3,
+                    'volume_after': rec.volume_mm3,
+                    'direction': 'Z轴精确回转体',
+                    'sections_used': len((getattr(proc, 'mandrel_profile', None) or {}).get('stations_mm') or []),
+                    'sections_total': len(sess.get('sections_full') or sess['perimeter_data']),
+                    'problems': [],
+                }
+            except Exception as exc:  # noqa: BLE001 - 体检异常不阻断出图
+                entity_info = {'applied': False, 'error': str(exc)}
+        elif getattr(proc, 'native_four_face', False):
             try:
                 from core.entity import checks as entity_checks
                 rec = entity_checks.inspect_shape(shape)

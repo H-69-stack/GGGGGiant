@@ -215,9 +215,14 @@
         </el-tabs>
       </div>
       <div v-else-if="props.operation === 'belling'">
-        <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">芯轴：型线区间 0～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
+        <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">芯轴：型线区间 {{ mandrelInfo.profile_interval_mm[0].toFixed(3) }}～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
         <el-tag v-if="entityMandrelInfo?.applied && activePreviewTab === 'mandrel'" type="success" size="small" style="margin-bottom:6px">
-          芯轴已实体化（{{ entityMandrelInfo.route }}）：{{ entityMandrelInfo.faces }} 面 / {{ entityMandrelInfo.solids }} 实体 / 分型边 {{ entityMandrelInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityMandrelInfo.volume_after) }} mm³
+          <template v-if="entityMandrelInfo.route === 'native'">
+            芯轴已生成（精确回转体）：{{ entityMandrelInfo.faces }} 面 / {{ entityMandrelInfo.solids }} 实体 / 体积 {{ fmtVolume(entityMandrelInfo.volume_after) }} mm³
+          </template>
+          <template v-else>
+            芯轴已实体化（{{ entityMandrelInfo.route }}）：{{ entityMandrelInfo.faces }} 面 / {{ entityMandrelInfo.solids }} 实体 / 分型边 {{ entityMandrelInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityMandrelInfo.volume_after) }} mm³
+          </template>
         </el-tag>
         <p v-if="cavityInfo && activePreviewTab === 'cavity'">型腔：全长 {{ cavityInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ cavityInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ cavityInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
         <el-tag v-if="entityCavityInfo?.applied && activePreviewTab === 'cavity'" type="success" size="small" style="margin-bottom:6px">
@@ -437,7 +442,7 @@ watch(
       config.parting_angle = 45.0
     } else if (props.operation === 'belling') {
       config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
-      config.match_cavity_length = true
+      config.match_cavity_length = false
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
       config.wall_thickness_source = rfmStore.T3 > 0 ? 'constant' : 'data'

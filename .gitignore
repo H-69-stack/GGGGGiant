@@ -136,3 +136,9 @@ license/machine_anchor.json
 
 # GPU 切管插件本地配置（含云端 X-API-Key token，严禁入库；模板见 config.example.json）
 backend/plugins/gpu_tube_plugin/config.json
+
+# 批量导出与本地可视化缓存产物（体积庞大，严禁入库）
+entity_batch_out/
+part_viewer_out/
+part_viewer_out_v2/
+gnt管件/芯轴合并/

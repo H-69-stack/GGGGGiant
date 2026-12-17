@@ -146,7 +146,7 @@ def build_belling(rows, sections, length: float):
     口径（与网页 RFM 页面一致）：
       * 腔体 → 4 面实体（2 张光滑侧面 + 2 个平面端盖），直接复用网页的实体化流水线
         ``core.entity.rfm_bridge.convert_shape``（pipe 不可用时自动走 121 保形）；
-      * 芯轴 → 3 面实体（1 张连续回转侧面 + 2 个平面端盖），与「成型_芯轴 3 面」对齐。
+      * 芯轴 → 默认生成扩口段精确回转实体（1 光滑扩口面 [+ 1 直线圆柱面] + 2 平面端盖）。
     """
     from core.entity import rfm_bridge
     from core.rfm.processors import get_processor
@@ -157,13 +157,9 @@ def build_belling(rows, sections, length: float):
     proc.belling_length = min(200.0, length)
     proc.wall_thickness = 2.0
     proc.wall_thickness_source = "data"
-    proc.match_cavity_length = True
+    proc.match_cavity_length = False
     proc.generate_mandrel()
-    profile = proc.mandrel_profile or {}
-    mandrel_shape = _smooth_mandrel_solid(
-        profile.get("stations_mm") or [],
-        [float(d) / 2.0 for d in (profile.get("diameters_mm") or [])],
-    )
+    mandrel_shape = proc.shape
     proc.generate_cavity_model()
     conversion = rfm_bridge.convert_shape(
         proc.cavity_shape, "belling", kind="cavity", entity_route="121", log=log

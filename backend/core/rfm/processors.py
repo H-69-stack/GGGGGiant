@@ -10,7 +10,8 @@ import numpy as np
 from scipy.special import ellipe
 from scipy.optimize import brentq
 from core.common.solid_geometry import (
-    ellipse_wire, parting_wire, contour_wire, loft, mesh_from_shape, step_bytes, revolve_profile,
+    ellipse_wire, parting_wire, contour_wire, loft, mesh_from_shape, step_bytes,
+    revolve_profile, revolve_smooth_mandrel,
 )
 
 logger = logging.getLogger(__name__)
@@ -739,28 +740,52 @@ class BellingProcessor(BaseProcessor):
         self.wall_thickness = 2.
         self.wall_thickness_source = 'constant'
         self.length_allowance = 0.
-        self.match_cavity_length = True
+        self.match_cavity_length = False
         self.resample_step_mm = 1.
         self.revolve_segments = 96
         self.cavity_mesh = self.cavity_shape = None
 
     @staticmethod
-    def _estimate_end_slope(grid, radii):
-        z0 = float(grid[-1])
-        r0 = float(radii[-1])
-        win_len = min(10.0, max(1.0, 0.2 * z0))
-        mask = grid >= (z0 - win_len - 1e-9)
-        if int(np.sum(mask)) >= 2:
-            z_win, r_win = grid[mask], radii[mask]
-        else:
-            z_win, r_win = grid[-2:], radii[-2:]
-        dz = z_win - z0
-        dr = r_win - r0
-        denom = float(np.dot(dz, dz))
-        if denom <= 1e-12:
-            return 0.0
-        slope = float(np.dot(dz, dr) / denom)
-        return min(0.0, slope)
+    def _uniform_span(z_start, z_end, step=1.0, *, include_start=False, include_end=True):
+        """在等径直线圆柱段均匀采样站位，供断面直径汇总与预览使用。"""
+        span = float(z_end) - float(z_start)
+        if span <= 1e-9:
+            return np.empty(0, dtype=float)
+        base_step = max(0.5, float(step or 1.0))
+        n = max(1, min(800, int(np.ceil(span / base_step))))
+        pts = np.linspace(float(z_start), float(z_end), n + 1)
+        start_idx = 0 if include_start else 1
+        end_idx = None if include_end else -1
+        return pts[start_idx:end_idx]
+
+    @staticmethod
+    def _append_uniform_tail(grid, radii, outer_diameters, wall, target_end, ext_radius, step=1.0):
+        """在末尾等径直线延伸段均匀补齐采样站位。"""
+        z_start = float(grid[-1])
+        z_tail = BellingProcessor._uniform_span(z_start, target_end, step, include_start=False, include_end=True)
+        if len(z_tail) == 0:
+            return grid, radii, outer_diameters, wall
+        return (
+            np.r_[grid, z_tail],
+            np.r_[radii, np.full(len(z_tail), float(ext_radius))],
+            np.r_[outer_diameters, np.full(len(z_tail), float(outer_diameters[-1]))],
+            np.r_[wall, np.full(len(z_tail), float(wall[-1]))],
+        )
+
+    @staticmethod
+    def _prepend_uniform_head(grid, radii, outer_diameters, wall, ext_len, ext_radius, step=1.0):
+        """小端位于 s=0 时，将扩口段平移 [0, ext_len] 后并在前段等径直线段均匀补齐站位。"""
+        ext_len = float(ext_len)
+        if ext_len <= 1e-9:
+            return grid, radii, outer_diameters, wall
+        shifted_grid = grid + ext_len
+        z_head = BellingProcessor._uniform_span(0.0, ext_len, step, include_start=True, include_end=False)
+        return (
+            np.r_[z_head, shifted_grid],
+            np.r_[np.full(len(z_head), float(ext_radius)), radii],
+            np.r_[np.full(len(z_head), float(outer_diameters[0])), outer_diameters],
+            np.r_[np.full(len(z_head), float(wall[0])), wall],
+        )
 
     def _build(self, mandrel=False):
         rows, s, p = perimeter_series(self.perimeter_data)
@@ -772,10 +797,13 @@ class BellingProcessor(BaseProcessor):
         radii = np.interp(grid, s, p)/(2*np.pi)
         outer_diameters = 2*radii.copy()
         wall = None
-        match_cavity = bool(getattr(self, 'match_cavity_length', True))
-        transition_len = 0.0
-        end_slope = 0.0
-        ext_radius = float(radii[-1])
+        match_cavity = bool(getattr(self, 'match_cavity_length', False))
+        profile_interval = [0., length]
+        ext_before = None
+        ext_after = None
+        extended_end = None
+        ext_len = 0.0
+        ext_radius = float(min(radii[0], radii[-1]))
         if mandrel:
             if self.wall_thickness_source == 'data':
                 try:
@@ -792,62 +820,57 @@ class BellingProcessor(BaseProcessor):
             else:
                 raise ValueError('未知芯轴壁厚来源')
             radii -= wall
+            if np.any(radii <= 0):
+                raise ValueError('壁厚过大，芯轴半径必须大于零')
             allowance = float(self.length_allowance)
             if allowance < 0:
                 raise ValueError('长度余量不能为负')
-            ext_radius = float(radii[-1])
+            flare_z = grid.copy()
+            flare_r = radii.copy()
             base_end = cavity_length if match_cavity else length
             target_end = base_end + allowance
-            ext_len = target_end - length
+            ext_len = max(0.0, target_end - length)
+            r_start = float(flare_r[0])
+            r_end = float(flare_r[-1])
+            ext_radius = float(min(r_start, r_end))
             if ext_len > 1e-9:
-                if match_cavity:
-                    r0 = float(radii[-1])
-                    if r0 > 0:
-                        end_slope = self._estimate_end_slope(grid, radii)
-                        if abs(end_slope) > 1e-6:
-                            max_drop = 0.25 * r0
-                            lt_radius_cap = (2.0 * max_drop) / abs(end_slope)
-                            transition_len = float(min(30.0, 0.35 * ext_len, lt_radius_cap))
-                            if transition_len > 1e-4:
-                                step = min(1.0, max(0.25, float(self.resample_step_mm)))
-                                n_trans = min(60, max(12, int(np.ceil(transition_len / step))))
-                                t = np.linspace(0.0, 1.0, n_trans + 1)[1:]
-                                z_trans = length + transition_len * t
-                                r_trans = r0 + end_slope * transition_len * (t - 0.5 * t * t)
-                                ext_radius = float(r_trans[-1])
-                                grid = np.r_[grid, z_trans]
-                                radii = np.r_[radii, r_trans]
-                                outer_diameters = np.r_[outer_diameters, np.full(len(z_trans), outer_diameters[-1])]
-                                wall = np.r_[wall, np.full(len(z_trans), wall[-1])]
-                            else:
-                                transition_len = 0.0
-                    if target_end - float(grid[-1]) > 1e-9:
-                        grid = np.r_[grid, target_end]
-                        radii = np.r_[radii, ext_radius]
-                        outer_diameters = np.r_[outer_diameters, outer_diameters[-1]]
-                        wall = np.r_[wall, wall[-1]]
+                if r_end <= r_start:
+                    # 常规情况（含等径）：小端在扩口段末端 s = belling_length，沿 +Z 直线圆柱拉伸
+                    extended_end = 'end'
+                    ext_radius = r_end
+                    ext_after = (float(target_end), ext_radius)
+                    grid, radii, outer_diameters, wall = self._append_uniform_tail(
+                        grid, radii, outer_diameters, wall, target_end, ext_radius, self.resample_step_mm
+                    )
                 else:
-                    grid = np.r_[grid, length + allowance]
-                    radii = np.r_[radii, radii[-1]]
-                    outer_diameters = np.r_[outer_diameters, outer_diameters[-1]]
-                    wall = np.r_[wall, wall[-1]]
-                    ext_radius = float(radii[-1])
-        if np.any(radii <= 0):
-            raise ValueError('壁厚过大，芯轴半径必须大于零')
-        # A planar profile revolved by CAD keeps true circles and fractional ends.
-        shape = revolve_profile(np.r_[grid, grid[-1], grid[0]], np.r_[radii, 0, 0])
+                    # 反向情况：小端在 s = 0，从 s = 0 向外直线圆柱拉伸，并整体平移至 Z ∈ [0, target_end]
+                    extended_end = 'start'
+                    ext_radius = r_start
+                    flare_z = flare_z + ext_len
+                    profile_interval = [float(ext_len), float(target_end)]
+                    ext_before = (0.0, ext_radius)
+                    grid, radii, outer_diameters, wall = self._prepend_uniform_head(
+                        grid, radii, outer_diameters, wall, ext_len, ext_radius, self.resample_step_mm
+                    )
+            shape = revolve_smooth_mandrel(flare_z, flare_r, ext_before=ext_before, ext_after=ext_after)
+        else:
+            if np.any(radii <= 0):
+                raise ValueError('壁厚过大，芯轴半径必须大于零')
+            # A planar profile revolved by CAD keeps true circles and fractional ends.
+            shape = revolve_profile(np.r_[grid, grid[-1], grid[0]], np.r_[radii, 0, 0])
         summary = {
-            'profile_interval_mm': [0., length], 'model_length_mm': float(grid[-1]),
+            'profile_interval_mm': profile_interval, 'model_length_mm': float(grid[-1]),
             'stations_mm': grid.tolist(), 'diameters_mm': (2*radii).tolist(),
             'outer_diameters_mm': outer_diameters.tolist(),
             'wall_thickness_mm': wall.tolist() if wall is not None else None,
             'wall_thickness_source': self.wall_thickness_source if mandrel else None,
             'match_cavity_length': match_cavity if mandrel else None,
             'cavity_length_mm': cavity_length,
-            'transition_length_mm': float(transition_len) if mandrel else 0.0,
-            'extension_length_mm': float(max(0.0, float(grid[-1]) - length)) if mandrel else 0.0,
+            'transition_length_mm': 0.0,
+            'extension_length_mm': float(ext_len) if mandrel else 0.0,
             'extension_diameter_mm': float(2.0 * ext_radius) if mandrel else None,
-            'end_slope_dr_dz': float(end_slope) if mandrel else None,
+            'extended_end': extended_end if mandrel else None,
+            'end_slope_dr_dz': 0.0 if mandrel else None,
         }
         setattr(self, 'mandrel_profile' if mandrel else 'cavity_profile', summary)
         theta = np.arange(96)*2*np.pi/96
