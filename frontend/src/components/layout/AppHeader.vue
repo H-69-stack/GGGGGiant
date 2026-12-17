@@ -8,7 +8,10 @@
       />
       <el-breadcrumb separator="/">
         <el-breadcrumb-item :to="{ path: '/' }">首页</el-breadcrumb-item>
-        <el-breadcrumb-item v-if="$route.meta.title">
+        <el-breadcrumb-item v-if="$route.meta.group">
+          {{ $route.meta.group }}
+        </el-breadcrumb-item>
+        <el-breadcrumb-item v-if="$route.meta.title && $route.path !== '/'">
           {{ $route.meta.title }}
         </el-breadcrumb-item>
       </el-breadcrumb>

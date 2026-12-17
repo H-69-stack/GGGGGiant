@@ -1,592 +1,925 @@
 <template>
   <div class="model-upload-app">
-    <!-- ═══════════ LEFT SIDEBAR ═══════════ -->
-    <aside class="sidebar">
-      <!-- Header -->
-      <div class="sidebar-header">
-        <h1>管件模型分析</h1>
-        <div class="subtitle">STL/STP 文件中心线与壁厚分析</div>
+    <!-- ═══════════ LEFT CONTROL PANEL ═══════════ -->
+    <aside class="upload-panel" :class="{ collapsed: leftPanelCollapsed }">
+      <!-- Collapsed rail -->
+      <div v-if="leftPanelCollapsed" class="panel-rail">
+        <button
+          type="button"
+          class="panel-icon-btn"
+          title="展开参数栏"
+          @click="leftPanelCollapsed = false"
+        >
+          <el-icon><Expand /></el-icon>
+        </button>
+        <div class="panel-rail-label" @click="leftPanelCollapsed = false">
+          {{ infoReady ? '参数与结果' : '模型上传与测量' }}
+        </div>
       </div>
 
-      <!-- Upload section -->
-      <div class="group">
-        <!-- Load mode selector -->
-        <el-radio-group v-model="loadMode" size="small" class="load-mode-group">
-          <el-radio-button value="upload">上传文件</el-radio-button>
-          <el-radio-button value="db">数据库加载</el-radio-button>
-        </el-radio-group>
-
-        <template v-if="loadMode === 'upload'">
-          <!-- Algorithm selection -->
-          <div class="algo-select">
-            <el-radio-group v-model="algorithm" size="small">
-              <el-radio-button value="A">A：中心线法向</el-radio-button>
-              <el-radio-button value="B">B：纯垂直 X 实测</el-radio-button>
-              <el-radio-button value="C">C：型线法向（仅 STEP）</el-radio-button>
-            </el-radio-group>
+      <!-- Expanded panel -->
+      <template v-else>
+        <!-- ① 固定顶栏 -->
+        <div class="panel-head">
+          <div class="panel-head-top">
+            <div class="panel-title-wrap">
+              <h1>管件模型测量</h1>
+              <div class="subtitle">STL / STP 中心线、周长与壁厚分析</div>
+            </div>
+            <button
+              type="button"
+              class="panel-icon-btn"
+              title="收起左侧栏，扩展 3D 与曲线视野"
+              @click="leftPanelCollapsed = true"
+            >
+              <el-icon><Fold /></el-icon>
+            </button>
           </div>
-          <div v-if="algorithm === 'C'" style="margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px">
-            <span style="color:#606266">基准型线：</span>
-            <el-radio-group v-model="profileReference" size="small">
-              <el-radio-button value="shorter">自动较短（默认）</el-radio-button>
-              <el-radio-button value="upper">上型线 (+Y)</el-radio-button>
-              <el-radio-button value="lower">下型线 (-Y)</el-radio-button>
-            </el-radio-group>
-          </div>
-          <label v-if="algorithm !== 'B'" class="straight-toggle" style="margin-bottom:8px;display:flex;align-items:center;gap:6px;font-size:12px">
-            <input type="checkbox" v-model="trimLargeStraight">
-            <span>智能识别并分离大径端直管段（算法 A/C）</span>
-          </label>
-          <div v-if="algorithm === 'A'" class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 A：中心线法向实测，保留端部 C1/v1 外推；支持大径直管切分，主体可优先走 GPU。</div>
-          <div v-else-if="algorithm === 'B'" class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 B：纯垂直 X 轴实测，里程为沿 X 距离；端面不垂直将报错，跳过直管切分与端部外推。</div>
-          <div v-else class="upload-hint" style="margin:0 0 8px;line-height:1.6">算法 C：xOy 外壁上/下型线法向切面，默认取较短型线，可手动指定上/下型线；仅支持 STEP，纯实测不做端部外推，保留大径直管切分开关，优先 GPU 批量切面。</div>
 
-          <!-- Upload box -->
-          <div
-            class="upload-box"
-            :class="{ dragover: isDragOver }"
-            @click="fileInputRef?.click()"
-            @dragover.prevent="isDragOver = true"
-            @dragleave="isDragOver = false"
-            @drop.prevent="handleDrop"
+          <!-- 分析完成后提供「测量结果 / 参数与导入」切换 -->
+          <div v-if="infoReady" class="panel-tab-bar">
+            <button
+              type="button"
+              class="panel-tab-btn"
+              :class="{ active: leftPanelTab === 'results' }"
+              @click="leftPanelTab = 'results'"
+            >
+              测量结果
+            </button>
+            <button
+              type="button"
+              class="panel-tab-btn"
+              :class="{ active: leftPanelTab === 'config' }"
+              @click="leftPanelTab = 'config'"
+            >
+              参数与导入
+            </button>
+          </div>
+
+          <!-- 导入来源切换 -->
+          <el-radio-group
+            v-if="!infoReady || leftPanelTab === 'config'"
+            v-model="loadMode"
+            size="small"
+            class="load-mode-group"
           >
-            <div class="upload-icon">&#128193;</div>
-            <div class="upload-label" v-if="!selectedFile">拖拽 STL/STP 文件到这里</div>
-            <div class="upload-label" v-else>{{ selectedFile.name }}</div>
-            <div class="upload-hint" v-if="!selectedFile">.stl / .stp / .step</div>
-            <div class="upload-hint" v-else>{{ (selectedFile.size / 1024 / 1024).toFixed(2) }} MB</div>
-            <input ref="fileInputRef" type="file" accept=".stl,.STL,.stp,.step,.STEP" @change="handleFileSelect" style="display:none">
-          </div>
+            <el-radio-button value="upload">上传文件</el-radio-button>
+            <el-radio-button value="db">数据库加载</el-radio-button>
+          </el-radio-group>
+        </div>
 
-          <!-- Analysis settings -->
-          <div class="row-2">
-            <label class="label-group">
-              采样间隔(mm)
-              <input type="number" v-model.number="sampleInterval" min="0.5" max="5" step="0.5">
-            </label>
-          </div>
-
-          <div class="row-2">
-            <label class="label-group">起点舍弃(mm)<input type="number" v-model.number="endTrimStart" min="0" step="1" placeholder="自动识别"></label>
-            <label class="label-group">终点舍弃(mm)<input type="number" v-model.number="endTrimEnd" min="0" step="1" placeholder="自动识别"></label>
-          </div>
-          <div class="upload-hint" style="margin:6px 0 10px;line-height:1.6">{{ algorithm === 'A' ? 'STP 端部舍弃后按实测形状梯度 C1 外推轮廓，同时线性延拓中心点、壁厚，保留完整长度坐标。留空自动识别；起点位于大周长端。修改后重新分析。' : '算法 B/C 不做端部 C1/v1 外推，仅输出实测截面；端部舍弃参数不用于端部外推。' }}</div>
-
-          <!-- 直线段预测量（实验）：等截面段只测少量判定站，其余按两端实测混合填充 -->
-          <div class="straight-panel">
-            <label class="straight-toggle">
-              <input type="checkbox" v-model="straightProbeEnabled">
-              <span>直线段预测量（实验）</span>
-            </label>
-            <div class="straight-body" v-if="straightProbeEnabled">
-              <div class="row-2">
-                <label class="label-group">
-                  填充方式
-                  <select v-model="straightFillMode">
-                    <option value="const">等截面恒定</option>
-                    <option value="linear">线性插值</option>
-                    <option value="off">关闭填充</option>
-                  </select>
-                </label>
-                <label class="label-group">
-                  判定站数
-                  <select v-model="straightProbeMode">
-                    <option value="auto">自动</option>
-                    <option value="manual">手动</option>
-                  </select>
-                </label>
-              </div>
-              <label class="label-group" v-if="straightProbeMode === 'manual'">
-                判定站数量（4～200）
-                <input type="number" v-model.number="straightProbes" min="4" max="200" step="1">
-              </label>
-              <div class="row-2">
-                <label class="label-group">端部精测(mm)<input type="number" v-model.number="straightEndMm" min="0" max="50" step="1"></label>
-                <label class="label-group">最大填充跨度(mm)<input type="number" v-model.number="straightSpanMm" min="5" max="200" step="5"></label>
-              </div>
-              <div class="upload-hint" style="margin:2px 0 0;line-height:1.6">仅 1 mm 布点时生效。判定站实测后，等截面区间用两端读数混合填充（标记为非实测）；超过最大跨度或未通过周长/壁厚/径向/曲率判据的区间仍逐站精测。端部精测长度会按端部拟合窗口自动提高。</div>
-            </div>
-          </div>
-
-          <button class="analyze-btn" :disabled="!selectedFile || analyzing" @click="handleAnalyze">
-            {{ analyzing ? '分析中...' : '开始分析' }}
-          </button>
-        </template>
-
-        <template v-if="loadMode === 'db'">
-          <div class="db-panel">
-            <div class="db-toolbar">
-              <input v-model="dbSearch" placeholder="搜索文件名 / 显示名称" class="db-search-input" @input="loadTubes">
-              <select v-model="dbSortKey" class="db-sort-select" @change="loadTubes">
-                <option value="created_desc">最新优先</option>
-                <option value="created_asc">最早优先</option>
-                <option value="name_asc">名称 A→Z</option>
-                <option value="name_desc">名称 Z→A</option>
-                <option value="length_desc">中心线长度 ↓</option>
-                <option value="length_asc">中心线长度 ↑</option>
-              </select>
-            </div>
-            <div class="db-list-head" v-if="sortedTubes.length">
-              <span class="db-list-title">历史记录</span>
-              <button class="db-list-toggle" @click="dbListExpanded = !dbListExpanded">
-                {{ dbListExpanded ? '收起' : '展开' }}
-              </button>
-            </div>
-            <div class="db-list" :class="{ expanded: dbListExpanded }" v-if="sortedTubes.length">
+        <!-- ② 独立滚动主体 -->
+        <div class="panel-body">
+          <!-- 参数与导入视图 -->
+          <template v-if="!infoReady || leftPanelTab === 'config'">
+            <template v-if="loadMode === 'upload'">
+              <!-- 1. 上传文件区（置顶） -->
               <div
-                v-for="tube in visibleSortedTubes"
-                :key="tube.ID"
-                class="db-row"
-                :class="{ loading: loadingDbId === tube.ID }"
-                :title="`${tube.文件名} · 算法 ${tube.算法 || '-'}`"
-                @click="handleLoadTube(tube)"
+                class="upload-box"
+                :class="{ dragover: isDragOver, 'has-file': !!selectedFile }"
+                @click="fileInputRef?.click()"
+                @dragover.prevent="isDragOver = true"
+                @dragleave="isDragOver = false"
+                @drop.prevent="handleDrop"
               >
-                <div class="db-row-main">
-                  <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
-                  <span v-if="tube['来源'] === 'entity'" class="db-row-tag" title="一体化流水线「导入主流程」写入的记录">流水线</span>
-                  <span class="db-row-meta">
-                    <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
-                    <span>{{ tube.截面数 || 0 }} 截面</span>
-                    <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
-                    <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
-                  </span>
-                  <span class="db-row-time">{{ tube.创建时间 || '' }}</span>
+                <div class="upload-icon">
+                  <el-icon><UploadFilled /></el-icon>
                 </div>
-                <div class="db-row-actions" @click.stop>
-                  <button class="db-row-btn" title="重命名" @click="handleRenameTube(tube)">✎</button>
-                  <button class="db-row-btn danger" title="删除" @click="handleDeleteTube(tube)">✕</button>
+                <div class="upload-label" v-if="!selectedFile">拖拽或点击选择 STL / STP 模型</div>
+                <div class="upload-label is-file" v-else :title="selectedFile.name">{{ selectedFile.name }}</div>
+                <div class="upload-hint" v-if="!selectedFile">支持 .stl / .stp / .step 格式</div>
+                <div class="upload-hint" v-else>{{ (selectedFile.size / 1024 / 1024).toFixed(2) }} MB · 点击更换文件</div>
+                <input ref="fileInputRef" type="file" accept=".stl,.STL,.stp,.step,.STEP" @change="handleFileSelect" style="display:none">
+              </div>
+
+              <!-- 2. 算法选择（规整三列不折行） -->
+              <div class="cfg-block">
+                <div class="cfg-label">测量算法</div>
+                <div class="algo-grid">
+                  <button
+                    type="button"
+                    class="algo-card"
+                    :class="{ active: algorithm === 'A' }"
+                    @click="algorithm = 'A'"
+                  >
+                    <span class="algo-code">算法 A</span>
+                    <span class="algo-name">中心线法向</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="algo-card"
+                    :class="{ active: algorithm === 'B' }"
+                    @click="algorithm = 'B'"
+                  >
+                    <span class="algo-code">算法 B</span>
+                    <span class="algo-name">纯垂直 X</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="algo-card"
+                    :class="{ active: algorithm === 'C' }"
+                    @click="algorithm = 'C'"
+                  >
+                    <span class="algo-code">算法 C</span>
+                    <span class="algo-name">型线法向</span>
+                  </button>
+                </div>
+                <div class="cfg-desc">
+                  <template v-if="algorithm === 'A'">沿中心线法向实测，保留端部 C1/v1 外推；支持大径直管切分，优先 GPU。</template>
+                  <template v-else-if="algorithm === 'B'">沿 X 轴纯垂直实测（端面不垂直将报错）；不做直管切分与端部外推。</template>
+                  <template v-else>仅支持 STEP：沿 xOy 外壁型线法向切面，纯实测不做端部外推，优先 GPU 批量切面。</template>
                 </div>
               </div>
+
+              <!-- 3. 算法 C 基准型线（单行三等分） -->
+              <div v-if="algorithm === 'C'" class="cfg-block">
+                <div class="cfg-label">基准型线（算法 C）</div>
+                <div class="seg-inline">
+                  <button
+                    type="button"
+                    class="seg-mini-btn"
+                    :class="{ active: profileReference === 'shorter' }"
+                    @click="profileReference = 'shorter'"
+                  >自动较短</button>
+                  <button
+                    type="button"
+                    class="seg-mini-btn"
+                    :class="{ active: profileReference === 'upper' }"
+                    @click="profileReference = 'upper'"
+                  >上型线 +Y</button>
+                  <button
+                    type="button"
+                    class="seg-mini-btn"
+                    :class="{ active: profileReference === 'lower' }"
+                    @click="profileReference = 'lower'"
+                  >下型线 -Y</button>
+                </div>
+              </div>
+
+              <!-- 4. 大径端直管段分离 -->
+              <label v-if="algorithm !== 'B'" class="check-row">
+                <input type="checkbox" v-model="trimLargeStraight">
+                <span>智能识别并分离大径端直管段（算法 A/C）</span>
+              </label>
+
+              <!-- 5. GPU 后端单行折叠条 -->
+              <GpuPluginBar scope="pp" compact collapsible />
+
+              <!-- 6. 高级参数折叠面板 -->
+              <div class="adv-panel">
+                <button
+                  type="button"
+                  class="adv-head"
+                  @click="advancedOpen = !advancedOpen"
+                >
+                  <span class="adv-title">高级测量参数</span>
+                  <span class="adv-summary">
+                    间隔 {{ sampleInterval }}mm{{ straightProbeEnabled ? ' · 预测量开' : '' }}
+                  </span>
+                  <el-icon class="adv-arrow" :class="{ open: advancedOpen }"><ArrowRight /></el-icon>
+                </button>
+                <div v-show="advancedOpen" class="adv-body">
+                  <div class="row-2">
+                    <label class="label-group">
+                      采样间隔 (mm)
+                      <input type="number" v-model.number="sampleInterval" min="0.5" max="5" step="0.5">
+                    </label>
+                    <div class="label-group"></div>
+                  </div>
+                  <div class="row-2">
+                    <label class="label-group">
+                      起点舍弃 (mm)
+                      <input type="number" v-model.number="endTrimStart" min="0" step="1" placeholder="自动识别">
+                    </label>
+                    <label class="label-group">
+                      终点舍弃 (mm)
+                      <input type="number" v-model.number="endTrimEnd" min="0" step="1" placeholder="自动识别">
+                    </label>
+                  </div>
+                  <div class="upload-hint" style="line-height:1.55">
+                    {{ algorithm === 'A'
+                      ? 'STP 端部舍弃后按实测形状梯度 C1 外推轮廓并保留完整长度坐标；留空自动识别，起点位于大周长端。'
+                      : '算法 B/C 不做端部 C1/v1 外推，仅输出实测截面；端部舍弃参数不用于端部外推。' }}
+                  </div>
+
+                  <!-- 直线段预测量（实验） -->
+                  <div class="straight-panel">
+                    <label class="straight-toggle">
+                      <input type="checkbox" v-model="straightProbeEnabled">
+                      <span>直线段预测量（实验）</span>
+                    </label>
+                    <div class="straight-body" v-if="straightProbeEnabled">
+                      <div class="row-2">
+                        <label class="label-group">
+                          填充方式
+                          <select v-model="straightFillMode">
+                            <option value="const">等截面恒定</option>
+                            <option value="linear">线性插值</option>
+                            <option value="off">关闭填充</option>
+                          </select>
+                        </label>
+                        <label class="label-group">
+                          判定站数
+                          <select v-model="straightProbeMode">
+                            <option value="auto">自动</option>
+                            <option value="manual">手动</option>
+                          </select>
+                        </label>
+                      </div>
+                      <label class="label-group" v-if="straightProbeMode === 'manual'">
+                        判定站数量（4～200）
+                        <input type="number" v-model.number="straightProbes" min="4" max="200" step="1">
+                      </label>
+                      <div class="row-2">
+                        <label class="label-group">端部精测 (mm)<input type="number" v-model.number="straightEndMm" min="0" max="50" step="1"></label>
+                        <label class="label-group">最大填充跨度 (mm)<input type="number" v-model.number="straightSpanMm" min="5" max="200" step="5"></label>
+                      </div>
+                      <div class="upload-hint" style="margin:2px 0 0;line-height:1.5">
+                        仅 1 mm 布点时生效。判定站实测后，等截面区间用两端读数混合填充（标记为非实测）；超过跨度或未通过判据的区间仍逐站精测。
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 数据库加载模式 -->
+            <template v-else>
+              <div class="db-panel">
+                <div class="db-toolbar">
+                  <input v-model="dbSearch" placeholder="搜索文件名 / 显示名称" class="db-search-input" @input="loadTubes">
+                  <select v-model="dbSortKey" class="db-sort-select" @change="loadTubes">
+                    <option value="created_desc">最新优先</option>
+                    <option value="created_asc">最早优先</option>
+                    <option value="name_asc">名称 A→Z</option>
+                    <option value="name_desc">名称 Z→A</option>
+                    <option value="length_desc">中心线长度 ↓</option>
+                    <option value="length_asc">中心线长度 ↑</option>
+                  </select>
+                </div>
+                <div class="db-list-head" v-if="sortedTubes.length">
+                  <span class="db-list-title">历史记录（共 {{ sortedTubes.length }} 条）</span>
+                  <button type="button" class="db-list-toggle" @click="dbListExpanded = !dbListExpanded">
+                    {{ dbListExpanded ? '收起' : '全部展开' }}
+                  </button>
+                </div>
+                <div class="db-list" :class="{ expanded: dbListExpanded }" v-if="sortedTubes.length">
+                  <div
+                    v-for="tube in visibleSortedTubes"
+                    :key="tube.ID"
+                    class="db-row"
+                    :class="{ loading: loadingDbId === tube.ID, selected: selectedDbId === tube.ID }"
+                    :title="`${tube.文件名} · 算法 ${tube.算法 || '-'}`"
+                    @click="handleLoadTube(tube)"
+                  >
+                    <div class="db-row-main">
+                      <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
+                      <span v-if="tube['来源'] === 'entity'" class="db-row-tag" title="一体化流水线「导入主流程」写入的记录">流水线</span>
+                      <span class="db-row-meta">
+                        <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
+                        <span>{{ tube.截面数 || 0 }} 截面</span>
+                        <span v-if="tube.算法">算法 {{ tube.算法 }}</span>
+                        <span v-if="tube['文件类型']">{{ String(tube['文件类型']).toUpperCase() }}</span>
+                      </span>
+                      <span class="db-row-time">{{ tube.创建时间 || '' }}</span>
+                    </div>
+                    <div class="db-row-actions" @click.stop>
+                      <button type="button" class="db-row-btn" title="重命名" @click="handleRenameTube(tube)">✎</button>
+                      <button type="button" class="db-row-btn danger" title="删除" @click="handleDeleteTube(tube)">✕</button>
+                    </div>
+                  </div>
+                </div>
+                <el-empty v-else description="暂无历史记录" :image-size="48" />
+              </div>
+            </template>
+
+            <PpDevQaPanel
+              v-if="isDevBuild"
+              class="dev-qa-slot"
+              @restore="onDevRestore"
+              @refreshed="onDevRefreshed"
+            />
+          </template>
+
+          <!-- 测量结果视图（infoReady && leftPanelTab === 'results'） -->
+          <template v-else>
+            <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" class="quality-alert">
+              <div class="quality-note">可靠区间采用外轮廓面积质心与内壁厚中位数；算法 A 保留端部外推，算法 B/C 为纯实测。</div>
+              <div v-if="analysisBackendLabel" class="engine-row">
+                <span>执行引擎：</span>
+                <el-tag size="small" :type="analysisBackendTagType" effect="light">{{ analysisBackendLabel }}</el-tag>
+                <el-tag v-if="analysisFallbackReason" size="small" type="warning" effect="light" class="engine-fallback">
+                  回退：{{ analysisFallbackReason }}
+                </el-tag>
+              </div>
+              <div v-if="analysisQuality.profile_lines" class="quality-note">
+                型线基准：上 {{ Number(analysisQuality.profile_lines.upper_length_mm).toFixed(2) }} mm / 下 {{ Number(analysisQuality.profile_lines.lower_length_mm).toFixed(2) }} mm（{{ analysisQuality.profile_lines.reference_side === 'upper' ? '上型线 +Y' : '下型线 -Y' }}）
+              </div>
+              <div v-for="message in analysisWarnings" :key="message" class="quality-note">{{ message }}</div>
+            </el-alert>
+
+            <div class="metrics">
+              <div class="stats-card">
+                <h3>中心线</h3>
+                <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value tabular-nums">{{ centerlineLength.toFixed(1) }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value tabular-nums">{{ sectionsFull.length }}<template v-if="interpolatedCount || straightFillCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}<template v-if="straightFillCount"> / 填充 {{ straightFillCount }}</template>）</template></span></div>
+                <div class="metric-row" v-if="straightFillStats"><span class="metric-label">直线段预测量</span><span class="metric-value tabular-nums">判定 {{ straightFillStats.probe_count }} · 填充 {{ straightFillStats.filled_stations }} · 省 {{ straightFillStats.saved_cuts }} 切<template v-if="Number.isFinite(straightFillStats.filled_ratio)">（{{ (straightFillStats.filled_ratio * 100).toFixed(1) }}%）</template></span></div>
+                <div class="metric-row" v-if="straightFillStats && straightFillStats.intervals"><span class="metric-label">填充区间</span><span class="metric-value tabular-nums">{{ straightFillStats.passed_intervals }} / {{ straightFillStats.intervals }} 通过<template v-if="straightFillStats.blocked_intervals">（{{ straightFillStats.blocked_intervals }} 退化）</template><template v-if="straightFillStats.suspect_fill_rows">（{{ straightFillStats.suspect_fill_rows }} 待复核）</template></span></div>
+                <div class="metric-row" v-if="analysisQuality?.stage_timings?.total_seconds"><span class="metric-label">分析耗时</span><span class="metric-value tabular-nums">{{ Number(analysisQuality.stage_timings.total_seconds).toFixed(1) }} s<template v-if="analysisQuality?.measurement_station_step_mm">（步距 {{ analysisQuality.measurement_station_step_mm }} mm / {{ cutCount }} 切）</template></span></div>
+              </div>
+              <div class="stats-card">
+                <h3>截面周长</h3>
+                <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value tabular-nums">{{ perimAvg }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">最小值</span><span class="metric-value tabular-nums">{{ perimMin }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">最大值</span><span class="metric-value tabular-nums">{{ perimMax }} mm</span></div>
+              </div>
+              <div class="stats-card" v-if="thicknessStats">
+                <h3>壁厚</h3>
+                <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value tabular-nums">{{ thicknessStats.median_mm?.toFixed(2) }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value tabular-nums">{{ thicknessStats.mean_mm?.toFixed(2) }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value tabular-nums">{{ thicknessStats.min_mm?.toFixed(2) }} / {{ thicknessStats.max_mm?.toFixed(2) }} mm</span></div>
+                <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value tabular-nums">{{ thicknessStats.count }}</span></div>
+              </div>
             </div>
-            <el-empty v-else description="暂无历史记录" :image-size="48" />
-          </div>
-        </template>
 
-        <PpDevQaPanel
-          v-if="isDevBuild"
-          class="dev-qa-slot"
-          @restore="onDevRestore"
-          @refreshed="onDevRefreshed"
-        />
-      </div>
+            <!-- Section data table -->
+            <div class="table-section" v-if="sectionsFull.length">
+              <div class="table-title-row">
+                <div class="table-title">截面数据</div>
+                <button type="button" class="table-toggle-btn" @click="sectionTableExpanded = !sectionTableExpanded">
+                  {{ sectionTableExpanded ? '收起' : `展开 (${sectionsFull.length})` }}
+                </button>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table tabular-nums">
+                  <thead>
+                    <tr><th>序号</th><th>累计长度<br>(mm)</th><th>周长(mm)</th><th>壁厚(mm)</th><th>来源</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="(sec, i) in (sectionTableExpanded ? sectionsFull : sectionsFull.slice(0, 10))"
+                      :key="i"
+                      :class="{ hovered: hoveredSectionIdx === i, selected: csIdx === i }"
+                      @mouseenter="onSectionHover(i)"
+                      @mouseleave="onSectionHover(-1)"
+                      @click="onSectionClick(i)"
+                    >
+                      <td>{{ i }}</td>
+                      <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
+                      <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
+                      <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
+                      <td
+                        :title="sectionSourceHint(sec)"
+                        :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.straight_fill || sec.station_source === 'straight_fill') ? '#0f766e' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
+                      >{{ sectionSourceLabel(sec) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-hint" v-if="!sectionTableExpanded && sectionsFull.length > 10">
+                当前显示前 10 条 · 点击行可查看截面详情
+              </div>
+            </div>
+          </template>
+        </div>
 
-      <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" style="flex-shrink: 0">
-        可靠区间采用截面外轮廓面积质心与截面内壁厚中位数；算法 A 保留端部 C1/v1 外推，算法 B/C 均为纯实测、不做端部外推。
-        <div v-if="analysisQuality.profile_lines">
-          算法 C 型线基准：上型线 {{ Number(analysisQuality.profile_lines.upper_length_mm).toFixed(2) }} mm，下型线 {{ Number(analysisQuality.profile_lines.lower_length_mm).toFixed(2) }} mm；{{ analysisQuality.profile_lines.reference_mode && analysisQuality.profile_lines.reference_mode !== 'shorter' ? '手动指定' : '自动取较短侧' }}（{{ analysisQuality.profile_lines.reference_side === 'upper' ? '上型线 +Y' : '下型线 -Y' }}，{{ Number(analysisQuality.profile_lines.reference_length_mm).toFixed(2) }} mm）法向切面。
+        <!-- ③ 永久吸底主操作区 -->
+        <div class="panel-footer">
+          <template v-if="(!infoReady || leftPanelTab === 'config') && loadMode === 'upload'">
+            <button
+              type="button"
+              class="analyze-btn"
+              :disabled="!selectedFile || analyzing"
+              @click="handleAnalyze"
+            >
+              {{ analyzing ? `测量中 (${Math.round(progressPct)}%)...` : '开始测量' }}
+            </button>
+            <div v-if="!selectedFile" class="footer-tip">请先在上方选择 .stp / .step / .stl 模型文件</div>
+            <div v-else-if="!analyzing" class="footer-tip">已就绪：{{ selectedFile.name }}（算法 {{ algorithm }}）</div>
+          </template>
+          <template v-else-if="infoReady && leftPanelTab === 'results'">
+            <button
+              type="button"
+              class="action-btn"
+              @click="leftPanelTab = 'config'"
+            >
+              修改参数 / 重新测量
+            </button>
+          </template>
+          <template v-else>
+            <div class="footer-tip">点击上方历史记录即可加载 3D 与截面数据</div>
+          </template>
         </div>
-        <div v-for="message in analysisQuality.warnings" :key="message">{{ message }}</div>
-      </el-alert>
-      <!-- Metrics -->
-      <div class="metrics" v-if="infoReady">
-        <div class="stats-card">
-          <h3>中心线</h3>
-          <div class="metric-row"><span class="metric-label">{{ analysisQuality?.end_treatment ? '完整长度坐标' : analysisQuality ? '有效测量长（旧数据）' : '长度' }}</span><span class="metric-value">{{ centerlineLength.toFixed(1) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">截面数</span><span class="metric-value">{{ sectionsFull.length }}<template v-if="interpolatedCount || straightFillCount">（实测 {{ measuredCount }} / 插值 {{ interpolatedCount }}<template v-if="straightFillCount"> / 填充 {{ straightFillCount }}</template>）</template></span></div>
-          <div class="metric-row" v-if="straightFillStats"><span class="metric-label">直线段预测量</span><span class="metric-value">判定 {{ straightFillStats.probe_count }} 站 · 填充 {{ straightFillStats.filled_stations }} 站 · 节省 {{ straightFillStats.saved_cuts }} 次切面<template v-if="Number.isFinite(straightFillStats.filled_ratio)">（填充比 {{ (straightFillStats.filled_ratio * 100).toFixed(1) }}%）</template></span></div>
-          <div class="metric-row" v-if="straightFillStats && straightFillStats.intervals"><span class="metric-label">填充区间</span><span class="metric-value">{{ straightFillStats.passed_intervals }} / {{ straightFillStats.intervals }} 通过<template v-if="straightFillStats.blocked_intervals">（{{ straightFillStats.blocked_intervals }} 段退化精测）</template><template v-if="straightFillStats.suspect_fill_rows">（{{ straightFillStats.suspect_fill_rows }} 填充站待复核）</template></span></div>
-          <div class="metric-row" v-if="analysisQuality?.stage_timings?.total_seconds"><span class="metric-label">分析耗时</span><span class="metric-value">{{ Number(analysisQuality.stage_timings.total_seconds).toFixed(1) }} s<template v-if="analysisQuality?.measurement_station_step_mm">（步距 {{ analysisQuality.measurement_station_step_mm }} mm / {{ cutCount }} 次切面）</template></span></div>
-        </div>
-        <div class="stats-card">
-          <h3>截面周长</h3>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ perimAvg }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小值</span><span class="metric-value">{{ perimMin }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最大值</span><span class="metric-value">{{ perimMax }} mm</span></div>
-        </div>
-        <div class="stats-card" v-if="thicknessStats">
-          <h3>壁厚</h3>
-          <div class="metric-row"><span class="metric-label">中位数</span><span class="metric-value">{{ thicknessStats.median_mm?.toFixed(2) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">平均值</span><span class="metric-value">{{ thicknessStats.mean_mm?.toFixed(2) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">最小 / 最大</span><span class="metric-value">{{ thicknessStats.min_mm?.toFixed(2) }} / {{ thicknessStats.max_mm?.toFixed(2) }} mm</span></div>
-          <div class="metric-row"><span class="metric-label">采样数</span><span class="metric-value">{{ thicknessStats.count }}</span></div>
-        </div>
-      </div>
-
-      <!-- Section data table -->
-      <div class="table-section" v-if="infoReady && sectionsFull.length">
-        <div class="table-title-row">
-          <div class="table-title">截面数据</div>
-          <button class="table-toggle-btn" @click="sectionTableExpanded = !sectionTableExpanded">
-            {{ sectionTableExpanded ? '收起' : `展开 (${sectionsFull.length})` }}
-          </button>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr><th>序号</th><th>累计长度<br>(mm)</th><th>周长(mm)</th><th>壁厚(mm)</th><th>来源</th></tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(sec, i) in (sectionTableExpanded ? sectionsFull : sectionsFull.slice(0, 10))"
-                :key="i"
-                :class="{ hovered: hoveredSectionIdx === i }"
-                @mouseenter="onSectionHover(i)"
-                @mouseleave="onSectionHover(-1)"
-                @click="onSectionClick(i)"
-              >
-                <td>{{ i }}</td>
-                <td>{{ sec.cumulative_length?.toFixed(1) ?? '-' }}</td>
-                <td>{{ sec.perimeter?.toFixed(3) ?? '-' }}</td>
-                <td>{{ sec.wall_thickness?.toFixed(2) ?? '-' }}</td>
-                <td
-                  :title="sectionSourceHint(sec)"
-                  :style="{ color: sec.measurement_status === 'extrapolated' ? '#b56b08' : sec.measurement_status === 'needs_review' ? '#c12d2d' : (sec.straight_fill || sec.station_source === 'straight_fill') ? '#0f766e' : (sec.station_source === 'interpolated' || sec.measurement_status === 'interpolated') ? '#6b7280' : '' }"
-                >{{ sectionSourceLabel(sec) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="table-hint" v-if="!sectionTableExpanded && sectionsFull.length > 10">
-          已收纳，当前显示前 10 条，点击“展开”查看全部截面数据
-        </div>
-      </div>
-
+      </template>
     </aside>
 
-    <!-- ═══════════ MAIN AREA ═══════════ -->
-    <main class="main-area">
-      <!-- 3D Viewport + display settings -->
-      <section class="viewport-panel">
-        <div class="viewport-wrap">
-        <div class="viewport-toolbar" v-if="infoReady">
-          <span class="viewport-toolbar-title">3D 预览</span>
-          <label class="toggle"><span>原始网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
-          <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
-          <label class="toggle"><span>截面轮廓 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
-          <label class="opacity-inline">
-            网格透明度
-            <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
-          </label>
-          <span class="legend">
-            <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
-            <span v-if="analysisQuality?.end_treatment"><i class="swatch" style="background:#ed901a"></i>{{ analysisQuality.end_treatment.method === 'c1_shape_extrapolation_v1' ? '端部 C1 形状外推' : '端部线性外推' }}</span>
-            <span><i class="swatch" style="background:#ff2222"></i>截面外壁曲线</span>
-          </span>
-          <span class="viewport-scroll-hint">滚轮上滑页面，Ctrl+滚轮缩放模型</span>
-        </div>
+    <!-- ═══════════ RIGHT WORKSPACE ═══════════ -->
+    <main class="workspace-main">
+      <!-- ① 顶部 4 步进度锚点条 -->
+      <nav class="step-nav" aria-label="测量与校验步骤">
+        <button type="button" class="step-nav-item" @click="scrollToSection('sec-viewport')">
+          <span class="step-dot" :class="infoReady ? 'done' : analyzing ? 'active' : ''">1</span>
+          <span class="step-label">模型测量</span>
+          <el-tag size="small" :type="infoReady ? 'success' : analyzing ? 'primary' : 'info'" effect="light">
+            {{ infoReady ? '已完成' : analyzing ? '测量中' : selectedFile ? '待开始' : '未上传' }}
+          </el-tag>
+        </button>
+        <span class="step-sep">›</span>
+        <button type="button" class="step-nav-item" :disabled="!infoReady" @click="scrollToSection('sec-wall')">
+          <span class="step-dot" :class="lengthReady ? 'done' : infoReady ? 'active' : ''">2</span>
+          <span class="step-label">壁厚与长度</span>
+          <el-tag size="small" :type="lengthReady ? 'success' : 'info'" effect="light">
+            {{ lengthReady ? '已通过' : infoReady ? lengthStatusLabel : '待解锁' }}
+          </el-tag>
+        </button>
+        <span class="step-sep">›</span>
+        <button type="button" class="step-nav-item" :disabled="!infoReady" @click="scrollToSection('sec-key')">
+          <span class="step-dot" :class="keyRecords.length ? 'done' : lengthReady ? 'active' : ''">3</span>
+          <span class="step-label">关键截面</span>
+          <el-tag size="small" :type="keyRecords.length ? 'success' : 'info'" effect="light">
+            {{ keyRecords.length ? `已存 ${keyRecords.length} 条` : infoReady ? '待校验' : '待解锁' }}
+          </el-tag>
+        </button>
+        <span class="step-sep">›</span>
+        <button type="button" class="step-nav-item" :disabled="!infoReady" @click="scrollToSection('sec-qa')">
+          <span class="step-dot" :class="qaStepStatus.tone">4</span>
+          <span class="step-label">形线质检</span>
+          <el-tag size="small" :type="qaStepStatus.tagType" effect="light">
+            {{ qaStepStatus.label }}
+          </el-tag>
+        </button>
+      </nav>
 
-        <div class="viewport" ref="viewportRef">
-          <div class="loading-overlay" v-if="analyzing">
-            <div class="spinner"></div>
-            <div class="progress-container">
-              <div class="progress-message">{{ progressMsg || '准备中...' }}</div>
-              <div class="progress-bar-bg">
-                <div class="progress-bar-fill" :style="{ width: progressPct + '%' }"></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="status-text">{{ statusText }}{{ softwareRendering ? ' · 矢量三维预览' : '' }}</div>
-
-          <div class="cross-section-panel" v-if="csPanelVisible">
-            <div class="cs-header">
-              <span class="cs-title">截面详情 #{{ csIdx }}</span>
-              <button class="cs-close" @click="csPanelVisible = false">&times;</button>
-            </div>
-            <canvas ref="csCanvasRef" class="cs-canvas" width="300" height="260"></canvas>
-            <div class="cs-info">{{ csInfoText }}</div>
-          </div>
-        </div>
-        </div>
-      </section>
-
-      <div class="workbench">
-        <!-- 壁厚确认 + 壁厚曲线 -->
-        <section class="confirm-row" v-if="infoReady">
-          <div class="manual-panel">
-            <div class="manual-title-row">
-              <div class="manual-title">壁厚分段确认</div>
-              <button
-                v-if="recommendedSegmentCount"
-                class="rec-reset-btn"
-                type="button"
-                @click="restoreAutoRecommendations"
-              >恢复自动推荐</button>
-            </div>
-            <p class="manual-hint">已按实测壁厚曲线自动推荐并填入分段数、各段壁厚与图纸长度，可按图纸核对修改后确认。单段时 TL1 即为图纸总长；多段时图纸总长为各填写长度之和。</p>
-
-            <div class="manual-row">
-              <div class="manual-label-row">
-                <span class="manual-label">壁厚段数</span>
-                <span v-if="recommendedSegmentCount" class="seg-rec-summary">推荐 {{ recommendedSegmentCount }} 段</span>
-              </div>
-              <div class="seg-choice">
-                <button
-                  v-for="n in [1, 2, 3, 4]"
-                  :key="n"
-                  class="seg-btn"
-                  :class="{ active: manualSegmentCount === n }"
-                  @click="setSegmentCount(n)"
-                >
-                  <span>{{ n }} 段</span>
-                  <span v-if="recommendedSegmentCount === n" class="seg-rec-badge">推荐</span>
-                </button>
-              </div>
+      <!-- ② 滚动工作台 -->
+      <div ref="workspaceScrollRef" class="workspace-scroll">
+        <!-- 3D 视口卡片 -->
+        <section id="sec-viewport" class="viewport-card">
+          <!-- 外置顶部工具栏（不再盖住 3D 模型） -->
+          <div class="viewport-header">
+            <div class="viewport-header-left">
+              <span class="viewport-title">3D 模型预览</span>
+              <span v-if="fileName" class="viewport-file-tag">{{ fileName }}</span>
+              <span v-else-if="selectedFile" class="viewport-file-tag">待测：{{ selectedFile.name }}</span>
             </div>
 
-            <div class="manual-row">
-              <span class="manual-label">各段壁厚 (mm)</span>
-              <div class="thk-inputs with-rec">
-                <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
-                  <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
-                  <input
-                    type="number"
-                    class="thk-input"
-                    :value="t"
-                    step="0.1"
-                    min="0"
-                    @input="updateThickness(i, $event.target.value)"
-                  >
-                  <span class="thk-rec">推荐 {{ recommendationText(`T${i + 1}`) }}</span>
-                </div>
-              </div>
+            <div class="viewport-controls" v-if="infoReady">
+              <label class="toggle"><span>网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
+              <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
+              <label class="toggle"><span>截面 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
+              <label class="opacity-inline">
+                透明度
+                <input type="range" v-model.number="meshOpacity" min="0.05" max="1" step="0.05" @input="updateVisibility">
+              </label>
+              <span class="legend">
+                <span><i class="swatch" style="background:#1478ff"></i>中心线</span>
+                <span v-if="analysisQuality?.end_treatment"><i class="swatch" style="background:#ed901a"></i>{{ analysisQuality.end_treatment.method === 'c1_shape_extrapolation_v1' ? '端部外推' : '线性外推' }}</span>
+                <span><i class="swatch" style="background:#ff2222"></i>截面曲线</span>
+              </span>
             </div>
 
-            <div class="manual-row">
-              <span class="manual-label">图纸长度 (mm)</span>
-              <div class="thk-inputs with-rec">
-                <div class="thk-input-block" v-for="key in drawingLengthKeys" :key="`draw-${key}`">
-                  <span class="thk-tag" :class="{ transition: key.startsWith('TLM') }">{{ key }}</span>
-                  <input
-                    type="number"
-                    class="thk-input"
-                    :value="drawingLengths[key] ?? ''"
-                    step="0.1"
-                    min="0"
-                    :placeholder="drawingLengthPlaceholder(key)"
-                    @input="updateDrawingLength(key, $event.target.value)"
-                  >
-                  <span class="thk-rec">推荐 {{ recommendationText(key) }}</span>
-                </div>
-              </div>
-              <div class="drawing-total">
-                <template v-if="manualSegmentCount === 1">TL1 即为图纸总长，必须填写。</template>
-                <template v-else>图纸总长：{{ fmtLen(drawingLengthTotal) }} mm（各填写长度之和）</template>
-              </div>
-            </div>
-
-            <div class="manual-row">
-              <button class="action-btn primary" :disabled="lengthBusy" @click="handleConfirmWallLength()">
-                {{ lengthBusy ? '校验中...' : '确认壁厚并校验长度' }}
+            <div class="viewport-header-actions">
+              <button v-if="infoReady" type="button" class="vp-tool-btn" @click="resetCameraView">重置视角</button>
+              <button type="button" class="vp-tool-btn" @click="viewportExpanded = !viewportExpanded">
+                {{ viewportExpanded ? '标准高度' : '放大视口' }}
               </button>
             </div>
-            <p v-if="lengthHint" class="manual-hint">{{ lengthHint }}</p>
-            <div v-if="needsTrimSide" class="side-choice">
-              <p class="manual-hint">两端截面尺寸接近，请确认截短/补长方向：</p>
-              <button class="seg-btn" @click="handleConfirmWallLength('start')">起点端</button>
-              <button class="seg-btn" @click="handleConfirmWallLength('end')">终点端</button>
-            </div>
           </div>
 
-          <div class="chart-stack">
-            <div class="chart-box">
-              <div class="chart-title">壁厚 (mm)</div>
-              <div class="chart-canvas-wrap">
-                <canvas v-if="sectionsFull.length" ref="thicknessChartRef"></canvas>
-                <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
-              </div>
-            </div>
-            <div class="chart-box">
-              <div class="chart-title-row">
-                <div>
-                  <div class="chart-title">截面周长 (mm)</div>
-                  <div class="chart-subtitle">{{ perimeterChartSubtitle }}</div>
+          <div class="viewport-wrap" :class="{ expanded: viewportExpanded }">
+            <div class="viewport" ref="viewportRef">
+              <!-- 分析前引导 / 就绪快捷开始蒙层（绝不销毁 viewportRef） -->
+              <div v-if="!infoReady && !analyzing" class="viewport-guide-overlay">
+                <div class="guide-card">
+                  <template v-if="selectedFile">
+                    <div class="guide-badge ready">模型已就绪</div>
+                    <div class="guide-title">{{ selectedFile.name }}</div>
+                    <div class="guide-meta">
+                      {{ (selectedFile.size / 1024 / 1024).toFixed(2) }} MB · 算法 {{ algorithm }}
+                      <template v-if="algorithm === 'C'">（{{ profileReference === 'shorter' ? '自动较短' : profileReference === 'upper' ? '上型线 +Y' : '下型线 -Y' }}）</template>
+                    </div>
+                    <div class="guide-actions">
+                      <button type="button" class="guide-start-btn" @click="handleAnalyze">
+                        开始测量
+                      </button>
+                      <button type="button" class="guide-secondary-btn" @click="fileInputRef?.click()">
+                        更换文件
+                      </button>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div class="guide-badge">3D 测量工作台</div>
+                    <div class="guide-title">上传管件模型或加载历史记录</div>
+                    <div class="guide-meta">
+                      在左侧拖拽或选择 <code>.stp</code> / <code>.step</code> / <code>.stl</code> 文件后点击「开始测量」，完成后将自动生成 3D 中心线、壁厚曲线与质检工作台。
+                    </div>
+                  </template>
                 </div>
               </div>
-              <div class="chart-canvas-wrap">
-                <canvas
-                  v-if="sectionsFull.length"
-                  ref="perimeterChartRef"
-                  class="perimeter-chart-canvas"
-                ></canvas>
-                <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
+
+              <div class="loading-overlay" v-if="analyzing">
+                <div class="spinner"></div>
+                <div class="progress-container">
+                  <div class="progress-message">{{ progressMsg || '准备中...' }}</div>
+                  <div class="progress-bar-bg">
+                    <div class="progress-bar-fill" :style="{ width: progressPct + '%' }"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="status-text">
+                {{ statusText }}{{ softwareRendering ? ' · 矢量三维预览' : '' }}
+                <span v-if="infoReady" class="status-hint"> · 滚轮翻页，Ctrl+滚轮缩放</span>
+              </div>
+
+              <div class="cross-section-panel" v-if="csPanelVisible">
+                <div class="cs-header">
+                  <span class="cs-title">截面详情 #{{ csIdx }}</span>
+                  <button type="button" class="cs-close" @click="csPanelVisible = false">&times;</button>
+                </div>
+                <canvas ref="csCanvasRef" class="cs-canvas" width="300" height="260"></canvas>
+                <div class="cs-info tabular-nums">{{ csInfoText }}</div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- 长度校验：位于形线平滑之前 -->
-        <section class="length-row" v-if="infoReady">
-          <div class="length-panel">
-            <div class="manual-title">长度校验</div>
-            <div v-if="lengthValidation" class="length-metrics">
-              <div>图纸总长：{{ fmtLen(lengthValidation.drawing_length) }} mm</div>
-              <div>STP读取管件长度：{{ fmtLen(lengthValidation.stp_length) }} mm</div>
-              <div>长度差异（STP − 图纸）：{{ fmtSigned(lengthValidation.difference) }} mm</div>
-              <div>校验状态：{{ lengthStatusLabel }}</div>
-              <div v-if="smallEndLabel">小径端：{{ smallEndLabel }}</div>
+        <!-- 分析前：4 步工作流概览 -->
+        <section v-if="!infoReady" class="workflow-preview">
+          <div class="workflow-preview-title">测量完成后将依次开启以下校验环节</div>
+          <div class="workflow-grid">
+            <div class="workflow-item">
+              <div class="wf-num">1</div>
+              <div class="wf-name">壁厚分段与曲线</div>
+              <div class="wf-desc">自动识别 1~4 段壁厚并绘制壁厚 / 周长变化曲线，核对图纸分段长度。</div>
             </div>
-            <p v-else class="manual-hint">确认壁厚分段后，将按图纸总长与 STP 轴向长度进行校验。</p>
-            <div v-if="lengthReady && lengthNeedsCorrection" class="split-correction">
-              <p class="manual-hint">
-                轴向坐标 s 从当前形线起点 0 起算，与关键截面预计/实际位置同一参考端。
-                只填小径端修正量；大径端由长度守恒自动计算。正数=该端补长，负数=该端截短。
-                留空则保持默认：全部差异由小径端承担。
+            <div class="workflow-item">
+              <div class="wf-num">2</div>
+              <div class="wf-name">长度校验与端部分配</div>
+              <div class="wf-desc">对比 STP 轴向长度与图纸总长，按大小径端分配截短或补长修正量。</div>
+            </div>
+            <div class="workflow-item">
+              <div class="wf-num">3</div>
+              <div class="wf-name">关键截面校验</div>
+              <div class="wf-desc">按图纸截面长×宽定位实际匹配截面与轴向位置偏差。</div>
+            </div>
+            <div class="workflow-item">
+              <div class="wf-num">4</div>
+              <div class="wf-name">形线质检与入库</div>
+              <div class="wf-desc">确认直管段、比对人工测量形线后，设置研磨余量并保存到数据库。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分析后：连续可折叠校验卡片流 -->
+        <div v-if="infoReady" class="workbench">
+          <!-- 卡片 1：壁厚分段确认 + 双曲线 -->
+          <section id="sec-wall" class="wf-card">
+            <div class="wf-card-head">
+              <div class="wf-card-title-row">
+                <span class="wf-card-title">壁厚分段确认与实测曲线</span>
+                <el-tag size="small" :type="lengthReady ? 'success' : 'info'" effect="light">
+                  {{ manualSegmentCount }} 段 · {{ lengthReady ? '已确认' : '待确认' }}
+                </el-tag>
+              </div>
+              <div class="wf-card-actions">
+                <button
+                  v-if="recommendedSegmentCount"
+                  class="rec-reset-btn"
+                  type="button"
+                  @click="restoreAutoRecommendations"
+                >恢复自动推荐</button>
+                <button
+                  type="button"
+                  class="collapse-card-btn"
+                  @click="sectionCollapsed.wall = !sectionCollapsed.wall"
+                >{{ sectionCollapsed.wall ? '展开' : '收起' }}</button>
+              </div>
+            </div>
+
+            <div v-show="!sectionCollapsed.wall" class="wf-card-body">
+              <div class="confirm-row">
+                <div class="manual-panel">
+                  <p class="manual-hint">已按实测壁厚曲线自动推荐并填入分段数、各段壁厚与图纸长度，可按图纸核对修改后确认。单段时 TL1 即为图纸总长；多段时图纸总长为各填写长度之和。</p>
+
+                  <div class="manual-row">
+                    <div class="manual-label-row">
+                      <span class="manual-label">壁厚段数</span>
+                      <span v-if="recommendedSegmentCount" class="seg-rec-summary">推荐 {{ recommendedSegmentCount }} 段</span>
+                    </div>
+                    <div class="seg-choice">
+                      <button
+                        v-for="n in [1, 2, 3, 4]"
+                        :key="n"
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: manualSegmentCount === n }"
+                        @click="setSegmentCount(n)"
+                      >
+                        <span>{{ n }} 段</span>
+                        <span v-if="recommendedSegmentCount === n" class="seg-rec-badge">推荐</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="manual-row">
+                    <span class="manual-label">各段壁厚 (mm)</span>
+                    <div class="thk-inputs with-rec">
+                      <div class="thk-input-block" v-for="(t, i) in manualThicknesses" :key="`thk-${i}`">
+                        <span class="thk-tag" :style="{ background: segColor(i) }">T{{ i + 1 }}</span>
+                        <input
+                          type="number"
+                          class="thk-input tabular-nums"
+                          :value="t"
+                          step="0.1"
+                          min="0"
+                          @input="updateThickness(i, $event.target.value)"
+                        >
+                        <span class="thk-rec">推荐 {{ recommendationText(`T${i + 1}`) }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="manual-row">
+                    <span class="manual-label">图纸长度 (mm)</span>
+                    <div class="thk-inputs with-rec">
+                      <div class="thk-input-block" v-for="key in drawingLengthKeys" :key="`draw-${key}`">
+                        <span class="thk-tag" :class="{ transition: key.startsWith('TLM') }">{{ key }}</span>
+                        <input
+                          type="number"
+                          class="thk-input tabular-nums"
+                          :value="drawingLengths[key] ?? ''"
+                          step="0.1"
+                          min="0"
+                          :placeholder="drawingLengthPlaceholder(key)"
+                          @input="updateDrawingLength(key, $event.target.value)"
+                        >
+                        <span class="thk-rec">推荐 {{ recommendationText(key) }}</span>
+                      </div>
+                    </div>
+                    <div class="drawing-total tabular-nums">
+                      <template v-if="manualSegmentCount === 1">TL1 即为图纸总长，必须填写。</template>
+                      <template v-else>图纸总长：{{ fmtLen(drawingLengthTotal) }} mm（各填写长度之和）</template>
+                    </div>
+                  </div>
+
+                  <div class="manual-row">
+                    <button type="button" class="action-btn primary" :disabled="lengthBusy" @click="handleConfirmWallLength()">
+                      {{ lengthBusy ? '校验中...' : '确认壁厚并校验长度' }}
+                    </button>
+                  </div>
+                  <p v-if="lengthHint" class="manual-hint">{{ lengthHint }}</p>
+                  <div v-if="needsTrimSide" class="side-choice">
+                    <p class="manual-hint">两端截面尺寸接近，请确认截短/补长方向：</p>
+                    <button type="button" class="seg-btn" @click="handleConfirmWallLength('start')">起点端</button>
+                    <button type="button" class="seg-btn" @click="handleConfirmWallLength('end')">终点端</button>
+                  </div>
+                </div>
+
+                <div class="chart-stack">
+                  <div class="chart-box">
+                    <div class="chart-title">壁厚 (mm)</div>
+                    <div class="chart-canvas-wrap">
+                      <canvas v-if="sectionsFull.length" ref="thicknessChartRef"></canvas>
+                      <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
+                    </div>
+                  </div>
+                  <div class="chart-box">
+                    <div class="chart-title-row">
+                      <div>
+                        <div class="chart-title">截面周长 (mm)</div>
+                        <div class="chart-subtitle">{{ perimeterChartSubtitle }}</div>
+                      </div>
+                    </div>
+                    <div class="chart-canvas-wrap">
+                      <canvas
+                        v-if="sectionsFull.length"
+                        ref="perimeterChartRef"
+                        class="perimeter-chart-canvas"
+                      ></canvas>
+                      <div v-else class="chart-empty-text">请上传模型文件并开始分析</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 卡片 2：长度校验 -->
+          <section id="sec-length" class="wf-card">
+            <div class="wf-card-head">
+              <div class="wf-card-title-row">
+                <span class="wf-card-title">长度校验</span>
+                <el-tag size="small" :type="lengthAlertType" effect="light">{{ lengthStatusLabel }}</el-tag>
+              </div>
+              <button
+                type="button"
+                class="collapse-card-btn"
+                @click="sectionCollapsed.length = !sectionCollapsed.length"
+              >{{ sectionCollapsed.length ? '展开' : '收起' }}</button>
+            </div>
+            <div v-show="!sectionCollapsed.length" class="wf-card-body">
+              <div v-if="lengthValidation" class="length-metrics tabular-nums">
+                <div>图纸总长：<strong>{{ fmtLen(lengthValidation.drawing_length) }} mm</strong></div>
+                <div>STP 读取管件长度：<strong>{{ fmtLen(lengthValidation.stp_length) }} mm</strong></div>
+                <div>长度差异（STP − 图纸）：<strong>{{ fmtSigned(lengthValidation.difference) }} mm</strong></div>
+                <div>校验状态：<strong>{{ lengthStatusLabel }}</strong></div>
+                <div v-if="smallEndLabel">小径端：<strong>{{ smallEndLabel }}</strong></div>
+              </div>
+              <p v-else class="manual-hint" style="margin-top:0">确认壁厚分段后，将按图纸总长与 STP 轴向长度进行校验。</p>
+              <div v-if="lengthReady && lengthNeedsCorrection" class="split-correction">
+                <p class="manual-hint" style="margin-top:0;margin-bottom:8px">
+                  轴向坐标 s 从当前形线起点 0 起算，与关键截面预计/实际位置同一参考端。
+                  只填小径端修正量；大径端由长度守恒自动计算。正数=该端补长，负数=该端截短。留空则全部差异由小径端承担。
+                </p>
+                <div class="thk-inputs">
+                  <div class="thk-input-block">
+                    <span class="thk-tag">小径端修正</span>
+                    <input
+                      type="number"
+                      class="thk-input tabular-nums"
+                      v-model.number="smallEndCorrection"
+                      step="0.1"
+                      placeholder="mm"
+                    >
+                  </div>
+                  <div class="thk-input-block">
+                    <span class="thk-tag">大径端修正</span>
+                    <input type="text" class="thk-input tabular-nums" :value="fmtSigned(largeEndCorrection)" disabled>
+                  </div>
+                  <button type="button" class="seg-btn active" :disabled="lengthBusy" @click="handleApplySplitCorrection">
+                    按分配修正形线
+                  </button>
+                </div>
+              </div>
+              <el-alert
+                v-if="lengthAlertText"
+                :title="lengthAlertText"
+                :type="lengthAlertType"
+                :closable="false"
+                style="margin-top: 10px"
+              />
+            </div>
+          </section>
+
+          <!-- 卡片 3：关键截面校验 -->
+          <section id="sec-key" class="wf-card">
+            <div class="wf-card-head">
+              <div class="wf-card-title-row">
+                <span class="wf-card-title">关键截面校验</span>
+                <el-tag size="small" :type="keyRecords.length ? 'success' : 'info'" effect="light">
+                  {{ keyRecords.length ? `已保存 ${keyRecords.length} 条` : '尚未保存记录' }}
+                </el-tag>
+              </div>
+              <button
+                type="button"
+                class="collapse-card-btn"
+                @click="sectionCollapsed.key = !sectionCollapsed.key"
+              >{{ sectionCollapsed.key ? '展开' : '收起' }}</button>
+            </div>
+            <div v-show="!sectionCollapsed.key" class="wf-card-body">
+              <p class="manual-hint" style="margin-top:0;margin-bottom:10px">
+                请先完成长度校验。在当前形线上查找图纸截面（容差 ±1 mm）。
+                预计位置与实际匹配位置使用同一轴向坐标：中心线弧长 s，从形线起点 0 起算。位置偏差 = 实际位置 − 预计位置（保留正负号）。
               </p>
-              <div class="thk-inputs">
+              <div class="thk-inputs" style="margin-bottom: 10px">
                 <div class="thk-input-block">
-                  <span class="thk-tag">小径端修正</span>
-                  <input
-                    type="number"
-                    class="thk-input"
-                    v-model.number="smallEndCorrection"
-                    step="0.1"
-                    placeholder="mm"
-                  >
+                  <span class="thk-tag">截面长度</span>
+                  <input type="number" class="thk-input tabular-nums" v-model.number="keyLength" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
                 </div>
                 <div class="thk-input-block">
-                  <span class="thk-tag">大径端修正</span>
-                  <input type="text" class="thk-input" :value="fmtSigned(largeEndCorrection)" disabled>
+                  <span class="thk-tag">截面宽度</span>
+                  <input type="number" class="thk-input tabular-nums" v-model.number="keyWidth" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
                 </div>
-                <button class="seg-btn active" :disabled="lengthBusy" @click="handleApplySplitCorrection">
-                  按分配修正形线
-                </button>
+                <div class="thk-input-block">
+                  <span class="thk-tag">预计位置</span>
+                  <input type="number" class="thk-input tabular-nums" v-model.number="keyExpectedS" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
+                </div>
+                <button type="button" class="seg-btn active" :disabled="keyBusy || !lengthReady" @click="handleSearchKeySection">查找可能位置</button>
+                <button type="button" class="seg-btn" :disabled="!lengthReady" @click="resetKeyInputs">新增关键截面</button>
               </div>
+              <el-alert
+                v-if="!lengthReady"
+                title="请先完成长度校验，再进行关键截面查找。"
+                type="info"
+                :closable="false"
+                style="margin-bottom: 10px"
+              />
+              <el-alert
+                v-if="qaState?.key_section_stale_message"
+                :title="qaState.key_section_stale_message"
+                type="warning"
+                :closable="false"
+                style="margin-bottom: 10px"
+              />
+              <p v-if="keySearchMessage" class="manual-hint" style="margin-top:0;margin-bottom:8px">{{ keySearchMessage }}</p>
+              <el-table
+                v-if="keyCandidates.length"
+                :data="keyCandidates"
+                border
+                stripe
+                max-height="280"
+                highlight-current-row
+                row-key="range_index"
+                @current-change="onKeyCandidateChange"
+                style="margin-bottom: 10px"
+              >
+                <el-table-column label="轴向范围" min-width="160">
+                  <template #default="{ row }">{{ formatKeyRange(row) }}</template>
+                </el-table-column>
+                <el-table-column label="点数" width="70">
+                  <template #default="{ row }">{{ row.point_count || 1 }}</template>
+                </el-table-column>
+                <el-table-column label="实际长度" min-width="100">
+                  <template #default="{ row }">{{ Number(row.actual_length).toFixed(2) }}</template>
+                </el-table-column>
+                <el-table-column label="实际宽度" min-width="100">
+                  <template #default="{ row }">{{ Number(row.actual_width).toFixed(2) }}</template>
+                </el-table-column>
+                <el-table-column label="长度偏差" min-width="100">
+                  <template #default="{ row }">{{ Number(row.length_delta).toFixed(3) }}</template>
+                </el-table-column>
+                <el-table-column label="宽度偏差" min-width="100">
+                  <template #default="{ row }">{{ fmtSigned(row.width_delta) }}</template>
+                </el-table-column>
+                <el-table-column v-if="hasKeyExpected" label="预计位置" min-width="110">
+                  <template #default="{ row }">{{ fmtLen(row.expected_s_mm ?? keyExpectedS) }}</template>
+                </el-table-column>
+                <el-table-column label="实际位置" min-width="110">
+                  <template #default="{ row }">{{ fmtLen(row.s_mm) }}</template>
+                </el-table-column>
+                <el-table-column v-if="hasKeyExpected" label="位置偏差" min-width="110">
+                  <template #default="{ row }">{{ fmtSigned(row.position_delta) }}</template>
+                </el-table-column>
+              </el-table>
+              <p v-if="keyCandidates.length > 1" class="manual-hint" style="margin-top:0;margin-bottom:8px">点选一行只保存该段；不点选则保存全部段。</p>
+              <button
+                v-if="keyCandidates.length"
+                type="button"
+                class="action-btn primary"
+                style="max-width:220px"
+                :disabled="keyBusy"
+                @click="handleSaveKeySection"
+              >保存校验记录</button>
+
+              <div class="sub-card-title">已保存关键截面校验记录</div>
+              <el-empty v-if="!keyRecords.length" description="尚未保存记录" :image-size="48" />
+              <el-table v-else :data="keyRecords" border stripe max-height="280">
+                <el-table-column label="截面" width="70">
+                  <template #default="{ row }">#{{ row.id }}</template>
+                </el-table-column>
+                <el-table-column label="长×宽" min-width="140">
+                  <template #default="{ row }">
+                    {{ Number(row.target_length).toFixed(2) }} × {{ Number(row.target_width).toFixed(2) }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="预计位置" min-width="110">
+                  <template #default="{ row }">{{ row.expected_s_mm == null ? '—' : fmtLen(row.expected_s_mm) + ' mm' }}</template>
+                </el-table-column>
+                <el-table-column label="实际位置" min-width="110">
+                  <template #default="{ row }">{{ fmtLen(row.s_mm) }} mm</template>
+                </el-table-column>
+                <el-table-column label="位置偏差" min-width="110">
+                  <template #default="{ row }">
+                    <span :class="{ stale: row.stale }">{{ row.position_delta == null ? '—' : fmtSigned(row.position_delta) + ' mm' }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="" width="70" align="right">
+                  <template #default="{ row }">
+                    <button type="button" class="db-row-btn danger" @click="handleDeleteKeySection(row.id)">✕</button>
+                  </template>
+                </el-table-column>
+              </el-table>
             </div>
-            <el-alert
-              v-if="lengthAlertText"
-              :title="lengthAlertText"
-              :type="lengthAlertType"
-              :closable="false"
-              style="margin-top: 10px"
-            />
-          </div>
-        </section>
+          </section>
 
-        <section class="key-row" v-if="infoReady">
-          <div class="key-panel">
-            <div class="manual-title">关键截面校验</div>
-            <p class="manual-hint">
-              请先完成长度校验。在当前形线上查找图纸截面（容差 ±1 mm）。
-              预计位置与实际匹配位置使用同一轴向坐标：中心线弧长 s，从形线起点 0 起算。
-              位置偏差 = 实际位置 − 预计位置（保留正负号）。
-            </p>
-            <div class="thk-inputs" style="margin-bottom: 10px">
-              <div class="thk-input-block">
-                <span class="thk-tag">截面长度</span>
-                <input type="number" class="thk-input" v-model.number="keyLength" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
+          <!-- 卡片 4：形线质量检查 -->
+          <section id="sec-qa" class="wf-card">
+            <div class="wf-card-head">
+              <div class="wf-card-title-row">
+                <span class="wf-card-title">形线质量检查</span>
+                <el-tag size="small" :type="qaStepStatus.tagType" effect="light">{{ qaStepStatus.label }}</el-tag>
               </div>
-              <div class="thk-input-block">
-                <span class="thk-tag">截面宽度</span>
-                <input type="number" class="thk-input" v-model.number="keyWidth" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
-              </div>
-              <div class="thk-input-block">
-                <span class="thk-tag">预计位置</span>
-                <input type="number" class="thk-input" v-model.number="keyExpectedS" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
-              </div>
-              <button class="seg-btn active" :disabled="keyBusy || !lengthReady" @click="handleSearchKeySection">查找可能位置</button>
-              <button class="seg-btn" :disabled="!lengthReady" @click="resetKeyInputs">新增关键截面</button>
+              <button
+                type="button"
+                class="collapse-card-btn"
+                @click="sectionCollapsed.qa = !sectionCollapsed.qa"
+              >{{ sectionCollapsed.qa ? '展开' : '收起' }}</button>
             </div>
-            <el-alert
-              v-if="!lengthReady"
-              title="请先完成长度校验，再进行关键截面查找。"
-              type="info"
-              :closable="false"
-              style="margin-bottom: 10px"
-            />
-            <el-alert
-              v-if="qaState?.key_section_stale_message"
-              :title="qaState.key_section_stale_message"
-              type="warning"
-              :closable="false"
-              style="margin-bottom: 10px"
-            />
-            <p v-if="keySearchMessage" class="manual-hint">{{ keySearchMessage }}</p>
-            <el-table
-              v-if="keyCandidates.length"
-              :data="keyCandidates"
-              border
-              stripe
-              max-height="280"
-              highlight-current-row
-              row-key="range_index"
-              @current-change="onKeyCandidateChange"
-              style="margin-bottom: 10px"
-            >
-              <el-table-column label="轴向范围" min-width="160">
-                <template #default="{ row }">{{ formatKeyRange(row) }}</template>
-              </el-table-column>
-              <el-table-column label="点数" width="70">
-                <template #default="{ row }">{{ row.point_count || 1 }}</template>
-              </el-table-column>
-              <el-table-column label="实际长度" min-width="100">
-                <template #default="{ row }">{{ Number(row.actual_length).toFixed(2) }}</template>
-              </el-table-column>
-              <el-table-column label="实际宽度" min-width="100">
-                <template #default="{ row }">{{ Number(row.actual_width).toFixed(2) }}</template>
-              </el-table-column>
-              <el-table-column label="长度偏差" min-width="100">
-                <template #default="{ row }">{{ Number(row.length_delta).toFixed(3) }}</template>
-              </el-table-column>
-              <el-table-column label="宽度偏差" min-width="100">
-                <template #default="{ row }">{{ fmtSigned(row.width_delta) }}</template>
-              </el-table-column>
-              <el-table-column v-if="hasKeyExpected" label="预计位置" min-width="110">
-                <template #default="{ row }">{{ fmtLen(row.expected_s_mm ?? keyExpectedS) }}</template>
-              </el-table-column>
-              <el-table-column label="实际位置" min-width="110">
-                <template #default="{ row }">{{ fmtLen(row.s_mm) }}</template>
-              </el-table-column>
-              <el-table-column v-if="hasKeyExpected" label="位置偏差" min-width="110">
-                <template #default="{ row }">{{ fmtSigned(row.position_delta) }}</template>
-              </el-table-column>
-            </el-table>
-            <p v-if="keyCandidates.length > 1" class="manual-hint">点选一行只保存该段；不点选则保存全部段。</p>
-            <button
-              v-if="keyCandidates.length"
-              class="action-btn primary"
-              :disabled="keyBusy"
-              @click="handleSaveKeySection"
-            >保存校验记录</button>
-
-            <div class="manual-title" style="margin-top: 16px">已保存关键截面校验记录</div>
-            <el-empty v-if="!keyRecords.length" description="尚未保存记录" :image-size="48" />
-            <el-table v-else :data="keyRecords" border stripe max-height="280">
-              <el-table-column label="截面" width="70">
-                <template #default="{ row }">#{{ row.id }}</template>
-              </el-table-column>
-              <el-table-column label="长×宽" min-width="140">
-                <template #default="{ row }">
-                  {{ Number(row.target_length).toFixed(2) }} × {{ Number(row.target_width).toFixed(2) }}
-                </template>
-              </el-table-column>
-              <el-table-column label="预计位置" min-width="110">
-                <template #default="{ row }">{{ row.expected_s_mm == null ? '—' : fmtLen(row.expected_s_mm) + ' mm' }}</template>
-              </el-table-column>
-              <el-table-column label="实际位置" min-width="110">
-                <template #default="{ row }">{{ fmtLen(row.s_mm) }} mm</template>
-              </el-table-column>
-              <el-table-column label="位置偏差" min-width="110">
-                <template #default="{ row }">
-                  <span :class="{ stale: row.stale }">{{ row.position_delta == null ? '—' : fmtSigned(row.position_delta) + ' mm' }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column label="" width="70" align="right">
-                <template #default="{ row }">
-                  <button class="db-row-btn danger" @click="handleDeleteKeySection(row.id)">✕</button>
-                </template>
-              </el-table-column>
-            </el-table>
-          </div>
-        </section>
-
-        <!-- 形线质量检查：位于长度校验与关键截面校验之后 -->
-        <section class="qa-row">
-          <PpQaPanel
-            v-if="sessionId && infoReady"
-            ref="qaPanelRef"
-            class="qa-in-main"
-            :session-id="sessionId"
-            @update="onQaUpdate"
-            @display="onQaDisplay"
-          />
-          <div class="qa-placeholder" v-else>
-            <div class="manual-title">形线质量检查</div>
-            <p class="manual-hint">完成长度校验与关键截面校验后，在此确认直管段、选择采用的形线，并上传人工测量数据。</p>
-          </div>
-        </section>
+            <div v-show="!sectionCollapsed.qa" class="wf-card-body qa-body">
+              <PpQaPanel
+                v-if="sessionId && infoReady"
+                ref="qaPanelRef"
+                class="qa-in-main"
+                :session-id="sessionId"
+                @update="onQaUpdate"
+                @display="onQaDisplay"
+              />
+            </div>
+          </section>
+        </div>
       </div>
 
+      <!-- ③ 永久吸底保存栏 -->
       <div class="save-bar" v-if="infoReady">
         <div class="grind-allowance">
           <span class="grind-label">加研磨余量</span>
@@ -605,7 +938,7 @@
           </template>
           <span v-else class="save-bar-hint">确认壁厚分段与形线来源后保存</span>
         </div>
-        <button class="action-btn primary" @click="handleSaveToDb">保存到数据库</button>
+        <button type="button" class="action-btn primary save-submit-btn" @click="handleSaveToDb">保存到数据库</button>
       </div>
     </main>
   </div>
@@ -616,6 +949,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ppApi } from '../../api/pp'
+import GpuPluginBar from '../../components/GpuPluginBar.vue'
 import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
 import PpQaPanel from '../../components/PpQaPanel.vue'
 import * as THREE from 'three'
@@ -624,6 +958,14 @@ import { SVGRenderer } from 'three/examples/jsm/renderers/SVGRenderer.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import { Chart, registerables } from 'chart.js'
 Chart.register(...registerables)
+
+// ── UI Layout State ──
+const leftPanelCollapsed = ref(false)
+const leftPanelTab = ref('config')
+const advancedOpen = ref(false)
+const viewportExpanded = ref(false)
+const workspaceScrollRef = ref(null)
+const sectionCollapsed = ref({ wall: false, length: false, key: false, qa: false })
 
 // ── State ──
 const route = useRoute()
@@ -788,6 +1130,41 @@ const straightFillStats = computed(() => {
 // 切面总数（种子 + 3 轮校正 + 精测 + 过渡段加密），看速度时比站数直观
 const cutCount = computed(() => Object.values(analysisQuality.value?.cuts || {})
   .reduce((sum, v) => sum + (Number(v) || 0), 0))
+
+// 本次实际执行引擎（analysis_quality.backend → 中文）
+const BACKEND_LABELS = {
+  local_ocp: '本地 OCP (CPU)',
+  local_ocp_fixed_x: '本地 OCP (CPU)',
+  local_ocp_profile_c: '本地 OCP (CPU)',
+  ocp: '本地 OCP (CPU)',
+  local_gpu_exact: '本地 GPU',
+  local_gpu_custom_planes: '本地 GPU',
+  local_gpu_profile_c: '本地 GPU',
+  gpu_service: '云端 GPU',
+  custom_plane_batch: '云端 GPU',
+  custom_plane_batch_profile_c: '云端 GPU',
+}
+const analysisBackendLabel = computed(() => {
+  const raw = analysisQuality.value?.backend
+  if (!raw) return ''
+  return BACKEND_LABELS[String(raw)] || String(raw)
+})
+const analysisBackendTagType = computed(() => {
+  const raw = String(analysisQuality.value?.backend || '')
+  if (raw.startsWith('local_gpu')) return 'success'
+  if (raw === 'gpu_service' || raw.startsWith('custom_plane_batch')) return 'primary'
+  return 'info'
+})
+const analysisFallbackReason = computed(() => {
+  const reason = analysisQuality.value?.gpu_fallback_reason
+  return typeof reason === 'string' && reason.trim() ? reason.trim() : ''
+})
+// 回退原因已在引擎标签处高亮展示，warnings 中不重复罗列
+const analysisWarnings = computed(() => {
+  const warnings = analysisQuality.value?.warnings
+  if (!Array.isArray(warnings)) return []
+  return warnings.filter((message) => message && message !== analysisFallbackReason.value)
+})
 
 function sectionSourceLabel(sec) {
   if (sec.measurement_status === 'extrapolated') return '外推'
@@ -1416,6 +1793,51 @@ async function handleDeleteKeySection(recordId) {
   }
 }
 
+const qaStepStatus = computed(() => {
+  if (!infoReady.value) return { label: '待解锁', tagType: 'info', tone: '' }
+  const s = qaState.value?.status
+  if (s === 'QA_PASS') return { label: '已通过', tagType: 'success', tone: 'done' }
+  if (s === 'QA_STRAIGHT_SEGMENTS_PENDING_CONFIRMATION') return { label: '待确认直管段', tagType: 'warning', tone: 'active' }
+  if (s === 'QA_LOCAL_ANOMALY' || s === 'QA_MANUAL_REQUIRED' || s === 'QA_RECHECK_FAILED') {
+    return { label: '需复核/处理', tagType: 'warning', tone: 'active' }
+  }
+  return { label: '待检查', tagType: 'info', tone: 'active' }
+})
+
+function scrollToSection(id) {
+  const container = workspaceScrollRef.value
+  const el = document.getElementById(id)
+  if (!container || !el) return
+  if (id === 'sec-wall') sectionCollapsed.value.wall = false
+  if (id === 'sec-length') sectionCollapsed.value.length = false
+  if (id === 'sec-key') sectionCollapsed.value.key = false
+  if (id === 'sec-qa') sectionCollapsed.value.qa = false
+  nextTick(() => {
+    const top = el.offsetTop - 12
+    container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+  })
+}
+
+function resetCameraView() {
+  const targetObj = meshObj || centerObj || sectionsObj
+  if (!targetObj || !camera || !controls) return
+  const box = new THREE.Box3().setFromObject(targetObj)
+  if (box.isEmpty()) return
+  const center = new THREE.Vector3()
+  const size = new THREE.Vector3()
+  box.getCenter(center)
+  box.getSize(size)
+  const radius = Math.max(size.length() * 0.5, 10)
+  const maxDim = radius * 3
+  camera.position.set(center.x + maxDim * 0.5, center.y - maxDim * 1.25, center.z + maxDim * 0.45)
+  camera.near = Math.max(0.1, maxDim / 200)
+  camera.far = maxDim * 20
+  camera.updateProjectionMatrix()
+  controls.target.copy(center)
+  controls.update()
+  renderSoftware()
+}
+
 // ── Three.js Init ──
 function initScene() {
   if (!viewportRef.value) return
@@ -1557,6 +1979,7 @@ function resetWorkspace() {
   progressMsg.value = ''
   selectedDbId.value = null
   dbListExpanded.value = false
+  leftPanelTab.value = 'config'
   if (fileInputRef.value) fileInputRef.value.value = ''
   try { perimChart?.destroy?.(); perimChart = null } catch (_) {}
   try { thickChart?.destroy?.(); thickChart = null } catch (_) {}
@@ -2806,12 +3229,14 @@ watch(loadMode, (mode) => {
 // using the analyzed median thickness.
 watch(infoReady, (ready) => {
   if (ready) {
+    leftPanelTab.value = 'results'
     const n = manualSegmentCount.value || recommendedSegmentCount.value || 1
     if (manualThicknesses.value.length !== n) {
       fillFromRecommendations(n)
     }
     nextTick(() => updateManualOverlay())
   } else {
+    leftPanelTab.value = 'config'
     manualSegmentCount.value = 1
     manualThicknesses.value = []
   }
@@ -2838,6 +3263,9 @@ watch(
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   overflow: hidden;
 }
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
 .model-upload-app :deep(input),
 .model-upload-app :deep(textarea),
 .model-upload-app :deep(select),
@@ -2855,91 +3283,385 @@ watch(
   -webkit-text-fill-color: #909399;
 }
 
-/* ═══════════ SIDEBAR ═══════════ */
-.sidebar {
-  width: 300px;
+/* ═══════════ LEFT CONTROL PANEL ═══════════ */
+.upload-panel {
+  width: 328px;
+  height: 100%;
+  min-height: 0;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border-right: 1px solid #e4e7ed;
+  transition: width 0.2s ease;
+  overflow: hidden;
+}
+.upload-panel.collapsed {
+  width: 44px;
+}
+
+.panel-rail {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 6px;
+  gap: 14px;
+}
+.panel-rail-label {
+  writing-mode: vertical-rl;
+  font-size: 12px;
+  font-weight: 600;
+  color: #606266;
+  letter-spacing: 2px;
+  cursor: pointer;
+  user-select: none;
+}
+.panel-rail-label:hover {
+  color: #409eff;
+}
+
+.panel-head {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px;
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid #ebeef5;
   background: #ffffff;
-  border-right: 1px solid #e4e7ed;
-  overflow-y: auto;
 }
-.sidebar::-webkit-scrollbar { width: 6px; }
-.sidebar::-webkit-scrollbar-thumb { background: #c0c4cc; border-radius: 3px; }
-.sidebar::-webkit-scrollbar-track { background: transparent; }
+.panel-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-title-wrap h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #303133;
+  line-height: 1.3;
+}
+.panel-title-wrap .subtitle {
+  font-size: 11px;
+  color: #909399;
+  margin-top: 2px;
+}
+.panel-icon-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #fff;
+  color: #606266;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.panel-icon-btn:hover {
+  color: #409eff;
+  border-color: #b3d8ff;
+  background: #ecf5ff;
+}
 
-.sidebar-header h1 { margin: 0; font-size: 17px; font-weight: 700; color: #303133; }
-.sidebar-header .subtitle { font-size: 11px; color: #909399; margin-top: 2px; }
-.dev-qa-slot { margin-top: 4px; }
+.panel-tab-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+}
+.panel-tab-btn {
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #606266;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.panel-tab-btn.active {
+  background: #fff;
+  color: #409eff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.load-mode-group {
+  width: 100%;
+  display: flex;
+}
+.load-mode-group :deep(.el-radio-button) {
+  flex: 1;
+}
+.load-mode-group :deep(.el-radio-button__inner) {
+  width: 100%;
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.panel-body::-webkit-scrollbar { width: 6px; }
+.panel-body::-webkit-scrollbar-thumb { background: #c0c4cc; border-radius: 3px; }
+.panel-body::-webkit-scrollbar-track { background: transparent; }
+
+.panel-footer {
+  flex-shrink: 0;
+  padding: 12px 14px;
+  border-top: 1px solid #ebeef5;
+  background: #ffffff;
+  box-shadow: 0 -2px 8px rgba(15, 23, 42, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.footer-tip {
+  font-size: 11px;
+  color: #909399;
+  text-align: center;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-qa-slot { margin-top: 2px; }
 .dev-qa-slot :deep(.dev-qa-card) { margin-bottom: 0; }
 
-.group { display: grid; gap: 8px; }
+/* Upload box */
+.upload-box {
+  border: 2px dashed #d3dce6;
+  border-radius: 8px;
+  padding: 16px 12px;
+  text-align: center;
+  cursor: pointer;
+  background: #fafcff;
+  transition: all 0.2s;
+}
+.upload-box:hover, .upload-box.dragover {
+  border-color: #409eff;
+  background: #f0f7ff;
+}
+.upload-box.has-file {
+  border-style: solid;
+  border-color: #91caff;
+  background: #f0f7ff;
+}
+.upload-icon {
+  font-size: 24px;
+  color: #409eff;
+  line-height: 1;
+  display: flex;
+  justify-content: center;
+}
+.upload-label {
+  margin-top: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+  word-break: break-all;
+}
+.upload-label.is-file {
+  color: #096dd9;
+}
+.upload-hint {
+  font-size: 11px;
+  color: #909399;
+  margin-top: 3px;
+}
+
+/* Algorithm selector */
+.cfg-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cfg-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #606266;
+}
+.algo-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.algo-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 4px;
+  border: 1px solid #dcdfe6;
+  border-radius: 7px;
+  background: #fff;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.algo-card:hover {
+  border-color: #91caff;
+  background: #f5f9ff;
+}
+.algo-card.active {
+  border-color: #409eff;
+  background: #ecf5ff;
+  box-shadow: 0 0 0 1px rgba(64, 158, 255, 0.2);
+}
+.algo-code {
+  font-size: 12px;
+  font-weight: 700;
+  color: #303133;
+}
+.algo-card.active .algo-code {
+  color: #096dd9;
+}
+.algo-name {
+  font-size: 11px;
+  color: #606266;
+  white-space: nowrap;
+}
+.algo-card.active .algo-name {
+  color: #409eff;
+}
+.cfg-desc {
+  font-size: 11px;
+  color: #909399;
+  line-height: 1.5;
+}
+
+.seg-inline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.seg-mini-btn {
+  height: 28px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  background: #fff;
+  color: #606266;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.seg-mini-btn:hover {
+  background: #f5f7fa;
+}
+.seg-mini-btn.active {
+  border-color: #409eff;
+  background: #409eff;
+  color: #fff;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #606266;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.check-row input {
+  accent-color: #409eff;
+}
+
+/* Advanced settings accordion */
+.adv-panel {
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fafbfc;
+  overflow: hidden;
+}
+.adv-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.adv-head:hover {
+  background: #f0f4f8;
+}
+.adv-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #303133;
+}
+.adv-summary {
+  margin-left: auto;
+  font-size: 11px;
+  color: #909399;
+}
+.adv-arrow {
+  font-size: 12px;
+  color: #909399;
+  transition: transform 0.2s;
+}
+.adv-arrow.open {
+  transform: rotate(90deg);
+}
+.adv-body {
+  padding: 0 10px 10px;
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid #ebeef5;
+  padding-top: 8px;
+}
+
 .label-group { display: grid; gap: 4px; font-size: 12px; color: #606266; }
 .label-group input[type="number"],
 .label-group input[type="range"] {
   width: 100%;
-  padding: 4px 6px;
+  padding: 5px 8px;
   border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  background: #f5f7fa;
+  border-radius: 5px;
+  background: #fff;
   color: #000;
   -webkit-text-fill-color: #000;
   font-size: 12px;
 }
-.label-group input[type="range"] {
-  -webkit-appearance: none;
-  height: 5px;
-  border-radius: 3px;
-  background: #dcdfe6;
-  border: none;
-  padding: 0;
-}
-.label-group input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #409eff;
-  cursor: pointer;
-}
-
 .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
-.load-mode-group { width: 100%; }
-.algo-select { margin-top: 4px; }
-
-/* Upload box */
-.upload-box {
-  border: 2px dashed #dcdfe6;
-  border-radius: 8px;
-  padding: 14px;
-  text-align: center;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.upload-box:hover, .upload-box.dragover { border-color: #409eff; background: rgba(64,158,255,0.05); }
-.upload-icon { font-size: 22px; color: #409eff; }
-.upload-label { margin-top: 4px; font-size: 12px; color: #303133; }
-.upload-hint { font-size: 10px; color: #909399; margin-top: 2px; }
+.engine-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
+.engine-fallback { white-space: normal; height: auto; line-height: 1.5; }
+.quality-alert { flex-shrink: 0; }
+.quality-note { font-size: 12px; line-height: 1.5; margin-top: 2px; }
 
 /* 直线段预测量（实验） */
 .straight-panel {
   border: 1px solid #e4e7ed;
   border-radius: 6px;
-  padding: 6px 8px;
-  background: #fafbfc;
+  padding: 8px;
+  background: #fff;
 }
 .straight-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #606266; cursor: pointer; }
-.straight-body { display: grid; gap: 6px; margin-top: 6px; }
+.straight-body { display: grid; gap: 6px; margin-top: 8px; }
 .straight-body select {
   width: 100%;
-  padding: 4px 6px;
+  padding: 5px 6px;
   border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  background: #f5f7fa;
+  border-radius: 5px;
+  background: #fff;
   color: #000;
   -webkit-text-fill-color: #000;
   font-size: 12px;
@@ -2947,23 +3669,25 @@ watch(
 
 .analyze-btn {
   width: 100%;
-  min-height: 34px;
+  height: 40px;
   border: 1px solid #409eff;
-  border-radius: 6px;
+  border-radius: 8px;
   background: #409eff;
   color: #fff;
   font: inherit;
   font-weight: 600;
-  font-size: 13px;
+  font-size: 14px;
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background 0.15s, box-shadow 0.15s;
 }
-.analyze-btn:hover:not(:disabled) { background: #337ecc; }
-.analyze-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.analyze-btn:hover:not(:disabled) {
+  background: #337ecc;
+  box-shadow: 0 2px 8px rgba(64, 158, 255, 0.3);
+}
+.analyze-btn:disabled { opacity: 0.48; cursor: not-allowed; }
 
 /* DB list */
 .db-panel {
-  margin-top: 8px;
   padding: 10px;
   border: 1px solid #e4e7ed;
   border-radius: 8px;
@@ -2974,33 +3698,29 @@ watch(
 .db-toolbar { display: flex; gap: 6px; align-items: center; }
 .db-search-input {
   flex: 1;
+  min-width: 0;
   padding: 6px 8px;
   border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  background: #f5f7fa;
+  border-radius: 5px;
+  background: #fff;
   color: #303133;
   font-size: 12px;
 }
 .db-sort-select {
-  padding: 6px 6px;
+  padding: 6px;
   border: 1px solid #dcdfe6;
-  border-radius: 4px;
+  border-radius: 5px;
   background: #fff;
   color: #303133;
   font-size: 12px;
 }
 .db-list-head {
-  margin-top: 6px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
-.db-list-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #606266;
-}
+.db-list-title { font-size: 12px; font-weight: 700; color: #606266; }
 .db-list-toggle {
   height: 24px;
   padding: 0 8px;
@@ -3014,14 +3734,13 @@ watch(
 }
 .db-list-toggle:hover { background: #f5f7fa; }
 .db-list {
-  margin-top: 4px;
-  max-height: 158px;
+  max-height: 280px;
   overflow-y: auto;
   border: 1px solid #e4e7ed;
   border-radius: 6px;
   background: #fff;
 }
-.db-list.expanded { max-height: 390px; }
+.db-list.expanded { max-height: 520px; }
 .db-row {
   display: flex;
   align-items: center;
@@ -3034,23 +3753,12 @@ watch(
 }
 .db-row:last-child { border-bottom: none; }
 .db-row:hover { background: rgba(64, 158, 255, 0.06); }
+.db-row.selected { background: #ecf5ff; }
 .db-row.loading { background: rgba(64, 158, 255, 0.12); opacity: 0.75; }
-.db-row-main {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.db-row-name {
-  color: #303133;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.db-row-main { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.db-row-name { color: #303133; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-row-tag {
-  flex: none;
+  align-self: flex-start;
   padding: 0 6px;
   border-radius: 8px;
   background: #ecf5ff;
@@ -3058,15 +3766,8 @@ watch(
   color: #409eff;
   font-size: 11px;
   line-height: 16px;
-  margin-left: 6px;
 }
-.db-row-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  color: #909399;
-  font-size: 11px;
-}
+.db-row-meta { display: flex; flex-wrap: wrap; gap: 6px; color: #909399; font-size: 11px; }
 .db-row-time { color: #c0c4cc; font-size: 11px; }
 .db-row-actions { display: flex; gap: 4px; }
 .db-row-btn {
@@ -3084,47 +3785,26 @@ watch(
 .db-row-btn:hover { background: #f5f7fa; color: #1478ff; border-color: #1478ff; }
 .db-row-btn.danger:hover { color: #f56c6c; border-color: #f56c6c; }
 
-/* Toggle */
-.toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 8px;
-  border: 1px solid #e4e7ed;
-  border-radius: 6px;
-  background: #fafafa;
-  font-size: 12px;
-  cursor: pointer;
-}
-.toggle:hover { background: #f0f2f5; }
-.toggle input { width: 16px; height: 16px; margin: 0; accent-color: #409eff; }
-
-.legend { display: grid; gap: 6px; font-size: 12px; color: #606266; }
-.legend span { display: flex; align-items: center; gap: 6px; }
-.swatch { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
-
-/* Metrics */
+/* Metrics & section table in left panel */
 .metrics { display: grid; gap: 8px; font-size: 12px; color: #606266; }
 .stats-card {
-  background: rgba(64,158,255,0.06);
-  border: 1px solid rgba(64,158,255,0.15);
-  border-radius: 6px;
+  background: #f5f9ff;
+  border: 1px solid #d9ecff;
+  border-radius: 8px;
   padding: 8px 10px;
 }
-.stats-card h3 { font-size: 11px; color: #409eff; font-weight: 600; margin: 0 0 6px 0; }
-.metric-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid #f0f2f5; }
-.metric-label { color: #909399; }
-.metric-value { color: #303133; font-weight: 600; }
+.stats-card h3 { font-size: 12px; color: #096dd9; font-weight: 700; margin: 0 0 6px 0; }
+.metric-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid #eef2f7; }
+.metric-row:last-child { border-bottom: none; }
+.metric-label { color: #8c8c8c; }
+.metric-value { color: #303133; font-weight: 600; text-align: right; }
 
-/* Table */
 .table-section {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
   display: grid;
   gap: 6px;
-  margin-top: 4px;
   padding: 8px;
   border: 1px solid #e4e7ed;
   border-radius: 8px;
@@ -3162,70 +3842,469 @@ watch(
 .data-table th,
 .data-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .data-table th:nth-child(1),
-.data-table td:nth-child(1) {
-  width: 18%;
-  text-align: center;
-  overflow: visible;
-  text-overflow: clip;
-}
+.data-table td:nth-child(1) { width: 16%; text-align: center; overflow: visible; text-overflow: clip; }
 .data-table th:nth-child(2),
-.data-table td:nth-child(2) { width: 29%; }
-.data-table th:nth-child(2) {
-  white-space: normal;
-  line-height: 1.15;
-  overflow: visible;
-  text-overflow: clip;
-}
+.data-table td:nth-child(2) { width: 25%; }
+.data-table th:nth-child(2) { white-space: normal; line-height: 1.15; overflow: visible; text-overflow: clip; }
 .data-table th:nth-child(3),
-.data-table td:nth-child(3) { width: 29%; }
+.data-table td:nth-child(3) { width: 24%; }
 .data-table th:nth-child(4),
-.data-table td:nth-child(4) { width: 24%; }
+.data-table td:nth-child(4) { width: 17%; }
+.data-table th:nth-child(5),
+.data-table td:nth-child(5) { width: 18%; }
 .data-table tbody tr { border-bottom: 1px solid #f0f2f5; cursor: pointer; }
-.data-table tbody tr:hover { background: rgba(64,158,255,0.05); }
-.data-table tbody tr.hovered { background: rgba(230,162,60,0.12); }
-.table-hint { font-size: 10px; color: #909399; text-align: center; padding: 2px 0; }
+.data-table tbody tr:hover { background: rgba(64,158,255,0.06); }
+.data-table tbody tr.hovered { background: rgba(230,162,60,0.14); }
+.data-table tbody tr.selected { background: rgba(64,158,255,0.14); font-weight: 600; }
+.table-hint { font-size: 11px; color: #909399; text-align: center; padding: 2px 0; }
 
-/* Bottom actions */
-.bottom-actions { display: grid; gap: 6px; margin-top: 8px; }
 .action-btn {
   width: 100%;
-  min-height: 32px;
+  min-height: 36px;
   border: 1px solid #dcdfe6;
-  border-radius: 6px;
+  border-radius: 7px;
   background: #ffffff;
   color: #606266;
   font: inherit;
   font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.action-btn:hover { background: #f5f7fa; border-color: #c0c4cc; }
+.action-btn.primary { background: #409eff; border-color: #409eff; color: #fff; }
+.action-btn.primary:hover:not(:disabled) { background: #337ecc; }
+.action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* ═══════════ RIGHT WORKSPACE ═══════════ */
+.workspace-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #f5f7fa;
+}
+
+/* Top 4-step anchor navigation */
+.step-nav {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #e4e7ed;
+  overflow-x: auto;
+}
+.step-nav-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: #f8fafc;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+.step-nav-item:hover:not(:disabled) {
+  background: #ecf5ff;
+  border-color: #b3d8ff;
+}
+.step-nav-item:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.step-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #e4e7ed;
+  color: #606266;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-dot.active {
+  background: #409eff;
+  color: #fff;
+}
+.step-dot.done {
+  background: #67c23a;
+  color: #fff;
+}
+.step-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #303133;
+}
+.step-sep {
+  color: #c0c4cc;
+  font-size: 14px;
+  user-select: none;
+}
+
+.workspace-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overscroll-behavior: contain;
+}
+.workspace-scroll::-webkit-scrollbar { width: 8px; }
+.workspace-scroll::-webkit-scrollbar-thumb { background: #c0c4cc; border-radius: 4px; }
+
+/* 3D Viewport Card */
+.viewport-card {
+  background: #fff;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+.viewport-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  background: #ffffff;
+  border-bottom: 1px solid #ebeef5;
+}
+.viewport-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.viewport-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #303133;
+  white-space: nowrap;
+}
+.viewport-file-tag {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f0f5ff;
+  border: 1px solid #d6e4ff;
+  color: #096dd9;
+  font-size: 11px;
+  font-weight: 600;
+}
+.viewport-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.viewport-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vp-tool-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  background: #fff;
+  color: #606266;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vp-tool-btn:hover {
+  color: #409eff;
+  border-color: #b3d8ff;
+  background: #ecf5ff;
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #fafafa;
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
 }
-.action-btn:hover { background: #f0f2f5; border-color: #c0c4cc; }
-.action-btn.primary { background: #409eff; border-color: #409eff; color: #fff; }
-.action-btn.primary:hover { background: #337ecc; }
+.toggle:hover { background: #f0f2f5; }
+.toggle input { width: 14px; height: 14px; margin: 0; accent-color: #409eff; }
+.opacity-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #606266;
+  white-space: nowrap;
+}
+.opacity-inline input[type="range"] { width: 88px; accent-color: #409eff; }
+.legend { display: inline-flex; align-items: center; gap: 10px; font-size: 12px; color: #606266; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
+
+.viewport-wrap {
+  position: relative;
+  height: clamp(270px, 39vh, 360px);
+  display: flex;
+  flex-direction: column;
+  background: #f0f2f5;
+  transition: height 0.2s ease;
+}
+.viewport-wrap.expanded {
+  height: clamp(380px, 58vh, 540px);
+}
+.viewport {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+.viewport canvas { display: block; }
+
+/* Pre-analysis viewport guide overlay */
+.viewport-guide-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(245, 247, 250, 0.56);
+  backdrop-filter: blur(2px);
+}
+.guide-card {
+  max-width: 460px;
+  width: 100%;
+  padding: 20px 24px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #dce3ee;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.guide-badge {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #f0f5ff;
+  color: #409eff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.guide-badge.ready {
+  background: #f0f9eb;
+  color: #67c23a;
+}
+.guide-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #303133;
+  word-break: break-all;
+}
+.guide-meta {
+  font-size: 13px;
+  color: #606266;
+  line-height: 1.6;
+}
+.guide-meta code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f5f7fa;
+  color: #303133;
+  font-size: 12px;
+}
+.guide-actions {
+  margin-top: 6px;
+  display: flex;
+  gap: 10px;
+}
+.guide-start-btn {
+  height: 38px;
+  padding: 0 24px;
+  border: none;
+  border-radius: 8px;
+  background: #409eff;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(64, 158, 255, 0.28);
+}
+.guide-start-btn:hover { background: #337ecc; }
+.guide-secondary-btn {
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid #dcdfe6;
+  border-radius: 8px;
+  background: #fff;
+  color: #606266;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.guide-secondary-btn:hover { background: #f5f7fa; }
+
+/* Pre-analysis workflow preview */
+.workflow-preview {
+  background: #ffffff;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.workflow-preview-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #303133;
+  margin-bottom: 12px;
+}
+.workflow-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.workflow-item {
+  padding: 12px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+  background: #fafcff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wf-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ecf5ff;
+  color: #409eff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.wf-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: #303133;
+}
+.wf-desc {
+  font-size: 12px;
+  color: #606266;
+  line-height: 1.5;
+}
+
+/* Workbench cards */
+.workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wf-card {
+  background: #ffffff;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+.wf-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid #ebeef5;
+  background: #fafcff;
+}
+.wf-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wf-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #303133;
+}
+.wf-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.collapse-card-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  background: #fff;
+  color: #606266;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.collapse-card-btn:hover {
+  color: #409eff;
+  border-color: #b3d8ff;
+}
+.wf-card-body {
+  padding: 16px 18px 18px;
+}
+.wf-card-body.qa-body {
+  padding: 0;
+}
+
+.confirm-row {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.12fr);
+  gap: 16px;
+  align-items: start;
+}
 
 /* ═══════════ 壁厚分段确认 ═══════════ */
 .manual-panel {
   min-width: 0;
-  padding: 18px 20px 20px;
-  border: 1px solid #dce3ee;
-  border-radius: 10px;
-  background: #fff;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
-}
-.manual-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 14px;
 }
 .manual-title {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
   color: #303133;
-  letter-spacing: 0.2px;
+}
+.sub-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #303133;
+  margin: 16px 0 8px;
 }
 .rec-reset-btn {
   padding: 4px 10px;
@@ -3244,7 +4323,7 @@ watch(
   color: #fff;
 }
 .manual-hint {
-  margin: -8px 0 0;
+  margin: 0;
   font-size: 13px;
   color: #606266;
   line-height: 1.5;
@@ -3273,8 +4352,8 @@ watch(
 .seg-choice { display: flex; gap: 8px; }
 .seg-btn {
   flex: 1;
-  height: 40px;
-  font-size: 14px;
+  height: 38px;
+  font-size: 13px;
   border: 1px solid #dcdfe6;
   border-radius: 8px;
   background: #fff;
@@ -3285,8 +4364,10 @@ watch(
   align-items: center;
   justify-content: center;
   gap: 5px;
+  padding: 0 12px;
 }
-.seg-btn:hover { background: #f0f2f5; }
+.seg-btn:hover:not(:disabled) { background: #f0f2f5; }
+.seg-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .seg-btn.active {
   background: #409eff;
   border-color: #409eff;
@@ -3308,11 +4389,11 @@ watch(
 
 .thk-inputs {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
   gap: 10px;
 }
 .thk-inputs.with-rec {
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
 }
 .thk-input-block {
   display: flex;
@@ -3328,23 +4409,26 @@ watch(
   align-items: center;
   justify-content: center;
   min-width: 36px;
-  height: 32px;
+  height: 30px;
+  padding: 0 6px;
   border-radius: 6px;
   color: #000;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
 }
+.thk-tag.transition { background: #dcdfe6; color: #000; }
 .thk-input {
   flex: 1;
   min-width: 0;
-  height: 36px;
+  height: 34px;
   border: none;
   outline: none;
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 600;
   text-align: right;
-  padding-right: 6px;
+  padding-right: 4px;
   background: transparent;
   color: #000;
   -webkit-text-fill-color: #000;
@@ -3357,234 +4441,55 @@ watch(
   color: #909399;
   white-space: nowrap;
 }
-
-.boundary-inputs {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 8px;
-}
-.boundary-input-block {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: #f8fafc;
-  border: 1px solid #dcdfe6;
-  border-radius: 8px;
-  padding: 6px 10px;
-}
-.bd-label { font-size: 13px; color: #303133; font-weight: 700; min-width: 52px; }
-.bd-label.transition { color: #909399; font-weight: 600; }
-.bd-input {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  border: none;
-  outline: none;
-  font-size: 16px;
-  font-weight: 600;
-  text-align: right;
-  background: transparent;
-  color: #303133;
-}
 .drawing-total {
-  margin-top: 8px;
+  margin-top: 2px;
   font-size: 13px;
   color: #606266;
 }
-/* ═══════════ MAIN AREA ═══════════ */
-.main-area {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.main-area::-webkit-scrollbar { width: 8px; }
-.main-area::-webkit-scrollbar-thumb { background: #c0c4cc; border-radius: 4px; }
-.viewport-panel {
-  flex: none;
-  padding: 12px 16px 0;
-  background: #f5f7fa;
-}
-.viewport-wrap {
-  position: relative;
-  height: min(320px, 38vh);
-  min-height: 220px;
-  display: flex;
-  flex-direction: column;
-  background: #f5f7fa;
-  border: 1px solid #e4e7ed;
-  border-radius: 10px;
-  overflow: hidden;
-}
-.viewport-toolbar {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
-  z-index: 8;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid #e4e7ed;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
-  pointer-events: auto;
-}
-.viewport-toolbar-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #303133;
-  margin-right: 4px;
-}
-.viewport-toolbar .toggle {
-  padding: 4px 10px;
-  justify-content: flex-start;
-  white-space: nowrap;
-  background: #fff;
-}
-.opacity-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: #606266;
-  white-space: nowrap;
-}
-.opacity-inline input[type="range"] {
-  width: 110px;
-  accent-color: #409eff;
-}
-.viewport-toolbar .legend {
-  display: flex;
-  flex-direction: row;
-  gap: 12px;
-  margin-left: 4px;
-}
-.viewport-scroll-hint {
-  margin-left: auto;
-  font-size: 11px;
-  color: #909399;
-  white-space: nowrap;
-}
-.viewport {
-  flex: 1;
-  position: relative;
-  min-height: 0;
-  overflow: hidden;
-}
-.viewport canvas { display: block; }
 
-.workbench {
-  flex: none;
-  min-width: 0;
-  overflow: visible;
-  padding: 14px 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  background: #f5f7fa;
+.length-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 16px;
+  font-size: 14px;
+  color: #303133;
+  line-height: 1.6;
 }
-.confirm-row {
+.split-correction { margin-top: 12px; padding-top: 12px; border-top: 1px dashed #e4e7ed; }
+.side-choice { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+.qa-in-main { min-width: 0; width: 100%; }
+.qa-in-main :deep(.qa-card) {
+  margin-bottom: 0;
+  height: auto;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.qa-in-main :deep(.el-card__header) { display: none; }
+.qa-in-main :deep(.el-card__body) { padding: 16px 18px 18px; }
+.qa-in-main :deep(.el-button) { min-height: 34px; padding: 7px 14px; font-size: 13px; }
+
+/* Charts */
+.chart-stack {
   width: 100%;
   min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 560px;
-  gap: 14px;
-  align-items: start;
-}
-.chart-stack {
-  width: 560px;
   display: flex;
   flex-direction: column;
   gap: 0;
 }
-.qa-placeholder {
-  min-width: 0;
-  padding: 18px 20px;
-  border: 1px dashed #dcdfe6;
-  border-radius: 10px;
-  background: #fff;
-}
-.qa-row {
-  width: 100%;
-  min-width: 0;
-}
-.length-row, .key-row {
-  width: 100%;
-  min-width: 0;
-}
-.length-panel, .key-panel {
-  padding: 16px 18px;
-  border: 1px solid #dce3ee;
-  border-radius: 10px;
-  background: #fff;
-}
-.length-metrics {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px 16px;
-  font-size: 14px;
-  color: #303133;
-  line-height: 1.7;
-}
-.split-correction { margin-top: 10px; }
-.side-choice { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-.key-record-list { display: grid; gap: 6px; }
-.key-record {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 8px 10px;
-  border: 1px solid #e4e7ed;
-  border-radius: 6px;
-  background: #f8fafc;
-  font-size: 13px;
-}
-.key-record.stale { border-color: #e6a23c; background: #fdf6ec; }
-.key-record em { color: #e6a23c; font-style: normal; margin-left: 6px; }
-.thk-tag.transition { background: #dcdfe6; color: #000; }
-.qa-in-main {
-  min-width: 0;
-  width: 100%;
-}
-.qa-in-main :deep(.qa-card) {
-  margin-bottom: 0;
-  height: auto;
-  border: 1px solid #dce3ee;
-  border-radius: 10px;
-}
-.qa-in-main :deep(.el-card__header) {
-  padding: 14px 20px;
-  font-size: 16px;
-  font-weight: 700;
-}
-.qa-in-main :deep(.el-card__body) {
-  padding: 16px 20px 20px;
-}
-.qa-in-main :deep(.el-button) {
-  min-height: 36px;
-  padding: 8px 16px;
-  font-size: 14px;
-}
-
 .chart-box {
   position: relative;
   box-sizing: border-box;
-  width: 560px;
-  height: 280px;
+  width: 100%;
+  height: 270px;
   flex: none;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   background: #fff;
   border-radius: 8px;
-  padding: 8px;
+  padding: 10px;
   border: 1px solid #e4e7ed;
 }
 .chart-stack .chart-box + .chart-box {
@@ -3621,24 +4526,7 @@ watch(
   margin-top: 2px;
   font-size: 11px;
   color: #909399;
-  line-height: 1.2;
-}
-.chart-tool-btn {
-  flex-shrink: 0;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid #dcdfe6;
-  border-radius: 5px;
-  background: #fff;
-  color: #606266;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.chart-tool-btn:hover {
-  color: #409eff;
-  border-color: #409eff;
-  background: rgba(64, 158, 255, 0.06);
+  line-height: 1.25;
 }
 .perimeter-chart-canvas { cursor: crosshair; }
 .chart-empty-text {
@@ -3651,15 +4539,17 @@ watch(
   color: #c0c4cc;
 }
 
+/* Sticky bottom save bar */
 .save-bar {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 10px 16px;
-  background: #fff;
+  padding: 10px 18px;
+  background: #ffffff;
   border-top: 1px solid #e4e7ed;
+  box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.05);
 }
 .grind-allowance {
   display: flex;
@@ -3668,22 +4558,14 @@ watch(
   min-width: 0;
   flex-wrap: wrap;
 }
-.grind-label,
-.grind-unit {
-  font-size: 13px;
-  color: #303133;
-}
-.grind-allowance :deep(.el-input-number) {
-  width: 110px;
-}
-.save-bar-hint {
-  font-size: 13px;
-  color: #909399;
-}
-.save-bar .action-btn {
+.grind-label, .grind-unit { font-size: 13px; color: #303133; }
+.grind-allowance :deep(.el-input-number) { width: 110px; }
+.save-bar-hint { font-size: 13px; color: #909399; }
+.save-submit-btn {
   width: auto;
   min-width: 160px;
-  min-height: 40px;
+  min-height: 38px;
+  padding: 0 20px;
   font-size: 14px;
 }
 
@@ -3711,15 +4593,16 @@ watch(
   position: absolute;
   left: 12px;
   bottom: 10px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  background: rgba(255,255,255,0.9);
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(255,255,255,0.92);
   border: 1px solid #e4e7ed;
   color: #606266;
   font-size: 12px;
   pointer-events: none;
   z-index: 5;
 }
+.status-hint { color: #909399; }
 
 /* Cross-section panel */
 .cross-section-panel {
@@ -3741,14 +4624,23 @@ watch(
 .cs-canvas { width: 100%; height: 220px; background: #fafafa; border-radius: 4px; border: 1px solid #e4e7ed; }
 .cs-info { margin-top: 6px; font-size: 11px; color: #606266; line-height: 1.5; }
 
-@media (max-width: 1280px) {
+.stale { color: #e6a23c; font-weight: 600; }
+
+@media (max-width: 1160px) {
   .confirm-row { grid-template-columns: minmax(0, 1fr); }
-  .chart-stack, .chart-box { width: min(560px, 100%); }
-  .viewport-toolbar { right: 12px; }
+  .workflow-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 760px) {
+@media (max-width: 820px) {
   .model-upload-app { flex-direction: column; }
-  .sidebar { width: 100%; max-height: 44vh; flex-shrink: 0; border-right: none; border-bottom: 1px solid #e4e7ed; }
-  .viewport-wrap { height: 280px; }
+  .upload-panel {
+    width: 100%;
+    height: auto;
+    max-height: 48vh;
+    border-right: none;
+    border-bottom: 1px solid #e4e7ed;
+  }
+  .upload-panel.collapsed { width: 100%; height: 42px; }
+  .workflow-grid { grid-template-columns: minmax(0, 1fr); }
+  .viewport-wrap { height: 260px; }
 }
 </style>

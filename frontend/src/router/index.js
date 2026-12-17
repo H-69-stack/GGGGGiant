@@ -29,138 +29,160 @@ const routes = [
       {
         path: '',
         name: 'Dashboard',
-        component: () => import('../views/Dashboard.vue')
+        component: () => import('../views/Dashboard.vue'),
+        meta: { title: '工作台' }
       },
       // Account
       {
         path: 'account',
         name: 'Account',
-        component: () => import('../views/Account.vue')
+        component: () => import('../views/Account.vue'),
+        meta: { title: '个人信息' }
       },
       // Upload / 上传分析
       {
         path: 'upload/introduction',
         name: 'UploadIntroduction',
-        component: () => import('../views/upload/Introduction.vue')
+        component: () => import('../views/upload/Introduction.vue'),
+        meta: { group: '上传分析', title: '模块介绍' }
       },
       {
         path: 'upload/model',
         name: 'ModelUpload',
-        component: () => import('../views/upload/ModelUpload.vue')
+        component: () => import('../views/upload/ModelUpload.vue'),
+        meta: { group: '上传分析', title: '模型文件上传' }
       },
       {
         path: 'upload/batch',
         name: 'BatchUpload',
-        component: () => import('../views/upload/BatchUpload.vue')
+        component: () => import('../views/upload/BatchUpload.vue'),
+        meta: { group: '上传分析', title: '批量排队测量' }
       },
       // Process Planning / 工艺优化
       {
         path: 'pp/introduction',
         name: 'PPIntroduction',
-        component: () => import('../views/pp/Introduction.vue')
+        component: () => import('../views/pp/Introduction.vue'),
+        meta: { group: '工艺优化', title: '模块介绍' }
       },
       {
         path: 'pp/optimization',
         name: 'ProcessOptimization',
-        component: () => import('../views/pp/Optimization.vue')
+        component: () => import('../views/pp/Optimization.vue'),
+        meta: { group: '工艺优化', title: '工艺参数优化' }
       },
       // Normal
       {
         path: 'normal/introduction',
         name: 'NormalIntroduction',
-        component: () => import('../views/normal/Introduction.vue')
+        component: () => import('../views/normal/Introduction.vue'),
+        meta: { group: '普通抽', title: '模块介绍' }
       },
       {
         path: 'normal/calculate',
         name: 'NormalCalculate',
-        component: () => import('../views/normal/Calculate.vue')
+        component: () => import('../views/normal/Calculate.vue'),
+        meta: { group: '普通抽', title: '普通抽计算' }
       },
       {
         path: 'normal/search',
         name: 'NormalSearch',
-        component: () => import('../views/normal/Search.vue')
+        component: () => import('../views/normal/Search.vue'),
+        meta: { group: '普通抽', title: '查找数据' }
       },
       // TP
       {
         path: 'tp/introduction',
         name: 'TPIntroduction',
-        component: () => import('../views/tp/Introduction.vue')
+        component: () => import('../views/tp/Introduction.vue'),
+        meta: { group: 'TP抽', title: '模块介绍' }
       },
       {
         path: 'tp/calculate',
         name: 'TPCalculate',
-        component: () => import('../views/tp/Calculate.vue')
+        component: () => import('../views/tp/Calculate.vue'),
+        meta: { group: 'TP抽', title: 'TP抽计算' }
       },
       {
         path: 'tp/search',
         name: 'TPSearch',
-        component: () => import('../views/tp/Search.vue')
+        component: () => import('../views/tp/Search.vue'),
+        meta: { group: 'TP抽', title: '查找数据' }
       },
       // Taper
       {
         path: 'taper/introduction',
         name: 'TaperIntroduction',
-        component: () => import('../views/taper/Introduction.vue')
+        component: () => import('../views/taper/Introduction.vue'),
+        meta: { group: 'Taper', title: '模块介绍' }
       },
       {
         path: 'taper/calculate',
         name: 'TaperCalculate',
-        component: () => import('../views/taper/Calculate.vue')
+        component: () => import('../views/taper/Calculate.vue'),
+        meta: { group: 'Taper', title: 'Taper计算' }
       },
       {
         path: 'taper/search',
         name: 'TaperSearch',
-        component: () => import('../views/taper/Search.vue')
+        component: () => import('../views/taper/Search.vue'),
+        meta: { group: 'Taper', title: '查找数据' }
       },
       // RFM
       {
         path: 'rfm/introduction',
         name: 'RFMIntroduction',
-        component: () => import('../views/rfm/Introduction.vue')
+        component: () => import('../views/rfm/Introduction.vue'),
+        meta: { group: '硬模成型', title: '模块介绍' }
       },
       {
         path: 'rfm/load-data',
         name: 'RFMLoadData',
-        component: () => import('../views/rfm/LoadData.vue')
+        component: () => import('../views/rfm/LoadData.vue'),
+        meta: { group: '硬模成型', title: '加载数据' }
       },
       {
         path: 'rfm/belling',
         name: 'RFMBelling',
-        component: () => import('../views/rfm/Belling.vue')
+        component: () => import('../views/rfm/Belling.vue'),
+        meta: { group: '硬模成型', title: '扩口' }
       },
       {
         path: 'rfm/bending',
         name: 'RFMBending',
-        component: () => import('../views/rfm/Bending.vue')
+        component: () => import('../views/rfm/Bending.vue'),
+        meta: { group: '硬模成型', title: '压弯' }
       },
       {
         path: 'rfm/flattening',
         name: 'RFMFlattening',
-        component: () => import('../views/rfm/Flattening.vue')
+        component: () => import('../views/rfm/Flattening.vue'),
+        meta: { group: '硬模成型', title: '压扁' }
       },
       {
         path: 'rfm/shaping',
         name: 'RFMShaping',
-        component: () => import('../views/rfm/Shaping.vue')
+        component: () => import('../views/rfm/Shaping.vue'),
+        meta: { group: '硬模成型', title: '成型' }
       },
       // Admin
       {
         path: 'admin/users',
         name: 'AdminUsers',
         component: () => import('../views/admin/Users.vue'),
-        meta: { requiresAdmin: true }
+        meta: { group: '管理', title: '用户管理', requiresAdmin: true }
       },
       {
         path: 'admin/register',
         name: 'AdminRegister',
         component: () => import('../views/admin/Register.vue'),
-        meta: { requiresAdmin: true }
+        meta: { group: '管理', title: '注册用户', requiresAdmin: true }
       },
       {
         path: 'admin/deployment',
         name: 'AdminDeployment',
         component: () => import('../views/admin/Deployment.vue'),
-        meta: { requiresAdmin: true }
+        meta: { group: '管理', title: '部署设置', requiresAdmin: true }
       },
     ]
   },

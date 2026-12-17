@@ -85,32 +85,7 @@ body {
   margin: 16px 0 12px 0;
 }
 
-/* Sidebar */
-.sidebar {
-  width: 240px;
-  min-height: 100vh;
-  background: var(--bg-white);
-  border-right: 1px solid var(--border-color);
-  box-shadow: var(--shadow-sm);
-  transition: width 0.3s;
-}
-
-.sidebar.collapsed {
-  width: 64px;
-}
-
-.sidebar-logo {
-  height: 64px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--primary-color);
-  border-bottom: 1px solid var(--border-color);
-  white-space: nowrap;
-  overflow: hidden;
-}
+/* Sidebar layout styles live in AppSidebar.vue (scoped) */
 
 /* Header */
 .app-header {
@@ -168,10 +143,6 @@ body {
 
 /* Responsive adjustments */
 @media (max-width: 768px) {
-  .sidebar {
-    position: fixed;
-    z-index: 1000;
-  }
   .main-content {
     padding: 16px;
   }
