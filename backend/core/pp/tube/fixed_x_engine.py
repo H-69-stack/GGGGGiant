@@ -36,12 +36,20 @@ def measure_custom_planes(
     *,
     stations=None,
     use_gpu: Optional[bool] = None,
+    compute_backend: Optional[str] = None,
     progress_callback=None,
     progress_lo: float = 12.0,
     progress_hi: float = 88.0,
     label: str = "自定义平面切面",
 ):
-    """Cut all requested planes on GPU when possible, then retry misses locally."""
+    """Cut all requested planes on the resolved compute backend.
+
+    ``local_gpu`` runs through :class:`LocalGpuSectionSession` with per-station
+    OCP recovery inside the session; ``cloud_gpu`` uses the HTTP plugin and
+    recovers misses locally. Any GPU failure falls back to ``local_ocp`` and
+    records a Chinese reason in ``fallback_reason`` (never crosses from
+    ``local_gpu`` to ``cloud_gpu``).
+    """
     tasks = [(np.asarray(origin, dtype=float), np.asarray(normal, dtype=float)) for origin, normal in planes]
     if stations is not None and len(stations) != len(tasks):
         raise ValueError("stations 数量与 planes 不一致")
@@ -55,11 +63,26 @@ def measure_custom_planes(
     fallback_reason = None
     gpu_sections = None
     used_gpu = False
-    enabled = use_gpu
-    if enabled is None:
-        from . import gpu_tube_enabled
-        enabled = gpu_tube_enabled()
-    if enabled:
+    from . import backend_state
+    backend, _source = backend_state.resolve_compute_backend(compute_backend, use_gpu)
+    if backend == "local_gpu":
+        session = None
+        try:
+            from .local_gpu_engine import LocalGpuError, LocalGpuSectionSession
+            session = LocalGpuSectionSession(shape)
+            session.open()
+            gpu_sections = session.cut_planes(
+                tasks, details=True, coarse=False, recover_invalid=True)
+            used_gpu = True
+            _progress(progress_callback, progress_hi, f"{label}完成")
+        except Exception as exc:  # noqa: BLE001
+            fallback_reason = f"本地 GPU 自定义切面失败（{exc}），已回退本地多进程 OCP"
+            logger.warning(fallback_reason)
+            gpu_sections = None
+        finally:
+            if session is not None:
+                session.close()
+    elif backend == "cloud_gpu":
         plugin = None
         try:
             from . import _import_gpu_plugin
@@ -98,6 +121,9 @@ def measure_custom_planes(
     recovered = []
     if used_gpu:
         for index, ((origin, normal), section) in enumerate(zip(tasks, sections)):
+            if section.get("measurement_source") == "local_ocp_fine_recovery":
+                recovered.append(index)
+                continue
             if section.get("valid", True):
                 continue
             sec = section_shape(shape, origin, normal, details=True, deflection=0.0005)
@@ -239,6 +265,7 @@ def analyze_fixed_x_tube(
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     use_gpu: Optional[bool] = None,
+    compute_backend: Optional[str] = None,
 ) -> dict:
     started = time.monotonic()
     shape = read_shape(file_path)
@@ -260,8 +287,17 @@ def analyze_fixed_x_tube(
     planes = [(np.array([x, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])) for x in xs]
     results, fallback_reason, recovered, used_gpu = measure_custom_planes(
         file_path, shape, planes, stations=(x_max - xs).tolist(), use_gpu=use_gpu,
+        compute_backend=compute_backend,
         progress_callback=progress_callback, label="算法B固定X切面",
     )
+    from . import backend_state
+    resolved_backend, _backend_source = backend_state.resolve_compute_backend(
+        compute_backend, use_gpu)
+    if used_gpu:
+        backend_label = ("local_gpu_custom_planes"
+                         if resolved_backend == "local_gpu" else "custom_plane_batch")
+    else:
+        backend_label = "local_ocp_fixed_x"
     valid_mask = np.array([bool(sec.get("valid", True)) for sec in results], dtype=bool)
     coverage, missing_large, missing_small = validate_fixed_x_coverage(xs, valid_mask)
 
@@ -301,9 +337,22 @@ def analyze_fixed_x_tube(
         "end_missing_mm": [missing_large, missing_small],
         "elapsed_seconds": time.monotonic() - started,
     }
+    if backend_label == "local_gpu_custom_planes":
+        try:
+            from .local_gpu_engine import probe_local_gpu
+            gpu_info = probe_local_gpu()
+            quality_extra["local_gpu"] = {
+                "gpu_name": gpu_info.get("gpu_name") or "",
+                "vram_mb": gpu_info.get("vram_mb"),
+                "compute_cap": gpu_info.get("compute_cap"),
+                "driver_version": gpu_info.get("driver_version"),
+                "recovered_stations": len(recovered),
+            }
+        except Exception:  # noqa: BLE001
+            pass
     payload = _fixed_x_payload(
         rows, bbox, abs(float(prop.Mass())), step_mm=step_mm,
-        coverage=coverage, backend="custom_plane_batch" if used_gpu else "local_ocp_fixed_x",
+        coverage=coverage, backend=backend_label,
         quality_extra=quality_extra,
     )
     payload["sections"] = []

@@ -99,6 +99,7 @@ README_TXT = """GiantTubeApp - 交付说明
 三、目录说明
   python\\            自带 Python 运行时（勿删）
   backend\\           后端与数据库（backend\\database 内是工艺设计与测量数据）
+  backend\\native\\   本地 GPU 引擎 DLL（liuyu_gpu_engine.dll + cudart64_12.dll；无则自动回退 CPU）
   frontend\\dist\\     前端页面
   freecad_addon\\     FreeCAD 插件
   gnt管件\\           6 个原始管件 STEP
@@ -245,6 +246,16 @@ def build(repo: Path, out: Path, python_base: Path, site_packages: Path, make_zi
         (backend_dst / rel).mkdir(parents=True, exist_ok=True)
         for name in files:
             shutil.copy2(Path(root) / name, backend_dst / rel / name)
+
+    # Local-GPU native DLLs live in backend/native and are copied by the walk
+    # above (native is not in BACKEND_EXCLUDES). Log them so a build with or
+    # without the GPU engine is obvious; absence stays valid (CPU-only).
+    native_dir = backend_dst / "native"
+    native_dlls = sorted(p.name for p in native_dir.glob("*.dll")) if native_dir.is_dir() else []
+    if native_dlls:
+        log("backend/native DLLs: " + ", ".join(native_dlls))
+    else:
+        log("backend/native has no .dll (CPU-only package)")
 
     copy_tree(repo / "frontend" / "dist", out / "frontend" / "dist")
     for name in ("freecad_addon", "license", "tools", "docs", "entity_out"):

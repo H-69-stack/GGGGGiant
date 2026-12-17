@@ -25,6 +25,9 @@ export const ppApi = {
   gpuStatus(probe = true) {
     return api.get(`/api/pp/gpu-status?probe=${probe ? '1' : '0'}`)
   },
+  gpuMode(backend, probe = true) {
+    return api.post('/api/pp/gpu-mode', { backend, probe: Boolean(probe) })
+  },
   gpuToggle(enabled, probe = true) {
     return api.post('/api/pp/gpu-toggle', { enabled: Boolean(enabled), probe: Boolean(probe) })
   },

@@ -14,7 +14,14 @@ import numpy as np
 from flask import Blueprint, request, jsonify, send_file
 from werkzeug.utils import secure_filename
 from config import PP_UPLOADS_DIR, PP_TUBE_DB, PP_MESH_CACHE_DIR, PP_TUBE_SAVED_DIR
-from core.pp.tube import analyze_tube, get_gpu_tube_status, set_gpu_tube_enabled
+from core.pp.tube import (
+    analyze_tube,
+    get_compute_backend_status,
+    get_gpu_tube_status,
+    normalize_compute_backend,
+    set_compute_backend,
+    set_gpu_tube_enabled,
+)
 from core.pp.step_analyzer import OCP_AVAILABLE
 from core.pp.if_bended import is_tube_bended, calculate_bend_angle
 from core.pp.formline_conclude import analyze_formline_from_data
@@ -371,7 +378,35 @@ def _resolve_measurement_options(measurement_kwargs):
 @pp_bp.route('/gpu-status', methods=['GET'])
 def pp_gpu_status():
     probe = (request.args.get('probe') or '').strip().lower() in ('1', 'true', 'yes', 'on')
-    return jsonify({'success': True, 'gpu': get_gpu_tube_status(probe=probe)})
+    return jsonify({'success': True, 'gpu': get_compute_backend_status(probe_cloud=probe)})
+
+
+@pp_bp.route('/gpu-mode', methods=['POST'])
+def pp_gpu_mode():
+    """Set active compute backend: local_ocp | local_gpu | cloud_gpu."""
+    data = request.get_json(silent=True) or {}
+    try:
+        backend = normalize_compute_backend(data.get('backend'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 400
+    probe = bool(data.get('probe', True))
+    status = set_compute_backend(backend, probe_cloud=bool(probe and backend == 'cloud_gpu'))
+    labels = {
+        'local_ocp': '已切换为本地 OCP (CPU)',
+        'local_gpu': '已切换为本地 GPU',
+        'cloud_gpu': '已切换为云端 GPU',
+    }
+    message = labels.get(backend, f'已切换计算后端：{backend}')
+    if backend != 'local_ocp':
+        active = status.get('active_backend')
+        if active == 'local_ocp':
+            message = f'已保存偏好「{backend}」，但当前不可用，实际使用本地 OCP (CPU)'
+    return jsonify({
+        'success': True,
+        'gpu': status,
+        'active_backend': status.get('active_backend'),
+        'message': message,
+    })
 
 
 @pp_bp.route('/gpu-toggle', methods=['POST'])
@@ -380,10 +415,12 @@ def pp_gpu_toggle():
     if 'enabled' not in data or not isinstance(data['enabled'], bool):
         return jsonify({'success': False, 'message': 'enabled 必须是布尔值'}), 400
     status = set_gpu_tube_enabled(data['enabled'], probe=bool(data.get('probe', True)))
+    resolved = ('cloud_gpu' if data['enabled'] else 'local_ocp')
     return jsonify({
         'success': True,
         'gpu': status,
-        'message': '已开启 GPU 加速测量' if status['enabled'] else '已关闭 GPU 加速测量（改用本地 OCP）',
+        'active_backend': status.get('active_backend'),
+        'message': f'已切换计算后端：{resolved}',
     })
 
 
@@ -401,6 +438,7 @@ def _analyze_tube_file_to_session_results(
     trim_large_straight: bool,
     profile_reference: str,
     measurement_kwargs: dict,
+    compute_backend=None,
 ):
     """Run analyze_tube + canonical mesh + records + QA + formline assembly."""
     is_stp = file_type == 'stp'
@@ -416,6 +454,7 @@ def _analyze_tube_file_to_session_results(
         canonical_output_path=canonical_path,
         trim_large_straight=trim_large_straight,
         profile_reference=profile_reference,
+        compute_backend=compute_backend,
         **measurement_kwargs,
     )
     stp_elapsed_s = time.perf_counter() - t_stp
@@ -625,6 +664,13 @@ def upload():
         use_gpu_override = False
     else:
         use_gpu_override = None
+    compute_backend = (request.form.get('compute_backend') or '').strip() or None
+    if compute_backend is not None:
+        try:
+            compute_backend = normalize_compute_backend(compute_backend)
+        except ValueError as exc:
+            return jsonify({'success': False, 'message': f'compute_backend 参数无效：{exc}'}), 400
+        use_gpu_override = None
 
     session_id = _next_session_id(file.filename)
     canonical_filename = f"canonical_{secure_filename(session_id) or uuid.uuid4().hex[:8]}{ext}"
@@ -641,6 +687,7 @@ def upload():
             'profile_reference': profile_reference,
             'sparse_step_mm': sparse_step_mm,
             'straight_options': measurement_effective,
+            'compute_backend': compute_backend,
             'original_filename': file.filename,
             'progress': {'pct': 0, 'message': '开始分析...', 'done': False, 'error': None},
             'results': None,
@@ -670,6 +717,7 @@ def upload():
                     trim_large_straight=trim_large_straight,
                     profile_reference=profile_reference,
                     measurement_kwargs=measurement_kwargs,
+                    compute_backend=compute_backend,
                 )
             )
             if err_msg or session_results is None:
@@ -816,6 +864,7 @@ def _run_batch_task(task_id: str) -> None:
         algorithm = task['algorithm']
         sparse_step_mm = task['sparse_step_mm']
         use_gpu_override = task['use_gpu_override']
+        compute_backend = task.get('compute_backend')
         trim_large_straight = task['trim_large_straight']
         profile_reference = task['profile_reference']
 
@@ -840,6 +889,7 @@ def _run_batch_task(task_id: str) -> None:
             trim_large_straight=trim_large_straight,
             profile_reference=profile_reference,
             measurement_kwargs={},
+            compute_backend=compute_backend,
         )
         if err_msg or session_results is None:
             raise RuntimeError(err_msg or '测量失败')
@@ -917,6 +967,13 @@ def batch_measure_submit():
         use_gpu_override = False
     else:
         use_gpu_override = None
+    compute_backend = (request.form.get('compute_backend') or '').strip() or None
+    if compute_backend is not None:
+        try:
+            compute_backend = normalize_compute_backend(compute_backend)
+        except ValueError as exc:
+            return jsonify({'success': False, 'message': f'compute_backend 参数无效：{exc}'}), 400
+        use_gpu_override = None
 
     batch_id = f"batch_{uuid.uuid4().hex[:10]}"
     batch_dir = os.path.join(PP_UPLOADS_DIR, batch_id)
@@ -935,6 +992,12 @@ def batch_measure_submit():
         is_stp = ext in ('.stp', '.step')
         is_stl = ext == '.stl'
         spec = specs_by_idx.get(idx, {})
+        task_compute_backend = spec.get('compute_backend', compute_backend)
+        if task_compute_backend is not None:
+            try:
+                task_compute_backend = normalize_compute_backend(task_compute_backend)
+            except ValueError as exc:
+                return jsonify({'success': False, 'message': f'specs[{idx}].compute_backend 无效：{exc}'}), 400
 
         algs_raw = spec.get('algorithms')
         if not isinstance(algs_raw, list) or not algs_raw:
@@ -995,6 +1058,7 @@ def batch_measure_submit():
                 'trim_large_straight': trim_large_straight,
                 'sparse_step_mm': sparse_step_mm,
                 'use_gpu_override': use_gpu_override,
+                'compute_backend': task_compute_backend,
                 'save_path': save_path,
                 'canonical_path': canonical_path,
                 'status': 'failed' if fail_reason else 'queued',

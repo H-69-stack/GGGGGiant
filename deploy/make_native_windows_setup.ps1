@@ -8,7 +8,9 @@ param(
   [switch]$SkipTools,
   [switch]$SkipFrontend,
   [switch]$SkipVenv,
-  [string]$PythonExe = ""
+  [string]$PythonExe = "",
+  [string]$FreecadDir = "",
+  [switch]$KeepDatabase
 )
 
 $ErrorActionPreference = "Stop"
@@ -208,6 +210,25 @@ if ($pyCount -lt 50) {
   Write-Error "robocopy backend copied only $pyCount .py files (expected 50+). Stage backend is empty — installer would ship with NO backend code. Aborting."
 }
 
+# Local-GPU DLLs (built by deploy\build_local_gpu_engine.ps1): robocopy /E copies
+# backend\native as-is because /XF only filters *.pyc and license files, so
+# backend\native\*.dll survives. List them in the build log; a missing native
+# dir is fine and keeps the CPU-only legacy build unchanged.
+$nativeDir = Join-Path $Stage "backend\native"
+if (Test-Path $nativeDir) {
+  $nativeDlls = @(Get-ChildItem $nativeDir -Filter *.dll -File -ErrorAction SilentlyContinue)
+  if ($nativeDlls.Count -gt 0) {
+    Write-Host "   backend\native DLLs:" -ForegroundColor Cyan
+    foreach ($d in $nativeDlls) {
+      Write-Host "     $($d.Name) ($([math]::Round($d.Length / 1MB, 2)) MB)" -ForegroundColor Cyan
+    }
+  } else {
+    Write-Host "   backend\native exists but contains no .dll (CPU-only build)" -ForegroundColor Yellow
+  }
+} else {
+  Write-Host "   backend\native not present (CPU-only build)" -ForegroundColor Yellow
+}
+
 # 双保险：确保 stage 中不残留任何 license/激活数据（防止本地测试文件被打包）
 Remove-Item "$Stage\backend\static\license.dat" -Force -ErrorAction SilentlyContinue
 Remove-Item "$Stage\backend\static\license.json" -Force -ErrorAction SilentlyContinue
@@ -239,6 +260,53 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $buildInfoPath) | 
 Write-Step "Copying frontend/dist..."
 Copy-Item "$Root\frontend\dist\*" "$Stage\frontend\dist\" -Recurse -Force
 
+# FreeCAD addon (pipe route / 扩口·压扁·压弯)
+if (Test-Path "$Root\freecad_addon") {
+  Write-Step "Copying freecad_addon..."
+  robocopy "$Root\freecad_addon" "$Stage\freecad_addon" /E /XD __pycache__ /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+  if ($LASTEXITCODE -ge 8) { Write-Error "robocopy freecad_addon failed: exit $LASTEXITCODE" }
+} else {
+  Write-Host "   freecad_addon not present (skipped)" -ForegroundColor Yellow
+}
+
+# Sample STEP parts (gnt管件\*.stp). Dev uploads/cache outputs are deliberately
+# not copied: the delivered package starts with only the 7 source parts.
+if (Test-Path "$Root\gnt管件") {
+  Write-Step "Copying gnt sample STEPs..."
+  New-Item -ItemType Directory -Force -Path "$Stage\gnt管件" | Out-Null
+  $gntCount = 0
+  foreach ($ext in @("*.stp", "*.step")) {
+    Get-ChildItem "$Root\gnt管件" -Filter $ext -File -ErrorAction SilentlyContinue | ForEach-Object {
+      Copy-Item $_.FullName "$Stage\gnt管件\" -Force
+      $gntCount++
+    }
+  }
+  Write-Host "   gnt sample STEPs: $gntCount" -ForegroundColor Cyan
+  if ($gntCount -eq 0) { Write-Host "   [WARN] no .stp sample parts found under gnt管件" -ForegroundColor Yellow }
+}
+
+# FreeCAD portable runtime (pipe route for 扩口/压扁/压弯). Kept optional so a
+# CPU-only build still works, but the default search picks D:\Freecad.
+if (-not $FreecadDir) {
+  foreach ($cand in @("$Root\freecad", "$Root\..\freecad", "D:\Freecad")) {
+    if ($cand -and (Test-Path (Join-Path $cand "bin\freecadcmd.exe"))) {
+      $FreecadDir = (Resolve-Path $cand).Path
+      break
+    }
+  }
+}
+if ($FreecadDir -and (Test-Path (Join-Path $FreecadDir "bin\freecadcmd.exe"))) {
+  Write-Step "Copying FreeCAD from $FreecadDir (this takes a few minutes)..."
+  robocopy "$FreecadDir" "$Stage\freecad" /E /XD __pycache__ /NFL /NDL /NJH /NJS /nc /ns /np /MT:8 | Out-Null
+  if ($LASTEXITCODE -ge 8) { Write-Error "robocopy FreeCAD failed: exit $LASTEXITCODE" }
+  if (-not (Test-Path "$Stage\freecad\bin\freecadcmd.exe")) {
+    Write-Error "FreeCAD copy incomplete: missing $Stage\freecad\bin\freecadcmd.exe"
+  }
+  Write-Host "   FreeCAD copied (bin\freecadcmd.exe present)" -ForegroundColor Cyan
+} else {
+  Write-Host "   FreeCAD not found (pipe route unavailable); pass -FreecadDir to include it" -ForegroundColor Yellow
+}
+
 # NOTE: backend/database 已经由前面的 robocopy /E 一并复制到 $Stage\backend\database。
 #       之前这里再 Copy-Item -Recurse 会把源 database\ 复制成 $Stage\backend\database\database\
 #       造成嵌套重复。这一整段删除即可。
@@ -251,6 +319,23 @@ New-Item -ItemType Directory -Force -Path "$Stage\backend\data" | Out-Null
 foreach ($d in $dataDirs) {
   New-Item -ItemType Directory -Force -Path "$Stage\backend\data\$d" | Out-Null
   New-Item -ItemType File -Force -Path "$Stage\backend\data\$d\.keep" | Out-Null
+}
+
+# Customer delivery defaults to a clean data set: dev/test measurements and
+# uploaded copies must not ship. Business DBs (tube_analysis.db / pp_design.db)
+# are recreated empty on first use by the backend (init_database / UserDB).
+if (-not $KeepDatabase) {
+  $dbDir = Join-Path $Stage "backend\database"
+  if (Test-Path $dbDir) {
+    $dbFiles = @(Get-ChildItem $dbDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(db|db-wal|db-shm)$' })
+    foreach ($f in $dbFiles) { Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue }
+    Write-Host "   cleared $($dbFiles.Count) database file(s) for a clean first run" -ForegroundColor Cyan
+  }
+  if (Test-Path "$Stage\entity_out") {
+    Remove-Item "$Stage\entity_out" -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "   removed entity_out from stage (customer starts clean)" -ForegroundColor Cyan
+  }
+  Write-Host "   clean-data mode: shipped backend\database and backend\data contain no dev rows" -ForegroundColor Cyan
 }
 
 Write-Step "Copying launch scripts..."
@@ -308,20 +393,31 @@ Remove-Item "$PythonDir\Scripts\pyinstaller*" -Force -ErrorAction SilentlyContin
 
 if (-not $SkipTools) {
   Write-Step "Building gt-machine-code.exe (default icon)..."
+  # Native tools (pip / PyInstaller) write diagnostics to stderr. Under
+  # $ErrorActionPreference = "Stop" PowerShell 5.1 turns that stderr into a
+  # terminating error, which used to skip this tool even on a clean build.
+  $ErrorActionPreference = "Continue"
   try {
-    & $PythonExe -m pip install pyinstaller -q 2>$null
+    & $PythonExe -m pip install pyinstaller -q 2>&1 | Out-Null
     & $PythonExe -m PyInstaller --noconfirm --onefile --console `
       --name gt-machine-code `
       --distpath "$Root\dist\tools" `
       --workpath "$Root\build\pyi-machine-code" `
       --specpath "$Root\build\pyi-machine-code" `
       --paths "$Root\backend" `
-      "$Root\tools\machine_code\get_machine_code.py"
-    if (Test-Path "$Root\dist\tools\gt-machine-code.exe") {
-      Copy-Item "$Root\dist\tools\gt-machine-code.exe" "$Stage\tools\gt-machine-code.exe"
-    }
+      "$Root\tools\machine_code\get_machine_code.py" 2>&1 | Out-Null
+    $mcExit = $LASTEXITCODE
   } catch {
-    Write-Host "   Skipped gt-machine-code.exe: $_" -ForegroundColor Yellow
+    $mcExit = -1
+    Write-Host "   gt-machine-code build error: $_" -ForegroundColor Yellow
+  } finally {
+    $ErrorActionPreference = "Stop"
+  }
+  if ($mcExit -eq 0 -and (Test-Path "$Root\dist\tools\gt-machine-code.exe")) {
+    Copy-Item "$Root\dist\tools\gt-machine-code.exe" "$Stage\tools\gt-machine-code.exe" -Force
+    Write-Host "   tools\gt-machine-code.exe copied" -ForegroundColor Cyan
+  } else {
+    Write-Host "   Skipped gt-machine-code.exe (exit=$mcExit)" -ForegroundColor Yellow
   }
 }
 
@@ -333,6 +429,10 @@ $readmeLines = @(
   "  2) Browser opens http://127.0.0.1:5890",
   "  3) Send machine code to vendor for license.dat",
   "  4) Admin login admin / Admin@2027 -> Deployment settings -> upload license",
+  "",
+  "Compute backend on the upload page: Local OCP (CPU) / Local GPU / Cloud GPU.",
+  "Local GPU is optional: drop liuyu_gpu_engine.dll + cudart64_12.dll into backend\native and refresh.",
+  "Cloud GPU plugin config: backend\plugins\gpu_tube_plugin\config.json.",
   "",
   "LAN: http://<server-ip>:5890"
 )
@@ -392,6 +492,10 @@ if (Test-Path $Stage) {
   $mLines += "Stage:       $Stage"
   $mLines += "Stage files: $($stageFiles.Count)"
   $mLines += "Stage size:  $([math]::Round(($stageBytes/1MB),1)) MB"
+  $nativeDlls = @(Get-ChildItem (Join-Path $Stage "backend\native") -Filter *.dll -File -ErrorAction SilentlyContinue)
+  if ($nativeDlls.Count -gt 0) {
+    $mLines += "GPU native:  $(($nativeDlls | ForEach-Object { $_.Name }) -join ', ')"
+  }
 }
 $mLines | Set-Content $manifest -Encoding UTF8
 Write-Host "  Manifest: dist\manifest_$AppVersion.txt" -ForegroundColor Green

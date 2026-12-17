@@ -48,7 +48,8 @@ def _arc(points):
 
 
 def _run_sections(pool, shape, tasks, *, details, deflection, progress_callback=None,
-                  progress_lo=0., progress_hi=100., label='截面测量', progress_every=20):
+                  progress_lo=0., progress_hi=100., label='截面测量', progress_every=20,
+                  gpu_session=None):
     """按站位切一批截面：有池走并行，没池走串行，返回与 tasks 同序的截面字典。
 
     并行不改变读数——每个站位是 ``(shape, 平面)`` 的纯函数，结果按索引回填；
@@ -57,6 +58,16 @@ def _run_sections(pool, shape, tasks, *, details, deflection, progress_callback=
     n = len(tasks)
     if not n:
         return []
+    if gpu_session is not None:
+        # 本地 GPU 精确截面：整批一次入卡；精测站位缺失时由会话内单个站位
+        # 回落 OCP 0.0005 mm 补算，粗定位/端部探测保持「无效即停」语义。
+        results = gpu_session.cut_planes(
+            tasks, details=details, coarse=not details,
+            recover_invalid=bool(details),
+        )
+        if progress_callback:
+            _progress(progress_callback, progress_hi, f'{label} {n}/{n}')
+        return results
     if pool is None:
         results = []
         for i, (origin, normal) in enumerate(tasks):
@@ -102,7 +113,8 @@ def _run_sections(pool, shape, tasks, *, details, deflection, progress_callback=
     return results
 
 
-def _probe_ends(pool, shape, spline, lo, hi, start, end, progress_callback=None):
+def _probe_ends(pool, shape, spline, lo, hi, start, end, progress_callback=None,
+                gpu_session=None):
     """端部探测：保留「第一个无效截面就停」的语义，候选一次投机发出。
 
     越界的候选结果本来就会被丢弃，所以并行不改变 start/end 的取值。
@@ -119,7 +131,8 @@ def _probe_ends(pool, shape, spline, lo, hi, start, end, progress_callback=None)
                 cursor += step
             results = _run_sections(pool, shape,
                                     [(spline(x), spline(x, 1)) for x in candidates],
-                                    details=False, deflection=_FINE_DEFLECTION)
+                                    details=False, deflection=_FINE_DEFLECTION,
+                                    gpu_session=gpu_session)
             stopped = False
             for value, sec in zip(candidates, results):
                 if not sec["valid"]:
@@ -666,29 +679,81 @@ def recover_missing_sections(shape, sections, step_mm=1.):
 def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
                      end_treatment=None, straight_probes=None, straight_fill=None,
                      straight_end_mm=None, straight_span_mm=None,
-                     skip_start_end_treatment: bool = False):
+                     skip_start_end_treatment: bool = False,
+                     compute_backend=None):
     """STEP 管件测量：站位之间并行（见 :mod:`section_pool`），其余步骤与历史一致。
 
     ``straight_*`` 为请求级直线段预测量参数（None 表示回落到 GTAPP_STRAIGHT_* 环境变量），
     默认全关时行为与历史完全一致。
+
+    ``compute_backend='local_gpu'``（或运行时状态解析为 local_gpu）时，所有粗定位/
+    法向校正/端部探测/精测/加密截面改走进程内 ``LocalGpuSectionSession``；任一环节
+    失败只回退本地多进程 OCP 并在 ``analysis_quality.gpu_fallback_reason`` 记录中文
+    原因（绝不转云端 GPU）。
     """
+    from .backend_state import resolve_compute_backend
+    from .local_gpu_engine import LocalGpuError, LocalGpuSectionSession, probe_local_gpu
+
+    backend, _source = resolve_compute_backend(compute_backend)
+    fallback_reason = None
+    if backend == "local_gpu":
+        try:
+            shape = read_shape(file_path)
+            session = LocalGpuSectionSession(shape)
+            with session:
+                result = _analyze_brep_tube_impl(
+                    file_path, algorithm=algorithm,
+                    sparse_step_mm=sparse_step_mm,
+                    progress_callback=progress_callback,
+                    end_treatment=end_treatment, pool=None,
+                    straight_probes=straight_probes,
+                    straight_fill=straight_fill,
+                    straight_end_mm=straight_end_mm,
+                    straight_span_mm=straight_span_mm,
+                    skip_start_end_treatment=skip_start_end_treatment,
+                    gpu_session=session, shape=shape,
+                )
+            quality = result.setdefault("analysis_quality", {})
+            quality["backend"] = "local_gpu_exact"
+            info = probe_local_gpu()
+            quality["local_gpu"] = {
+                "gpu_name": info.get("gpu_name") or "",
+                "vram_mb": info.get("vram_mb"),
+                "compute_cap": info.get("compute_cap"),
+                "driver_version": info.get("driver_version"),
+                "recovered_stations": int(getattr(session, "recovered_planes", 0)),
+            }
+            return result
+        except Exception as exc:  # noqa: BLE001 - any GPU failure falls back to local OCP only
+            fallback_reason = f"本地 GPU 截面测量失败（{exc}），已回退本地 OCP"
+            logger.warning(fallback_reason)
     logger.info('[分片] 站内并行进程数：%d（1 表示串行）', measurement_workers())
     with section_pool(file_path) as pool:
-        return _analyze_brep_tube_impl(file_path, algorithm=algorithm,
-                                       sparse_step_mm=sparse_step_mm,
-                                       progress_callback=progress_callback,
-                                       end_treatment=end_treatment, pool=pool,
-                                       straight_probes=straight_probes,
-                                       straight_fill=straight_fill,
-                                       straight_end_mm=straight_end_mm,
-                                       straight_span_mm=straight_span_mm,
-                                       skip_start_end_treatment=skip_start_end_treatment)
+        result = _analyze_brep_tube_impl(file_path, algorithm=algorithm,
+                                         sparse_step_mm=sparse_step_mm,
+                                         progress_callback=progress_callback,
+                                         end_treatment=end_treatment, pool=pool,
+                                         straight_probes=straight_probes,
+                                         straight_fill=straight_fill,
+                                         straight_end_mm=straight_end_mm,
+                                         straight_span_mm=straight_span_mm,
+                                         skip_start_end_treatment=skip_start_end_treatment)
+    quality = result.setdefault("analysis_quality", {})
+    quality.setdefault("backend", "local_ocp")
+    if fallback_reason:
+        quality["gpu_fallback_reason"] = fallback_reason
+        warnings = list(quality.get("warnings") or [])
+        if fallback_reason not in warnings:
+            warnings.append(fallback_reason)
+        quality["warnings"] = warnings
+    return result
 
 
 def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
                             end_treatment=None, pool=None, straight_probes=None, straight_fill=None,
                             straight_end_mm=None, straight_span_mm=None,
-                            skip_start_end_treatment: bool = False):
+                            skip_start_end_treatment: bool = False,
+                            gpu_session=None, shape=None):
     started = time.monotonic()
     timings, cuts = {}, {}
     clock = {'t': started}
@@ -699,7 +764,8 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         clock['t'] = now
 
     _progress(progress_callback, 2, "读取 STP 原生曲面...")
-    shape = read_shape(file_path)
+    if shape is None:
+        shape = read_shape(file_path)
     pts = shape_points(shape)
     origin = pts.mean(axis=0)
     axis = pca_long_axis(pts) if algorithm.upper() == "A" else np.array([1., 0., 0.])
@@ -732,7 +798,8 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         planes = [(origin + t * axis, axis) for t in grid_points]
         result = _run_sections(pool, shape, planes, details=False, deflection=_COARSE_DEFLECTION,
                                progress_callback=progress_callback, progress_lo=5., progress_hi=25.,
-                               label='原生截面定位', progress_every=10)
+                               label='原生截面定位', progress_every=10,
+                               gpu_session=gpu_session)
         return [(i, sec["center"]) for i, sec in enumerate(result) if sec["valid"]], len(planes)
 
     seed, count = _seed_batch(grid)
@@ -767,7 +834,8 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
                                progress_callback=progress_callback,
                                progress_lo=min(25. + rnd * 8., 50.),
                                progress_hi=min(33. + rnd * 8., 58.),
-                               label=f"中心线法向校正 {rnd + 1}/{rounds_total}")
+                               label=f"中心线法向校正 {rnd + 1}/{rounds_total}",
+                               gpu_session=gpu_session)
         round_shifts = []
         round_positions = {}
         for index, ((predicted, _normal), sec) in enumerate(zip(coarse_planes, probes)):
@@ -795,7 +863,7 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
     # First measure complete rings; the final end-treatment stage explicitly
     # restores missing end stations and labels their values as extrapolated.
     start, end = _probe_ends(pool, shape, spline, lo, hi, float(ts[0]), float(ts[-1]),
-                             progress_callback=progress_callback)
+                             progress_callback=progress_callback, gpu_session=gpu_session)
     mark('probe')
 
     dense_t = np.linspace(start, end, max(10, int((end - start) * 4) + 1))
@@ -815,7 +883,8 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         secs = _run_sections(pool, shape, planes, details=True,
                              deflection=_FINE_DEFLECTION,
                              progress_callback=progress_callback,
-                             progress_lo=lo_pct, progress_hi=hi_pct, label=label)
+                             progress_lo=lo_pct, progress_hi=hi_pct, label=label,
+                             gpu_session=gpu_session)
         rows = {}
         for i, (predicted, normal), sec in zip(indices, planes, secs):
             if not sec["valid"]:
@@ -921,7 +990,7 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
                                        deflection=_FINE_DEFLECTION,
                                        progress_callback=progress_callback,
                                        progress_lo=96., progress_hi=98.,
-                                       label='过渡段加密')
+                                       label='过渡段加密', gpu_session=gpu_session)
             for length, (predicted, normal), sec in zip(planned, extra_planes, extra_secs):
                 if not sec["valid"]:
                     rejected.append({"requested_length_mm": float(length), "reason": sec["reason"],

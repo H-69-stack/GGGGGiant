@@ -117,6 +117,7 @@ def analyze_stp_tube(
     straight_end_mm=None,
     straight_span_mm=None,
     skip_start_end_treatment: bool = False,
+    compute_backend: Optional[str] = None,
 ) -> dict:
     # Keep tessellation_tolerance in the public signature for compatibility.
     # It must not change CAD measurement results.
@@ -133,6 +134,7 @@ def analyze_stp_tube(
             straight_end_mm=straight_end_mm,
             straight_span_mm=straight_span_mm,
             skip_start_end_treatment=skip_start_end_treatment,
+            compute_backend=compute_backend,
         )
     except Exception as exc:
         logger.exception("STP 原生截面分析失败: %s", file_path)

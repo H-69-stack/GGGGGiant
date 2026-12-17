@@ -427,6 +427,7 @@ def analyze_profile_tube(
     skip_start_end_treatment: bool = False,
     use_gpu: Optional[bool] = None,
     profile_reference: str = "shorter",
+    compute_backend: Optional[str] = None,
 ) -> dict:
     """独立算法 C 主入口：沿 xOy 交线中选定基准型线（默认较短，可选上/下）的法向截面测得完整管件数据。"""
     started = time.monotonic()
@@ -477,9 +478,19 @@ def analyze_profile_tube(
 
     secs, gpu_fallback_reason, recovered, used_gpu = measure_custom_planes(
         file_path, shape, planes, stations=stations.tolist(), use_gpu=use_gpu,
+        compute_backend=compute_backend,
         progress_callback=progress_callback, progress_lo=12.0, progress_hi=90.0,
         label="算法C截面测量",
     )
+    from . import backend_state
+    resolved_backend, _backend_source = backend_state.resolve_compute_backend(
+        compute_backend, use_gpu)
+    if used_gpu:
+        backend_label = ("local_gpu_profile_c"
+                         if resolved_backend == "local_gpu"
+                         else "custom_plane_batch_profile_c")
+    else:
+        backend_label = "local_ocp_profile_c"
     mark("fine")
 
     sections: list[dict] = []
@@ -633,7 +644,7 @@ def analyze_profile_tube(
     axis_prefix = "shorter" if ref_mode == "shorter" else ref_side
     quality = {
         "engine": "profile_normal_brep_v1",
-        "backend": "custom_plane_batch_profile_c" if used_gpu else "local_ocp_profile_c",
+        "backend": backend_label,
         "center_definition": f"{axis_prefix}_xoy_profile_normal_section_outer_centroid",
         "station_axis_definition": f"{axis_prefix}_xoy_outer_profile_arc_length",
         "post_trim_quality_version": 3,
@@ -674,6 +685,19 @@ def analyze_profile_tube(
         "review_station_count": review_count,
         "elapsed_seconds": time.monotonic() - started,
     }
+    if backend_label == "local_gpu_profile_c":
+        try:
+            from .local_gpu_engine import probe_local_gpu
+            gpu_info = probe_local_gpu()
+            quality["local_gpu"] = {
+                "gpu_name": gpu_info.get("gpu_name") or "",
+                "vram_mb": gpu_info.get("vram_mb"),
+                "compute_cap": gpu_info.get("compute_cap"),
+                "driver_version": gpu_info.get("driver_version"),
+                "recovered_stations": len(recovered),
+            }
+        except Exception:  # noqa: BLE001
+            pass
 
     profile_payload = {
         "upper": {

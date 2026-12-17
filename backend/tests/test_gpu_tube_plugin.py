@@ -15,19 +15,28 @@ from core.pp import tube as tube_mod  # noqa: E402
 def isolated_switch(tmp_path, monkeypatch):
     state_file = tmp_path / "gpu_tube_runtime.json"
     monkeypatch.setenv("GTAPP_GPU_TUBE_STATE_FILE", str(state_file))
+    # 强制“本机无本地 GPU 引擎”，让默认后端断言不受仓库里已编译的
+    # backend/native DLL 影响（有 DLL 时默认合法地选 local_gpu）。
+    monkeypatch.setenv("GTAPP_LOCAL_GPU_DIR", str(tmp_path / "no_native"))
     monkeypatch.delenv("GTAPP_GPU_TUBE", raising=False)
     monkeypatch.delenv("GTAPP_GPU_TUBE_URL", raising=False)
+    monkeypatch.delenv("GTAPP_COMPUTE_BACKEND", raising=False)
+    monkeypatch.delenv("GTAPP_LOCAL_GPU_ENGINE_PATH", raising=False)
     monkeypatch.delenv("GTAPP_STRAIGHT_PROBES", raising=False)
     monkeypatch.delenv("GTAPP_STRAIGHT_FILL", raising=False)
     return state_file
 
 
 def test_runtime_switch_toggle_and_status_hides_token(isolated_switch, monkeypatch):
-    # 默认从 config.json 开启
-    assert tube_mod.gpu_tube_enabled() is True
+    # 无历史配置时自动默认：探测 local_gpu，不可用则 local_ocp（不自动选云端）
+    assert tube_mod.gpu_tube_enabled() is False
     st = tube_mod.get_gpu_tube_status(probe=False)
     assert st["installed"] is True
-    assert st["enabled"] is True
+    assert st["enabled"] is False
+    assert st["active_backend"] in ("local_ocp", "local_gpu")
+    assert st["configured_backend"] == st["active_backend"]
+    assert st["source"] == "default"
+    assert {"local_ocp", "local_gpu", "cloud_gpu"} <= set(st)
     assert "token" not in st
     assert isinstance(st["has_token"], bool)
 
@@ -35,13 +44,16 @@ def test_runtime_switch_toggle_and_status_hides_token(isolated_switch, monkeypat
     off = tube_mod.set_gpu_tube_enabled(False, probe=False)
     assert off["enabled"] is False
     assert off["source"] == "runtime"
+    assert off["configured_backend"] == "local_ocp"
     assert isolated_switch.is_file()
     assert tube_mod.gpu_tube_enabled() is False
 
-    # 动态重新开启
+    # 旧开关语义：开启 -> cloud_gpu
     on = tube_mod.set_gpu_tube_enabled(True, probe=False)
     assert on["enabled"] is True
     assert on["source"] == "runtime"
+    assert on["configured_backend"] == "cloud_gpu"
+    assert on["active_backend"] in ("cloud_gpu", "local_ocp")
     assert tube_mod.gpu_tube_enabled() is True
 
 
@@ -50,7 +62,7 @@ def test_analyze_tube_gpu_dispatch_straight_skip_and_fallback(isolated_switch, m
 
     def fake_ocp(file_path, **kwargs):
         calls["ocp"] += 1
-        return {"source_format": "stp", "analysis_quality": {"backend": "ocp", "warnings": []}, "kwargs": kwargs}
+        return {"source_format": "stp", "analysis_quality": {"warnings": []}, "kwargs": kwargs}
 
     class FakePlugin:
         __version__ = "1.0.0"
@@ -77,36 +89,36 @@ def test_analyze_tube_gpu_dispatch_straight_skip_and_fallback(isolated_switch, m
 
     monkeypatch.setattr(tube_mod, "analyze_stp_tube", fake_ocp)
 
-    # 1) 开启状态 + 服务正常 -> 走 GPU
+    # 1) 显式 cloud_gpu + 服务正常 -> 走云端 GPU
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=True))
-    res = tube_mod.analyze_tube("dummy.stp", "stp")
+    res = tube_mod.analyze_tube("dummy.stp", "stp", compute_backend="cloud_gpu")
     assert res["analysis_quality"]["backend"] == "gpu_service"
     assert calls["gpu"] == 1 and calls["ocp"] == 0
 
     # 2) 动态关闭开关 -> 走原生 OCP
     tube_mod.set_gpu_tube_enabled(False, probe=False)
     res_off = tube_mod.analyze_tube("dummy.stp", "stp")
-    assert res_off["analysis_quality"]["backend"] == "ocp"
+    assert res_off["analysis_quality"]["backend"] == "local_ocp"
     assert "gpu_fallback_reason" not in res_off["analysis_quality"]
     assert calls["ocp"] == 1
 
     # 3) 开启开关，但显式启用直线段预测量 -> 自动回退原生 OCP 并记录原因
     tube_mod.set_gpu_tube_enabled(True, probe=False)
     res_straight = tube_mod.analyze_tube("dummy.stp", "stp", straight_probes=5, straight_fill="const")
-    assert res_straight["analysis_quality"]["backend"] == "ocp"
+    assert res_straight["analysis_quality"]["backend"] == "local_ocp"
     assert "直线段预测量" in res_straight["analysis_quality"]["gpu_fallback_reason"]
     assert res_straight["kwargs"]["straight_probes"] == 5
 
     # 4) GPU 服务不可达 + fallback=True -> 自动回退原生 OCP
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=False, fallback=True))
     res_down = tube_mod.analyze_tube("dummy.stp", "stp")
-    assert res_down["analysis_quality"]["backend"] == "ocp"
+    assert res_down["analysis_quality"]["backend"] == "local_ocp"
     assert "不可达" in res_down["analysis_quality"]["gpu_fallback_reason"]
 
     # 5) GPU 运行报错 + fallback=True -> 自动回退原生 OCP
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=True, fail=True, fallback=True))
     res_err = tube_mod.analyze_tube("dummy.stp", "stp")
-    assert res_err["analysis_quality"]["backend"] == "ocp"
+    assert res_err["analysis_quality"]["backend"] == "local_ocp"
     assert "mock cloud timeout" in res_err["analysis_quality"]["gpu_fallback_reason"]
 
     # 6) fallback=False 时直接抛错
@@ -137,6 +149,8 @@ def test_pp_gpu_toggle_apis_manage_state(isolated_switch, monkeypatch):
     assert r1.json["success"] is True
     assert r1.json["gpu"]["reachable"] is True
     assert r1.json["gpu"]["has_token"] is True
+    assert r1.json["gpu"]["active_backend"] in ("local_ocp", "local_gpu")
+    assert r1.json["gpu"]["cloud_gpu"]["reachable"] is True
     assert "secret-token-xyz" not in r1.get_data(as_text=True)
 
     # 非布尔值 / 缺参返回 400
@@ -156,8 +170,10 @@ def test_pp_gpu_toggle_apis_manage_state(isolated_switch, monkeypatch):
     assert r4.status_code == 200
     assert r4.json["gpu"]["enabled"] is True
     assert r4.json["gpu"]["reachable"] is True
+    assert r4.json["gpu"]["configured_backend"] == "cloud_gpu"
     r5 = client.get("/api/pp/gpu-status?probe=0")
     assert r5.json["gpu"]["enabled"] is True
+    assert r5.json["gpu"]["configured_backend"] == "cloud_gpu"
 
 
 def _gpu_section(*, index, s):

@@ -45,15 +45,27 @@ from .straight_trim import (
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Optional GPU tube-cutting plugin (see backend/plugins/gpu_tube_plugin).
+# Compute backend state (local_ocp / local_gpu / cloud_gpu).
 #
-# 开关优先级：
-#   1) 单次调用显式传参 use_gpu=True/False
-#   2) 运行时开关文件 DATA_DIR/gpu_tube_runtime.json（前端切换即时写入，主进程与
-#      prepare_worker 子进程实时同步，免重启生效）
-#   3) 环境变量 GTAPP_GPU_TUBE（1/true/yes/on 开；0/false/no/off 关）或 GTAPP_GPU_TUBE_URL
-#   4) 插件配置文件 backend/plugins/gpu_tube_plugin/config.json（已配置有效 URL 时默认开启）
+# Priority (see core/pp/tube/backend_state.py):
+#   1) per-request compute_backend (or legacy use_gpu=True/False -> cloud_gpu / local_ocp)
+#   2) DATA_DIR/gpu_tube_runtime.json (frontend switch, shared across processes)
+#   3) GTAPP_COMPUTE_BACKEND > legacy GTAPP_GPU_TUBE=0/1 > GTAPP_GPU_TUBE_URL
+#   4) auto default: probe local_gpu -> local_gpu if available else local_ocp
+#      (never auto-select cloud_gpu; local drawings stay offline)
+#
+# Legacy GPU plugin switch helpers are kept as compatibility wrappers:
+#   gpu_tube_enabled() -> active backend != 'local_ocp'
+#   set_gpu_tube_enabled(True/False) -> cloud_gpu / local_ocp
 # ---------------------------------------------------------------------------
+from .backend_state import (
+    get_compute_backend_status,
+    normalize_compute_backend,
+    read_runtime_state,
+    resolve_compute_backend,
+    set_compute_backend,
+)
+
 _GPU_PLUGIN = None
 _GPU_PLUGIN_IMPORT_FAILED = False
 
@@ -63,84 +75,13 @@ def _backend_dir() -> str:
         os.path.dirname(os.path.abspath(__file__)))))
 
 
-def _runtime_switch_path() -> str:
-    override = (os.environ.get("GTAPP_GPU_TUBE_STATE_FILE") or "").strip()
-    if override:
-        return os.path.abspath(override)
-    data_override = (os.environ.get("GTAPP_DATA_DIR") or "").strip()
-    if data_override:
-        return os.path.join(os.path.abspath(data_override), "gpu_tube_runtime.json")
-    try:
-        from config import DATA_DIR
-        return os.path.join(DATA_DIR, "gpu_tube_runtime.json")
-    except Exception:  # noqa: BLE001
-        return os.path.join(_backend_dir(), "data", "gpu_tube_runtime.json")
-
-
-def _read_runtime_switch() -> Optional[bool]:
-    path = _runtime_switch_path()
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as stream:
-            data = json.load(stream)
-        if isinstance(data, dict) and isinstance(data.get("enabled"), bool):
-            return data["enabled"]
-    except Exception as exc:  # noqa: BLE001 - 损坏文件不阻断主流程
-        logger.warning("读取 GPU 运行时开关失败（将回退环境变量/配置）：%s", exc)
-    return None
-
-
-def _write_runtime_switch(enabled: bool) -> str:
-    path = _runtime_switch_path()
-    parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
-    payload = {
-        "enabled": bool(enabled),
-        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    return path
-
-
-def _plugin_config_has_url() -> bool:
-    cfg_path = os.path.join(_backend_dir(), "plugins", "gpu_tube_plugin", "config.json")
-    if not os.path.isfile(cfg_path):
-        return False
-    try:
-        with open(cfg_path, encoding="utf-8") as stream:
-            data = json.load(stream)
-        return isinstance(data, dict) and bool(str(data.get("url") or "").strip())
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _gpu_tube_switch_state() -> tuple[bool, str]:
-    """返回 (enabled, source)，source ∈ {'runtime', 'env', 'config', 'default'}。"""
-    runtime_val = _read_runtime_switch()
-    if runtime_val is not None:
-        return runtime_val, "runtime"
-    flag = (os.environ.get("GTAPP_GPU_TUBE") or "").strip().lower()
-    if flag in ("1", "true", "yes", "on"):
-        return True, "env"
-    if flag in ("0", "false", "no", "off"):
-        return False, "env"
-    if (os.environ.get("GTAPP_GPU_TUBE_URL") or "").strip():
-        return True, "env"
-    if _plugin_config_has_url():
-        return True, "config"
-    return False, "default"
-
-
 def gpu_tube_enabled() -> bool:
-    return _gpu_tube_switch_state()[0]
+    """Legacy boolean view: any GPU backend active (cloud_gpu or local_gpu)."""
+    try:
+        backend, _source = resolve_compute_backend()
+    except Exception:  # noqa: BLE001
+        return False
+    return backend != "local_ocp"
 
 
 def _import_gpu_plugin():
@@ -175,54 +116,20 @@ def _import_gpu_plugin():
 
 def get_gpu_tube_status(probe: bool = False) -> dict:
     """获取 GPU 切管插件状态（不泄露 token 明文），可选实时探测云端健康。"""
-    enabled, source = _gpu_tube_switch_state()
-    plugin = _import_gpu_plugin()
-    status = {
-        "installed": plugin is not None,
-        "enabled": bool(enabled),
-        "source": source,
-        "url": "",
-        "has_token": False,
-        "fallback": True,
-        "version": "",
-        "reachable": None,
-        "service_version": None,
-        "slots": [],
-        "health_error": None,
-    }
-    if plugin is None:
-        status["health_error"] = "未安装 gpu_tube_plugin 插件"
-        return status
-    cfg = plugin.load_config()
-    status["url"] = str(cfg.get("url") or "")
-    status["has_token"] = bool(str(cfg.get("token") or "").strip())
-    status["fallback"] = bool(plugin.fallback_enabled())
-    status["version"] = str(getattr(plugin, "__version__", ""))
-    if probe:
-        try:
-            health = plugin.get_client().health(
-                timeout=min(2.5, float(cfg.get("health_timeout_s") or 2.5))
-            )
-            status["reachable"] = bool(health.get("ok"))
-            status["service_version"] = health.get("version")
-            status["slots"] = health.get("slots") or []
-            if not status["reachable"]:
-                status["health_error"] = str(health.get("error") or "健康检查返回 ok=false")
-        except Exception as exc:  # noqa: BLE001
-            status["reachable"] = False
-            status["health_error"] = str(exc)
-    return status
+    return get_compute_backend_status(probe_cloud=bool(probe))
 
 
 def set_gpu_tube_enabled(enabled: bool, *, probe: bool = True) -> dict:
     """动态切换 GPU 加速开关并持久化（主进程与子进程实时共享），返回最新状态。"""
     if not isinstance(enabled, bool):
         raise ValueError("enabled 必须是布尔值")
-    _write_runtime_switch(enabled)
+    status = set_compute_backend(
+        "cloud_gpu" if enabled else "local_ocp", probe_cloud=bool(probe and enabled)
+    )
     plugin = _import_gpu_plugin()
     if plugin is not None and hasattr(plugin, "_health_cache"):
         plugin._health_cache = (0.0, False)
-    return get_gpu_tube_status(probe=bool(probe and enabled))
+    return status
 
 
 def _straight_premeasure_active(
@@ -261,10 +168,15 @@ def _analyze_stp_with_gpu(
     straight_end_mm,
     straight_span_mm,
     skip_start_end_treatment: bool = False,
+    compute_backend: Optional[str] = None,
 ) -> tuple[Optional[dict], Optional[str]]:
-    """尝试调用 GPU 切管插件；返回 ``(payload, fallback_reason)``。"""
-    enabled = gpu_tube_enabled() if use_gpu is None else bool(use_gpu)
-    if not enabled:
+    """Cloud GPU 切管插件调用（仅当解析出的后端为 ``cloud_gpu``）。
+
+    返回 ``(payload, fallback_reason)``；``local_gpu`` / ``local_ocp`` 在调用方
+    分流，这里绝不把 ``local_gpu`` 失败转到云端。
+    """
+    backend, _source = resolve_compute_backend(compute_backend, use_gpu)
+    if backend != "cloud_gpu":
         return None, None
     if _straight_premeasure_active(
         straight_probes, straight_fill, straight_end_mm, straight_span_mm
@@ -333,6 +245,7 @@ def _attach_fallback_note(result, reason: Optional[str]):
         return result
     quality = result.get("analysis_quality")
     if isinstance(quality, dict):
+        quality.setdefault("backend", "local_ocp")
         quality["gpu_fallback_reason"] = reason
         warnings = list(quality.get("warnings") or [])
         if reason not in warnings:
@@ -375,6 +288,7 @@ def analyze_tube(
     canonical_output_path: Optional[str] = None,
     trim_large_straight: bool = True,
     profile_reference: str = "shorter",
+    compute_backend: Optional[str] = None,
 ):
     """Dispatch to the correct engine (with canonical preprocessing & straight-end trim).
 
@@ -394,6 +308,10 @@ def analyze_tube(
             ignored with a warning there.
         use_gpu: optional per-request override for GPU tube-cutting plugin
             (None uses runtime switch / env / plugin config).
+        compute_backend: optional per-request backend override
+            ('local_ocp' | 'local_gpu' | 'cloud_gpu'); when omitted the
+            runtime state / env / auto default is used (legacy use_gpu=True
+            maps to cloud_gpu and use_gpu=False maps to local_ocp).
         preprocess_canonical: when True (default), rigidly align the imported
             STEP/STL entity into the canonical frame (small end at origin,
             small-end face in yOz with inward normal +X, bend plane in xOy arching toward +Y) into a
@@ -415,6 +333,11 @@ def analyze_tube(
         return {"error": "算法 C（型线法向截面）仅支持 STEP 文件"}
     try:
         profile_reference = normalize_profile_reference(profile_reference)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    try:
+        resolved_backend, _backend_source = resolve_compute_backend(
+            compute_backend, use_gpu)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -453,6 +376,7 @@ def analyze_tube(
                     result = analyze_fixed_x_tube(
                         work_path, sparse_step_mm=sparse_step_mm,
                         progress_callback=progress_callback, use_gpu=use_gpu,
+                        compute_backend=resolved_backend,
                     )
                 except Exception as exc:  # noqa: BLE001
                     result = {"error": f"算法 B 适用性校验或测量失败：{exc}"}
@@ -534,6 +458,7 @@ def analyze_tube(
                 skip_start_end_treatment=skip_start,
                 use_gpu=use_gpu,
                 profile_reference=profile_reference,
+                compute_backend=resolved_backend,
             )
             if straight_rows is not None and full_shape is not None and not (isinstance(result, dict) and result.get("error")):
                 result = merge_straight_and_body_payload(
@@ -563,6 +488,7 @@ def analyze_tube(
                 straight_end_mm=straight_end_mm,
                 straight_span_mm=straight_span_mm,
                 skip_start_end_treatment=True,
+                compute_backend=resolved_backend,
             )
             if body_result is None:
                 body_result = analyze_stp_tube(
@@ -576,7 +502,10 @@ def analyze_tube(
                     straight_end_mm=straight_end_mm,
                     straight_span_mm=straight_span_mm,
                     skip_start_end_treatment=True,
+                    compute_backend=resolved_backend,
                 )
+            if isinstance(body_result, dict) and isinstance(body_result.get("analysis_quality"), dict):
+                body_result["analysis_quality"].setdefault("backend", "local_ocp")
             body_result = _attach_fallback_note(body_result, fallback_reason)
             if straight_rows is not None and full_shape is not None and not (isinstance(body_result, dict) and body_result.get("error")):
                 result = merge_straight_and_body_payload(
@@ -598,6 +527,7 @@ def analyze_tube(
             straight_fill=straight_fill,
             straight_end_mm=straight_end_mm,
             straight_span_mm=straight_span_mm,
+            compute_backend=resolved_backend,
         )
         if gpu_result is not None:
             gpu_result = _attach_end_straight_meta(gpu_result, detect_info)
@@ -612,8 +542,18 @@ def analyze_tube(
             straight_fill=straight_fill,
             straight_end_mm=straight_end_mm,
             straight_span_mm=straight_span_mm,
+            compute_backend=resolved_backend,
         )
+        if isinstance(result, dict) and isinstance(result.get("analysis_quality"), dict):
+            result["analysis_quality"].setdefault("backend", "local_ocp")
         result = _attach_fallback_note(result, fallback_reason)
+        if fallback_reason and isinstance(result, dict) and isinstance(result.get("analysis_quality"), dict):
+            result["analysis_quality"].setdefault("backend", "local_ocp")
+            result["analysis_quality"]["backend"] = "local_ocp"
+            warnings = list(result["analysis_quality"].get("warnings") or [])
+            if fallback_reason not in warnings:
+                warnings.append(fallback_reason)
+            result["analysis_quality"]["warnings"] = warnings
         result = _attach_end_straight_meta(result, detect_info)
         return _attach_canonical_meta(result, canon_info)
     finally:
@@ -638,7 +578,10 @@ __all__ = [
     "analyze_profile_tube",
     "canonicalize_tube_file",
     "detect_end_straight_segments",
+    "get_compute_backend_status",
     "gpu_tube_enabled",
     "get_gpu_tube_status",
+    "normalize_compute_backend",
+    "set_compute_backend",
     "set_gpu_tube_enabled",
 ]
