@@ -603,6 +603,7 @@ def make_processor(operation: str, sections: list[dict], rows: list[dict], lengt
             wall_thickness_source="data",
             length_allowance=0.0,
             match_cavity_length=False,
+            exclude_large_end_straight=True,
         )
     elif operation in ("flattening", "bending"):
         flattening_length = min(200.0, length)

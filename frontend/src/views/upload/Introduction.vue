@@ -22,7 +22,7 @@
 
 <style scoped>
 .page-content {
-  padding: 20px;
+  padding: 0;
 }
 .page-card {
   background: #fff;

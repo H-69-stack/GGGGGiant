@@ -30,7 +30,6 @@
             v-model="search"
             placeholder="搜索 工艺名称 / 车种规格 / 管件号"
             clearable
-            @input="loadDesigns"
           />
           <el-select v-model="sortKey" style="width: 160px">
             <el-option label="最新优先" value="created_desc" />
@@ -86,7 +85,15 @@ const loadingId = ref(null)
 const selectedId = ref(null)
 
 const sortedDesigns = computed(() => {
-  const arr = [...designs.value]
+  const q = search.value.trim().toLowerCase()
+  const arr = q
+    ? designs.value.filter(d =>
+      (d.display_name || '').toLowerCase().includes(q) ||
+      (d.vehicle_spec || '').toLowerCase().includes(q) ||
+      (d.tube_number || '').toLowerCase().includes(q) ||
+      (d.pp_method || '').toLowerCase().includes(q)
+    )
+    : [...designs.value]
   const k = sortKey.value
   const name = (d) => String(d.display_name || d.tube_number || d.id || '')
   const time = (d) => String(d.created_at || '')
@@ -105,18 +112,7 @@ async function loadDesigns() {
   try {
     const res = await ppApi.listDesigns()
     if (res.data.success) {
-      let rows = res.data.designs || []
-      // Client-side search filter
-      if (search.value.trim()) {
-        const q = search.value.toLowerCase()
-        rows = rows.filter(d =>
-          (d.display_name || '').toLowerCase().includes(q) ||
-          (d.vehicle_spec || '').toLowerCase().includes(q) ||
-          (d.tube_number || '').toLowerCase().includes(q) ||
-          (d.pp_method || '').toLowerCase().includes(q)
-        )
-      }
-      designs.value = rows
+      designs.value = res.data.designs || []
     }
   } catch {
     ElMessage.error('读取工艺设计列表失败')
@@ -138,13 +134,9 @@ async function doLoad(design) {
 
 <style scoped>
 .page-content {
-  height: 100%;
-  overflow: auto;
   box-sizing: border-box;
-  padding: 20px;
 }
 .page-card {
-  min-height: 100%;
   box-sizing: border-box;
   padding: 20px;
 }

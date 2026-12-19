@@ -1,6 +1,7 @@
-# 私钥与已签发许可证绝不入库
-keys/
-*.pem
+# 已签发许可证与构建产物不入库；keys/ 下的密钥对按项目需求入库
+!keys/
+!keys/private_key.pem
+!keys/public_key.pem
 issued/
 *.dat
 __pycache__/

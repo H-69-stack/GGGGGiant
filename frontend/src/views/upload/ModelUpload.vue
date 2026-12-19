@@ -303,21 +303,6 @@
 
           <!-- 测量结果视图（infoReady && leftPanelTab === 'results'） -->
           <template v-else>
-            <el-alert v-if="analysisQuality" title="STP 原生截面测量" :closable="false" type="warning" class="quality-alert">
-              <div class="quality-note">可靠区间采用外轮廓面积质心与内壁厚中位数；算法 A 保留端部外推，算法 B/C 为纯实测。</div>
-              <div v-if="analysisBackendLabel" class="engine-row">
-                <span>执行引擎：</span>
-                <el-tag size="small" :type="analysisBackendTagType" effect="light">{{ analysisBackendLabel }}</el-tag>
-                <el-tag v-if="analysisFallbackReason" size="small" type="warning" effect="light" class="engine-fallback">
-                  回退：{{ analysisFallbackReason }}
-                </el-tag>
-              </div>
-              <div v-if="analysisQuality.profile_lines" class="quality-note">
-                型线基准：上 {{ Number(analysisQuality.profile_lines.upper_length_mm).toFixed(2) }} mm / 下 {{ Number(analysisQuality.profile_lines.lower_length_mm).toFixed(2) }} mm（{{ analysisQuality.profile_lines.reference_side === 'upper' ? '上型线 +Y' : '下型线 -Y' }}）
-              </div>
-              <div v-for="message in analysisWarnings" :key="message" class="quality-note">{{ message }}</div>
-            </el-alert>
-
             <div class="metrics">
               <div class="stats-card">
                 <h3>中心线</h3>
@@ -462,7 +447,7 @@
               <span v-else-if="selectedFile" class="viewport-file-tag">待测：{{ selectedFile.name }}</span>
             </div>
 
-            <div class="viewport-controls" v-if="infoReady">
+            <div class="viewport-controls" v-if="infoReady && !viewportCollapsed">
               <label class="toggle"><span>网格</span><input type="checkbox" v-model="showMesh" @change="updateVisibility"></label>
               <label class="toggle"><span>中心线</span><input type="checkbox" v-model="showCenterline" @change="updateVisibility"></label>
               <label class="toggle"><span>截面 (25mm)</span><input type="checkbox" v-model="showSections" @change="updateVisibility"></label>
@@ -478,15 +463,31 @@
             </div>
 
             <div class="viewport-header-actions">
-              <button v-if="infoReady" type="button" class="vp-tool-btn" @click="resetCameraView">重置视角</button>
-              <button type="button" class="vp-tool-btn" @click="viewportExpanded = !viewportExpanded">
+              <template v-if="infoReady && !viewportCollapsed">
+                <div class="vp-preset-group" role="group" aria-label="快捷视角切换">
+                  <button
+                    v-for="item in VIEW_PRESETS"
+                    :key="item.key"
+                    type="button"
+                    class="vp-preset-btn"
+                    :class="{ active: activeViewPreset === item.key }"
+                    @click="setCameraPreset(item.key)"
+                  >{{ item.label }}</button>
+                </div>
+                <button type="button" class="vp-tool-btn" @click="resetCameraView">重置视角</button>
+              </template>
+              <button v-if="!viewportCollapsed" type="button" class="vp-tool-btn" @click="viewportExpanded = !viewportExpanded">
                 {{ viewportExpanded ? '标准高度' : '放大视口' }}
+              </button>
+              <button type="button" class="vp-tool-btn" @click="toggleViewportCollapsed">
+                {{ viewportCollapsed ? '展开 3D' : '收起 3D' }}
               </button>
             </div>
           </div>
 
-          <div class="viewport-wrap" :class="{ expanded: viewportExpanded }">
+          <div v-show="!viewportCollapsed" class="viewport-wrap" :class="{ expanded: viewportExpanded }">
             <div class="viewport" ref="viewportRef">
+              <canvas ref="axisCanvasRef" class="axis-gizmo" width="84" height="84" aria-hidden="true"></canvas>
               <!-- 分析前引导 / 就绪快捷开始蒙层（绝不销毁 viewportRef） -->
               <div v-if="!infoReady && !analyzing" class="viewport-guide-overlay">
                 <div class="guide-card">
@@ -964,6 +965,15 @@ const leftPanelCollapsed = ref(false)
 const leftPanelTab = ref('config')
 const advancedOpen = ref(false)
 const viewportExpanded = ref(false)
+const viewportCollapsed = ref(false)
+const activeViewPreset = ref('iso')
+const axisCanvasRef = ref(null)
+const VIEW_PRESETS = [
+  { key: 'iso', label: '等轴测' },
+  { key: 'front', label: '正视' },
+  { key: 'top', label: '俯视' },
+  { key: 'side', label: '侧视' },
+]
 const workspaceScrollRef = ref(null)
 const sectionCollapsed = ref({ wall: false, length: false, key: false, qa: false })
 
@@ -1130,41 +1140,6 @@ const straightFillStats = computed(() => {
 // 切面总数（种子 + 3 轮校正 + 精测 + 过渡段加密），看速度时比站数直观
 const cutCount = computed(() => Object.values(analysisQuality.value?.cuts || {})
   .reduce((sum, v) => sum + (Number(v) || 0), 0))
-
-// 本次实际执行引擎（analysis_quality.backend → 中文）
-const BACKEND_LABELS = {
-  local_ocp: '本地 OCP (CPU)',
-  local_ocp_fixed_x: '本地 OCP (CPU)',
-  local_ocp_profile_c: '本地 OCP (CPU)',
-  ocp: '本地 OCP (CPU)',
-  local_gpu_exact: '本地 GPU',
-  local_gpu_custom_planes: '本地 GPU',
-  local_gpu_profile_c: '本地 GPU',
-  gpu_service: '云端 GPU',
-  custom_plane_batch: '云端 GPU',
-  custom_plane_batch_profile_c: '云端 GPU',
-}
-const analysisBackendLabel = computed(() => {
-  const raw = analysisQuality.value?.backend
-  if (!raw) return ''
-  return BACKEND_LABELS[String(raw)] || String(raw)
-})
-const analysisBackendTagType = computed(() => {
-  const raw = String(analysisQuality.value?.backend || '')
-  if (raw.startsWith('local_gpu')) return 'success'
-  if (raw === 'gpu_service' || raw.startsWith('custom_plane_batch')) return 'primary'
-  return 'info'
-})
-const analysisFallbackReason = computed(() => {
-  const reason = analysisQuality.value?.gpu_fallback_reason
-  return typeof reason === 'string' && reason.trim() ? reason.trim() : ''
-})
-// 回退原因已在引擎标签处高亮展示，warnings 中不重复罗列
-const analysisWarnings = computed(() => {
-  const warnings = analysisQuality.value?.warnings
-  if (!Array.isArray(warnings)) return []
-  return warnings.filter((message) => message && message !== analysisFallbackReason.value)
-})
 
 function sectionSourceLabel(sec) {
   if (sec.measurement_status === 'extrapolated') return '外推'
@@ -1808,6 +1783,10 @@ function scrollToSection(id) {
   const container = workspaceScrollRef.value
   const el = document.getElementById(id)
   if (!container || !el) return
+  if (id === 'sec-viewport') {
+    viewportCollapsed.value = false
+    nextTick(() => onResize())
+  }
   if (id === 'sec-wall') sectionCollapsed.value.wall = false
   if (id === 'sec-length') sectionCollapsed.value.length = false
   if (id === 'sec-key') sectionCollapsed.value.key = false
@@ -1818,7 +1797,17 @@ function scrollToSection(id) {
   })
 }
 
-function resetCameraView() {
+function toggleViewportCollapsed() {
+  viewportCollapsed.value = !viewportCollapsed.value
+  if (!viewportCollapsed.value) {
+    nextTick(() => {
+      onResize()
+      drawAxisGizmo()
+    })
+  }
+}
+
+function setCameraPreset(preset = 'iso') {
   const targetObj = meshObj || centerObj || sectionsObj
   if (!targetObj || !camera || !controls) return
   const box = new THREE.Box3().setFromObject(targetObj)
@@ -1828,14 +1817,97 @@ function resetCameraView() {
   box.getCenter(center)
   box.getSize(size)
   const radius = Math.max(size.length() * 0.5, 10)
-  const maxDim = radius * 3
-  camera.position.set(center.x + maxDim * 0.5, center.y - maxDim * 1.25, center.z + maxDim * 0.45)
-  camera.near = Math.max(0.1, maxDim / 200)
-  camera.far = maxDim * 20
+  const dist = radius * 2.8
+
+  camera.up.set(0, 1, 0)
+  if (preset === 'front') {
+    camera.position.set(center.x, center.y, center.z + dist)
+  } else if (preset === 'top') {
+    // 保留极小 +Z 偏置，避免与 up=(0,1,0) 共线导致 OrbitControls 极点死锁
+    camera.position.set(center.x, center.y + dist, center.z + dist * 0.002)
+  } else if (preset === 'side') {
+    camera.position.set(center.x + dist, center.y, center.z)
+  } else {
+    preset = 'iso'
+    camera.position.set(center.x + dist * 0.55, center.y + dist * 0.45, center.z + dist * 0.72)
+  }
+  camera.near = Math.max(0.1, radius / 100)
+  camera.far = Math.max(10000, radius * 40)
   camera.updateProjectionMatrix()
   controls.target.copy(center)
   controls.update()
+  activeViewPreset.value = preset
   renderSoftware()
+  drawAxisGizmo()
+}
+
+function resetCameraView() {
+  setCameraPreset('iso')
+}
+
+function drawAxisGizmo() {
+  const canvas = axisCanvasRef.value
+  if (!canvas || !camera) return
+  const size = 84
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const targetPx = Math.round(size * dpr)
+  if (canvas.width !== targetPx || canvas.height !== targetPx) {
+    canvas.width = targetPx
+    canvas.height = targetPx
+  }
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, size, size)
+
+  const cx = size / 2
+  const cy = size / 2
+  const len = 26
+
+  ctx.beginPath()
+  ctx.arc(cx, cy, 36, 0, Math.PI * 2)
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.78)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(203, 213, 225, 0.9)'
+  ctx.lineWidth = 1
+  ctx.stroke()
+
+  const invQ = camera.quaternion.clone().invert()
+  const axes = [
+    { label: 'X', color: '#ef4444', vec: new THREE.Vector3(1, 0, 0).applyQuaternion(invQ) },
+    { label: 'Y', color: '#22c55e', vec: new THREE.Vector3(0, 1, 0).applyQuaternion(invQ) },
+    { label: 'Z', color: '#3b82f6', vec: new THREE.Vector3(0, 0, 1).applyQuaternion(invQ) },
+  ].sort((a, b) => a.vec.z - b.vec.z)
+
+  ctx.font = '700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+
+  for (const ax of axes) {
+    const ex = cx + ax.vec.x * len
+    const ey = cy - ax.vec.y * len
+    ctx.beginPath()
+    ctx.moveTo(cx, cy)
+    ctx.lineTo(ex, ey)
+    ctx.strokeStyle = ax.color
+    ctx.lineWidth = 2.2
+    ctx.lineCap = 'round'
+    ctx.stroke()
+
+    const lx = cx + ax.vec.x * (len + 7)
+    const ly = cy - ax.vec.y * (len + 7)
+    ctx.beginPath()
+    ctx.arc(lx, ly, 7, 0, Math.PI * 2)
+    ctx.fillStyle = ax.color
+    ctx.fill()
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(ax.label, lx, ly + 0.5)
+  }
+
+  ctx.beginPath()
+  ctx.arc(cx, cy, 2.5, 0, Math.PI * 2)
+  ctx.fillStyle = '#475569'
+  ctx.fill()
 }
 
 // ── Three.js Init ──
@@ -1901,6 +1973,7 @@ function initScene() {
 
   if (softwareRendering.value) renderSoftware()
   else animate()
+  drawAxisGizmo()
 }
 
 function onResize() {
@@ -1918,13 +1991,17 @@ function onResize() {
 function renderSoftware() {
   if (!softwareRendering.value) return
   cancelAnimationFrame(animationFrame)
-  animationFrame = requestAnimationFrame(() => renderer?.render(scene, camera))
+  animationFrame = requestAnimationFrame(() => {
+    renderer?.render(scene, camera)
+    drawAxisGizmo()
+  })
 }
 
 function animate() {
   animationFrame = requestAnimationFrame(animate)
   controls?.update()
   renderer?.render(scene, camera)
+  drawAxisGizmo()
 }
 
 function clearScene({ keepCenterline = false, keepSections = false } = {}) {
@@ -2014,13 +2091,17 @@ function displayMesh(meshData, { fitCamera = true } = {}) {
   if (fitCamera) {
     geometry.computeBoundingSphere()
     const bs = geometry.boundingSphere
-    const maxDim = bs.radius * 3
-    camera.position.set(bs.center.x + maxDim * 0.5, bs.center.y - maxDim * 1.25, bs.center.z + maxDim * 0.45)
-    camera.near = Math.max(0.1, maxDim / 200)
-    camera.far = maxDim * 20
+    const radius = Math.max(bs.radius, 10)
+    const dist = radius * 2.8
+    camera.up.set(0, 1, 0)
+    camera.position.set(bs.center.x + dist * 0.55, bs.center.y + dist * 0.45, bs.center.z + dist * 0.72)
+    camera.near = Math.max(0.1, radius / 100)
+    camera.far = Math.max(10000, radius * 40)
     camera.updateProjectionMatrix()
     controls.target.copy(bs.center)
     controls.update()
+    activeViewPreset.value = 'iso'
+    drawAxisGizmo()
   }
 }
 
@@ -3642,11 +3723,6 @@ watch(
 }
 .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
-.engine-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
-.engine-fallback { white-space: normal; height: auto; line-height: 1.5; }
-.quality-alert { flex-shrink: 0; }
-.quality-note { font-size: 12px; line-height: 1.5; margin-top: 2px; }
-
 /* 直线段预测量（实验） */
 .straight-panel {
   border: 1px solid #e4e7ed;
@@ -3966,6 +4042,7 @@ watch(
 
 /* 3D Viewport Card */
 .viewport-card {
+  flex: none;
   background: #fff;
   border: 1px solid #dce3ee;
   border-radius: 10px;
@@ -4035,6 +4112,44 @@ watch(
   border-color: #b3d8ff;
   background: #ecf5ff;
 }
+.vp-preset-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #fff;
+}
+.vp-preset-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-right: 1px solid #ebeef5;
+  background: transparent;
+  color: #606266;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vp-preset-btn:last-child { border-right: none; }
+.vp-preset-btn:hover {
+  color: #409eff;
+  background: #f5f9ff;
+}
+.vp-preset-btn.active {
+  color: #fff;
+  background: #409eff;
+}
+.axis-gizmo {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 84px;
+  height: 84px;
+  pointer-events: none;
+  z-index: 4;
+}
 
 .toggle {
   display: inline-flex;
@@ -4066,6 +4181,7 @@ watch(
 .viewport-wrap {
   position: relative;
   height: clamp(270px, 39vh, 360px);
+  min-height: 240px;
   display: flex;
   flex-direction: column;
   background: #f0f2f5;
@@ -4171,6 +4287,7 @@ watch(
 
 /* Pre-analysis workflow preview */
 .workflow-preview {
+  flex: none;
   background: #ffffff;
   border: 1px solid #dce3ee;
   border-radius: 10px;
@@ -4221,11 +4338,13 @@ watch(
 
 /* Workbench cards */
 .workbench {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 .wf-card {
+  flex: none;
   background: #ffffff;
   border: 1px solid #dce3ee;
   border-radius: 10px;

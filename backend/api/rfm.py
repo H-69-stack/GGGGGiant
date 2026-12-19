@@ -522,7 +522,7 @@ def _config(config):
             if axis not in ('x', 'y', 'z'):
                 raise ValueError('压板方向必须是 x / y / z')
             result[key] = axis
-        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length'):
+        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
             result[key] = value
@@ -552,6 +552,8 @@ def _build_processor_from_sess(sess):
     proc = get_processor(sess['operation'])
     proc.set_session_data(sess.get('centerline') or None, sess.get('perimeter_data', []))
     proc.set_sections(sess.get('sections_full', []))
+    if hasattr(proc, 'end_straight_segments'):
+        proc.end_straight_segments = sess.get('end_straight_segments')
     for key, value in _config(sess.get('config', {})).items():
         if hasattr(proc, key):
             setattr(proc, key, value)
@@ -642,6 +644,60 @@ def _inspect_shaping_source(sess):
         return None, str(sess.get('source_file_name') or ''), str(exc)
 
 
+def _resolve_design_perimeter_rows(design, results):
+    """汇总并覆写工艺优化后的逐站壁厚（兼容历史 pp_design.db 记录）。"""
+    base = (
+        (design or {}).get('centerline_perimeter_data')
+        or (results or {}).get('centerline_perimeter_data')
+        or (results or {}).get('wall_thickness_data')
+        or []
+    )
+    rows = [dict(r) for r in base if isinstance(r, dict)]
+    mod_rows = ((design or {}).get('params') or {}).get('壁厚数据') or []
+    if not rows or not isinstance(mod_rows, list) or not mod_rows:
+        return rows
+
+    mod_map = {}
+    for item in mod_rows:
+        if not isinstance(item, dict):
+            continue
+        raw_t = item.get('修改后壁厚(mm)')
+        if raw_t is None or raw_t == '':
+            continue
+        try:
+            s_val = round(float(item.get('中心线长度(mm)', 0) or 0), 2)
+            t_val = float(raw_t)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(t_val) and t_val > 0:
+            mod_map[s_val] = round(t_val, 3)
+
+    if mod_map:
+        for row in rows:
+            try:
+                s_val = round(float(row.get('中心线长度(mm)', 0) or 0), 2)
+            except (TypeError, ValueError):
+                continue
+            if s_val in mod_map:
+                if '原始壁厚(mm)' not in row and row.get('壁厚(mm)') is not None:
+                    row['原始壁厚(mm)'] = row.get('壁厚(mm)')
+                row['壁厚(mm)'] = mod_map[s_val]
+    return rows
+
+
+def _rows_have_valid_wall(rows):
+    if not rows:
+        return False
+    for row in rows:
+        try:
+            w = float(row.get('壁厚(mm)'))
+        except (TypeError, ValueError):
+            return False
+        if not np.isfinite(w) or w <= 0:
+            return False
+    return True
+
+
 def _init(results, operation, design=None, source=None):
     if operation not in PROCESSOR_MAP:
         raise ValueError('未知操作')
@@ -652,7 +708,7 @@ def _init(results, operation, design=None, source=None):
     except ValueError:
         source_part = ''
     sections = _sections_for_rfm(results)
-    rows = design.get('centerline_perimeter_data') or results.get('centerline_perimeter_data') or results.get('wall_thickness_data') or []
+    rows = _resolve_design_perimeter_rows(design, results)
     if operation != 'shaping':
         if len(rows) < 2:
             raise ValueError('缺少工艺周长数据')
@@ -671,8 +727,9 @@ def _init(results, operation, design=None, source=None):
     if operation == 'belling':
         config['belling_length'] = min(float(params.get('L1') or 200), length)
         config['wall_thickness'] = float(params.get('T3') or 2)
-        config['wall_thickness_source'] = 'constant' if params.get('T3') else 'data'
+        config['wall_thickness_source'] = 'data' if _rows_have_valid_wall(rows) else 'constant'
         config['match_cavity_length'] = False
+        config['exclude_large_end_straight'] = True
     if operation in ('flattening', 'bending'):
         config['flattening_length'] = min(float(params.get('L1') or 200), length)
         config['transition_length'] = min(150., max(0., length-config['flattening_length']))
@@ -692,13 +749,19 @@ def _init(results, operation, design=None, source=None):
             'source_file_path': src_file_path,
             'source_file_name': src_file_name,
             'sections_full': sections, 'perimeter_data': rows,
+            'end_straight_segments': results.get('end_straight_segments'),
             'analysis_quality': results.get('analysis_quality', {}),
             'source_part': source_part,
             'generated': False, 'cavity_generated': False, 'mandrel_generated': False,
             'part_label': _part_label({'source_file_name': src_file_name,
                                         'design_id': design.get('id')})}
     _save_sess(sid, sess)
-    default_entity_route = 'outer_envelope' if operation == 'shaping' else 'pipe'
+    if operation == 'shaping':
+        default_entity_route = 'outer_envelope'
+    elif operation in ('belling', 'flattening', 'bending'):
+        default_entity_route = 'native'
+    else:
+        default_entity_route = 'pipe'
     shaping_step_path, shaping_step_name, shaping_step_error = (
         _inspect_shaping_source(sess) if operation == 'shaping' else (None, '', None)
     )
@@ -1264,14 +1327,16 @@ def _generate(kind):
     # 完整保留 xOy 两侧镜像分型线，不再走 FreeCAD pipe 重蒙皮；其余工序照常走流水线。
     entity_info = None
     if mold_info is None:
-        if op == 'belling' and kind in ('', 'mandrel'):
+        if op == 'belling':
             try:
                 from core.entity import checks as entity_checks
                 rec = entity_checks.inspect_shape(shape)
+                is_cavity = (kind == 'cavity')
+                prof = getattr(proc, 'cavity_profile' if is_cavity else 'mandrel_profile', None) or {}
                 entity_info = {
                     'applied': True,
                     'route': 'native',
-                    'model_key': '扩口_扩口芯轴',
+                    'model_key': '扩口_扩口腔体' if is_cavity else '扩口_扩口芯轴',
                     'faces': rec.faces,
                     'edges': rec.edges,
                     'solids': rec.solids,
@@ -1280,8 +1345,8 @@ def _generate(kind):
                     'valid': rec.valid,
                     'volume_before': rec.volume_mm3,
                     'volume_after': rec.volume_mm3,
-                    'direction': 'Z轴精确回转体',
-                    'sections_used': len((getattr(proc, 'mandrel_profile', None) or {}).get('stations_mm') or []),
+                    'direction': 'X轴标准系·原生4面双半回转(xOy镜像±Z)' if is_cavity else 'X轴标准系·3面精确回转体',
+                    'sections_used': len(prof.get('stations_mm') or []),
                     'sections_total': len(sess.get('sections_full') or sess['perimeter_data']),
                     'problems': [],
                 }

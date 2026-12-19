@@ -3355,6 +3355,78 @@ def design_preview():
     })
 
 
+def _merge_modified_wt_into_cp(cp_data, modified_wt):
+    """将工艺优化确认后的「修改后壁厚(mm)」同步写入下游 centerline_perimeter_data。
+
+    保留原表中的 x_length/y_length/station_source/end_straight_segment 等字段，
+    并额外记录「原始壁厚(mm)」以便追溯；若原表为空则直接按修改后壁厚表构造。
+    """
+    rows = [dict(r) for r in (cp_data or []) if isinstance(r, dict)]
+    mod_rows = [r for r in (modified_wt or []) if isinstance(r, dict)]
+    if not mod_rows:
+        return rows
+
+    mod_map = {}
+    for item in mod_rows:
+        try:
+            s_val = round(float(item.get('中心线长度(mm)', 0) or 0), 2)
+        except (TypeError, ValueError):
+            continue
+        raw_t = item.get('修改后壁厚(mm)')
+        if raw_t is None or raw_t == '':
+            raw_t = item.get('壁厚(mm)')
+        try:
+            t_val = float(raw_t)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(t_val) and t_val > 0:
+            mod_map[s_val] = (round(t_val, 3), item.get('外径周长(mm)'))
+
+    if not rows:
+        built = []
+        for item in mod_rows:
+            try:
+                s_val = float(item.get('中心线长度(mm)', 0) or 0)
+                p_val = float(item.get('外径周长(mm)', 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            raw_t = item.get('修改后壁厚(mm)')
+            if raw_t is None or raw_t == '':
+                raw_t = item.get('壁厚(mm)')
+            try:
+                t_val = float(raw_t)
+            except (TypeError, ValueError):
+                continue
+            if not (np.isfinite(s_val) and np.isfinite(p_val) and p_val > 0 and np.isfinite(t_val) and t_val > 0):
+                continue
+            row = {
+                '中心线长度(mm)': round(s_val, 2),
+                '外径周长(mm)': round(p_val, 3),
+                '壁厚(mm)': round(t_val, 3),
+            }
+            orig_t = item.get('壁厚(mm)')
+            try:
+                if orig_t is not None and np.isfinite(float(orig_t)):
+                    row['原始壁厚(mm)'] = round(float(orig_t), 3)
+            except (TypeError, ValueError):
+                pass
+            built.append(row)
+        return built
+
+    for row in rows:
+        try:
+            s_val = round(float(row.get('中心线长度(mm)', 0) or 0), 2)
+        except (TypeError, ValueError):
+            continue
+        if s_val not in mod_map:
+            continue
+        t_mod, _ = mod_map[s_val]
+        if '原始壁厚(mm)' not in row and row.get('壁厚(mm)') is not None:
+            row['原始壁厚(mm)'] = row.get('壁厚(mm)')
+        row['壁厚(mm)'] = t_mod
+    return rows
+
+
 @pp_bp.route('/design/save', methods=['POST'])
 def design_save():
     """保存当前优化方案到工艺设计数据库。
@@ -3427,12 +3499,16 @@ def design_save():
     )
 
     extra_params = {'Taper段壁厚过渡': taper_thick}
-    # 用户编辑的壁厚数据表（含修改后壁厚列）
+    # 用户编辑的壁厚数据表（含修改后壁厚列）同步回写给下游 RFM 使用的 centerline_perimeter_data，
+    # 同时留存原始表以便追溯。
     modified_wt = data.get('modified_wt_data')
+    if cp_data:
+        extra_params['原始壁厚数据'] = cp_data
     if modified_wt:
         extra_params['壁厚数据'] = modified_wt
     elif results.get('wall_thickness_data'):
         extra_params['壁厚数据'] = results.get('wall_thickness_data')
+    cp_for_design = _merge_modified_wt_into_cp(cp_data, modified_wt)
     seg = results.get('segments')
     if seg:
         extra_params['原始segments'] = seg
@@ -3449,7 +3525,7 @@ def design_save():
         fitness=fitness,
         area_change_rate=area_change,
         extension_ratio=extension,
-        centerline_perimeter_data=cp_data,
+        centerline_perimeter_data=cp_for_design,
         extra_params=extra_params,
     )
     if new_id < 0:

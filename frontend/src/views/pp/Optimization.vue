@@ -16,7 +16,8 @@
             v-model="dbSearch"
             placeholder="搜索文件名 / 显示名称"
             clearable
-            @input="loadTubes"
+            @input="onSearchInput"
+            @clear="loadTubes"
           />
           <el-select v-model="dbSortKey" style="width: 180px">
             <el-option label="最新优先" value="created_desc" />
@@ -97,7 +98,7 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Tab3Optimization from './Tab3Optimization.vue'
@@ -112,6 +113,8 @@ const loadingTubeId = ref(null)
 const deletingTubeId = ref(null)
 const selectedTubeId = ref(null)
 const loadedTube = ref(null)
+let searchTimer = null
+let loadSeq = 0
 
 function formatSavedAt(value) {
   if (!value) return ''
@@ -165,12 +168,29 @@ function restoreLoadedTubeFromSession() {
   selectedTubeId.value = tube.ID
 }
 
+onBeforeUnmount(() => {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+})
+
+function onSearchInput() {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    searchTimer = null
+    loadTubes()
+  }, 250)
+}
+
 async function loadTubes() {
+  const seq = ++loadSeq
   try {
     const res = await ppApi.listTubes(dbSearch.value, 'pp')
+    if (seq !== loadSeq) return
     if (res.data.success) dbTubes.value = res.data.tubes || []
   } catch (e) {
-    ElMessage.error('读取数据库列表失败')
+    if (seq === loadSeq) ElMessage.error('读取数据库列表失败')
   }
 }
 
@@ -235,13 +255,9 @@ async function deleteTube(tube) {
 
 <style scoped>
 .page-content {
-  height: 100%;
-  overflow: auto;
   box-sizing: border-box;
-  padding: 20px;
 }
 .page-card {
-  min-height: 100%;
   box-sizing: border-box;
   padding: 20px;
 }

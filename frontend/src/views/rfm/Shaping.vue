@@ -49,7 +49,7 @@ import RfmShell from '@/components/rfm/RfmShell.vue'
 </script>
 
 <style scoped>
-.rfm-page { padding: 16px; }
+.rfm-page { padding: 0; }
 .page-card { max-width: 1000px; margin: 0 auto; }
 .hint-txt { font-size: 12px; color: #909399; }
 </style>

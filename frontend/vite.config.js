@@ -24,6 +24,32 @@ export default defineConfig({
       resolvers: [ElementPlusResolver()],
     }),
   ],
+  build: {
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/')
+          if (!normalized.includes('/node_modules/')) return
+          if (normalized.includes('/plotly.js-dist-min/')) return 'vendor-plotly'
+          if (normalized.includes('/three/')) return 'vendor-three'
+          if (normalized.includes('/chart.js/')) return 'vendor-chart'
+          if (normalized.includes('/element-plus/') || normalized.includes('/@element-plus/')) {
+            return 'vendor-element-plus'
+          }
+          if (
+            normalized.includes('/vue/') ||
+            normalized.includes('/@vue/') ||
+            normalized.includes('/vue-router/') ||
+            normalized.includes('/pinia/') ||
+            normalized.includes('/axios/')
+          ) {
+            return 'vendor-vue'
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 3001,
     proxy: {

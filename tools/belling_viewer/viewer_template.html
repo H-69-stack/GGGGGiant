@@ -1,0 +1,1381 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>扩口数据修正、芯轴与型腔三维可视化看板</title>
+<style>
+  :root {
+    --bg: #f4f7fb;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --line: #dbe4f0;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .mono { font-variant-numeric: tabular-nums; font-family: Consolas, "Courier New", monospace; }
+
+  header.topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%);
+    color: #fff;
+    padding: 12px 22px;
+    border-bottom: 1px solid #1e293b;
+    box-shadow: 0 2px 12px rgba(15, 23, 42, 0.16);
+  }
+  .top-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .back-btn {
+    color: #cbd5e1; text-decoration: none; background: rgba(255,255,255,0.1);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; border: 1px solid rgba(255,255,255,0.14);
+  }
+  .back-btn:hover { background: rgba(255,255,255,0.2); color: #fff; }
+  .part-name { font-size: 18px; font-weight: 700; }
+  .alg-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .alg-btn {
+    border: 1px solid rgba(255,255,255,0.24); background: rgba(255,255,255,0.08);
+    color: #e2e8f0; padding: 6px 14px; border-radius: 8px; cursor: pointer;
+    font-weight: 600; font-size: 12px; font-family: inherit; transition: all .15s;
+  }
+  .alg-btn:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
+  .alg-btn.active { background: #2563eb; border-color: #60a5fa; color: #fff; box-shadow: 0 0 0 2px rgba(96,165,250,0.35); }
+  .alg-btn:disabled { opacity: 0.4; cursor: not-allowed; text-decoration: line-through; }
+
+  .kpi-strip {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    gap: 8px; margin-top: 10px;
+  }
+  .kpi-item {
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 8px; padding: 6px 10px;
+  }
+  .kpi-item .kl { font-size: 11px; color: #94a3b8; }
+  .kpi-item .kv { font-size: 13px; font-weight: 700; color: #fff; margin-top: 1px; }
+
+  main { max-width: 1560px; margin: 18px auto 48px; padding: 0 18px; display: flex; flex-direction: column; gap: 18px; }
+  .panel {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04); overflow: hidden;
+  }
+  .panel-hd {
+    padding: 12px 18px; background: #f8fafc; border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .panel-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
+  .badge-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 6px; background: var(--accent); color: #fff; font-size: 12px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .legend-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 99px; margin-right: 4px; vertical-align: middle; }
+  .panel-body { padding: 16px 18px; }
+
+  .curves-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 1080px) { .curves-grid { grid-template-columns: 1fr; } }
+  .chart-box { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fff; }
+  .chart-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 700; font-size: 13px; }
+  .curve-canvas { width: 100%; height: 220px; display: block; cursor: crosshair; }
+  .sub-canvas { width: 100%; height: 115px; display: block; cursor: crosshair; margin-top: 6px; border-top: 1px dashed #e2e8f0; }
+
+  .seg-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .seg-tag {
+    font-size: 11px; padding: 2px 8px; border-radius: 6px; font-weight: 600;
+    background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe;
+  }
+  .seg-tag.trans { background: var(--amber-soft); color: var(--amber); border-color: #fde68a; }
+
+  .sec2-split { display: grid; grid-template-columns: 420px 1fr; gap: 16px; margin-top: 14px; }
+  @media (max-width: 1120px) { .sec2-split { grid-template-columns: 1fr; } }
+  .detail-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: #f8fafc; }
+  .detail-canvas { width: 100%; height: 255px; display: block; background: #fff; border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; }
+  .kv-table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; border-radius: 8px; overflow: hidden; }
+  .kv-table td { padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  .kv-table td:first-child { color: var(--muted); width: 48%; }
+  .kv-table td:last-child { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; font-family: Consolas, monospace; }
+
+  .tbl-wrap { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; height: 500px; }
+  .tbl-toolbar {
+    padding: 8px 12px; background: #f8fafc; border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .tbl-scroll { overflow: auto; flex: 1; }
+  .st-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .st-table th {
+    position: sticky; top: 0; background: #f1f5f9; color: var(--muted); font-weight: 600;
+    padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; z-index: 2;
+  }
+  .st-table th:first-child, .st-table th:nth-child(2) { text-align: left; }
+  .st-table td {
+    padding: 5px 8px; border-bottom: 1px solid #eef2f6; text-align: right;
+    font-variant-numeric: tabular-nums; font-family: Consolas, monospace; cursor: pointer;
+  }
+  .st-table td:first-child, .st-table td:nth-child(2) { text-align: left; font-family: inherit; }
+  .st-table tr:hover td { background: #eff6ff; }
+  .st-table tr.active td { background: #dbeafe; font-weight: 700; color: #1e3a8a; }
+
+  .zone-pill { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .zone-flare { background: var(--accent-soft); color: var(--accent); }
+  .zone-fillet { background: var(--amber-soft); color: var(--amber); }
+  .zone-straight_ext { background: var(--green-soft); color: var(--green); }
+
+  .btn-sm {
+    padding: 4px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff;
+    color: var(--ink); font-size: 12px; cursor: pointer; font-family: inherit; font-weight: 600;
+  }
+  .btn-sm:hover { background: #f1f5f9; }
+  .btn-sm.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-sm.emerald { background: var(--green-soft); border-color: #a7f3d0; color: var(--green); }
+  .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  input[type=range] { vertical-align: middle; accent-color: var(--accent); }
+  select.mini, input.mini {
+    font-size: 12px; padding: 3px 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: var(--ink);
+  }
+  label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; user-select: none; }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+    padding: 8px 12px; background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px;
+  }
+  .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .sep { width: 1px; height: 20px; background: #cbd5e1; }
+
+  .viewer3d-layout { display: grid; grid-template-columns: 1fr 330px; gap: 14px; }
+  @media (max-width: 1120px) { .viewer3d-layout { grid-template-columns: 1fr; } }
+  .gl-wrap {
+    position: relative; height: 540px; border: 1px solid var(--line); border-radius: 10px;
+    overflow: hidden; background: #f8fafc;
+  }
+  .gl-wrap.dark { background: #0f172a; }
+  .gl-canvas-host { width: 100%; height: 100%; }
+  .gl-overlay-tl { position: absolute; top: 10px; left: 10px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+  .gl-chip {
+    background: rgba(15, 23, 42, 0.78); color: #f8fafc; font-size: 11px;
+    padding: 4px 9px; border-radius: 6px; backdrop-filter: blur(4px);
+  }
+  .gl-legend-br {
+    position: absolute; bottom: 10px; right: 10px;
+    background: rgba(255,255,255,0.92); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 10px; font-size: 11px; display: flex; flex-direction: column; gap: 3px;
+  }
+
+  .side-col { display: flex; flex-direction: column; gap: 10px; }
+  .info-card { border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: #f8fafc; }
+  .info-card h4 { margin: 0 0 8px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
+  .step-dl {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px; border-radius: 7px; border: 1px solid var(--line);
+    background: #fff; color: var(--accent); text-decoration: none; font-size: 12px; font-weight: 600; margin-bottom: 6px;
+  }
+  .step-dl:hover { background: var(--accent-soft); }
+
+  .cmp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .cmp-table th, .cmp-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+  .cmp-table th { background: #f8fafc; color: var(--muted); }
+
+  .note-inline {
+    display: block; font-size: 11px; font-weight: 400; color: #64748b; line-height: 1.35; margin-top: 2px;
+  }
+  .kpi-item .note-inline { color: #cbd5e1; opacity: 0.85; font-size: 10.5px; }
+  .chart-note {
+    margin-top: 6px; padding: 6px 10px; border-radius: 7px; background: #f8fafc;
+    border: 1px solid #e2e8f0; font-size: 11.5px; color: #475569; line-height: 1.45;
+  }
+  .tip {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 14px; height: 14px; border-radius: 99px; margin-left: 4px;
+    background: #e2e8f0; color: #475569; font-size: 10px; font-weight: 700; cursor: help;
+    vertical-align: middle;
+  }
+  .kpi-item .tip { background: rgba(255,255,255,0.2); color: #fff; }
+  body.hide-notes .note-inline, body.hide-notes .chart-note { display: none; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="top-row">
+    <div class="brand">
+      <a class="back-btn" href="index.html">← 返回 7 管件总览</a>
+      <div>
+        <div class="part-name" id="hdrPartName">管件</div>
+        <div style="font-size:12px;color:#94a3b8" id="hdrSub">原始 vs 修正测量 · 扩口芯轴与型腔站位 · WebGL 三维同轴配合</div>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <div class="alg-tabs" id="algTabs"></div>
+      <button type="button" class="alg-btn" id="btnToggleNotes" style="background:rgba(255,255,255,0.14)">隐藏批注</button>
+    </div>
+  </div>
+  <div class="kpi-strip" id="kpiStrip"></div>
+</header>
+
+<main>
+  <!-- 面板 1：原始测量 vs 修正后数据全曲线对比 -->
+  <section class="panel" id="panel1">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">1</span>
+        <span>实测原始数据 vs 修正后数据（外径周长 &amp; 壁厚曲线）</span>
+        <span class="panel-sub">展示大径直管段 Ls 剔除区、外径保形平滑（&le;0.03 mm）与系统壁厚平台规整（TL1~TL4）；点击曲线联动站位</span>
+      </div>
+      <div class="legend-row">
+        <span><i class="dot" style="background:#ef4444"></i>大端直管段 Ls (扩口剔除)</span>
+        <span><i class="dot" style="background:#94a3b8"></i>原始实测</span>
+        <span><i class="dot" style="background:#2563eb"></i>修正后使用</span>
+        <span><i class="dot" style="background:#059669"></i>修正差值</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="curves-grid">
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>外径周长：原始实测 vs 保形平滑 (mm)</span>
+            <span class="mono" id="hoverPerim" style="font-size:12px;color:#475569">悬停查看明细</span>
+          </div>
+          <canvas id="canvasPerimMain" class="curve-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong>横轴 <code>s</code> 为从原始大端起算的弧长；<strong>灰虚线</strong>=三维实测原始外径周长，<strong>蓝实线</strong>=去掉大端直段 <code>Ls</code>（红底区）后经保形平滑的周长（用于生成扩口腔体与芯轴）。
+          </div>
+          <canvas id="canvasPerimDiff" class="sub-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong><strong>绿线</strong>=平滑后周长与原始周长换算成半径的差值 Δr（<code>(P_平滑 - P_原始) / 2π</code>），<strong>红虚线</strong>为允许最大偏移上限 ±0.03 mm。
+          </div>
+        </div>
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>壁厚：原始实测 vs 等壁厚平台规整 (mm)</span>
+            <span class="mono" id="hoverWall" style="font-size:12px;color:#475569">悬停查看明细</span>
+          </div>
+          <canvas id="canvasWallMain" class="curve-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong><strong>灰虚线</strong>=沿管长实测原始壁厚；<strong>紫实线</strong>=自动识别等壁厚段（<code>TL1~TL4</code> 拉平为常值）与斜坡过渡段（<code>TLM*</code> 线性化）后的修正壁厚（直接用于减出扩口芯轴）。
+          </div>
+          <canvas id="canvasWallDiff" class="sub-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong><strong>绿线</strong>=修正壁厚减去原始壁厚的差值 Δt（正值说明修正壁厚略大于原实测，负值说明略小于原实测）。
+          </div>
+          <div class="seg-tags" id="wallSegTags"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 2：扩口腔体 & 芯轴站位数据与同心圆横截面 -->
+  <section class="panel" id="panel2">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">2</span>
+        <span>扩口型腔 &amp; 芯轴各站位参数、同心圆截面与站位明细表</span>
+        <span class="panel-sub">标准 X 轴系（小端 x=0，大端 x=+L）；展示腔体外径、长短芯轴外径、单侧壁厚间隙 (D_cav-D_long)/2</span>
+      </div>
+      <div class="legend-row">
+        <span><i class="dot" style="background:#2563eb"></i>扩口腔体外径</span>
+        <span><i class="dot" style="background:#059669"></i>长芯轴外径</span>
+        <span><i class="dot" style="background:#7c3aed"></i>短芯轴外径</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="curves-grid">
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>标准 X 轴直径分布：腔体 vs 长芯轴 vs 短芯轴 (mm)</span>
+            <span class="mono" id="hoverDia" style="font-size:12px;color:#475569">点击跳转站位</span>
+          </div>
+          <canvas id="canvasBellingDia" class="curve-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong>横轴 <code>x</code> 已对齐标准 X 轴（小径端在 x=0，大径端在 x=+L）；<strong>蓝线</strong>=扩口腔体外径，<strong>绿线</strong>=小端直圆柱拉伸与腔体等长的长芯轴外径，<strong>紫虚线</strong>=仅覆盖扩口工作段的短芯轴外径。
+          </div>
+        </div>
+        <div class="chart-box">
+          <div class="chart-title">
+            <span>单侧壁厚间隙 (D_cav - D_long)/2 vs 修正/原始壁厚 (mm)</span>
+            <span class="mono" id="hoverGap" style="font-size:12px;color:#475569">点击跳转站位</span>
+          </div>
+          <canvas id="canvasBellingGap" class="curve-canvas"></canvas>
+          <div class="chart-note">
+            <strong>图意：</strong><strong>绿虚线</strong>=腔体与长芯轴之间的单侧径向间隙 <code>(D_腔体 - D_长芯轴)/2</code>；<strong>紫实线</strong>=修正壁厚，<strong>灰虚线</strong>=原始壁厚（在扩口工作区内间隙应贴合修正壁厚，直延伸段间隙随管件外径缩小）。
+          </div>
+        </div>
+      </div>
+
+      <div class="sec2-split">
+        <div class="detail-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <strong id="stationTitle" class="mono">站位 #0</strong>
+            <div style="display:flex;gap:4px">
+              <button class="btn-sm" id="btnPrev10">-10</button>
+              <button class="btn-sm" id="btnPrev1">上一站</button>
+              <button class="btn-sm" id="btnNext1">下一站</button>
+              <button class="btn-sm" id="btnNext10">+10</button>
+            </div>
+          </div>
+          <input type="range" id="stationSlider" min="0" max="1" value="0" style="width:100%;margin-top:8px" />
+          <canvas id="canvasSection" class="detail-canvas"></canvas>
+          <div class="chart-note" style="margin-bottom:8px">
+            <strong>截面图意：</strong><strong>蓝外圈</strong>=当前站位扩口腔体外圆；<strong>橙实心圆</strong>=长芯轴外圆；<strong>灰虚圈</strong>=按原始实测壁厚推算的内孔参考；<strong>紫点</strong>=腔体上下分型线位置。
+          </div>
+          <table class="kv-table" id="stationKv"></table>
+        </div>
+
+        <div class="tbl-wrap">
+          <div class="tbl-toolbar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>站位数据明细</strong>
+              <select id="selZoneFilter" class="mini">
+                <option value="all">全部区段</option>
+                <option value="flare">扩口工作段</option>
+                <option value="fillet">过渡圆角区</option>
+                <option value="straight_ext">小端直圆柱延伸段</option>
+              </select>
+              <input id="inpSearchX" class="mini" placeholder="搜索 x 或 s (mm)..." style="width:135px" />
+            </div>
+            <button class="btn-sm emerald" id="btnExportCsv">导出全部站位 CSV</button>
+          </div>
+          <div class="tbl-scroll" id="tblScroll">
+            <table class="st-table">
+              <thead>
+                <tr>
+                  <th title="当前站位序号（按标准 X 轴从小端到大端递增）">#<span class="note-inline">序号</span></th>
+                  <th title="所属工艺区段：直延伸段 / 过渡圆角 / 扩口工作段">区段<span class="note-inline">所在段</span></th>
+                  <th title="标准 X 轴坐标，小端原点为 0，大端为 +L (mm)">X 坐标<span class="note-inline">距小端(mm)</span></th>
+                  <th title="原始测量时从大端起算的弧长坐标 s (mm)">原 s<span class="note-inline">原始弧长</span></th>
+                  <th title="去直段平滑后的扩口腔体外径 D_cav = P_平滑 / π (mm)">腔体外径<span class="note-inline">扩口外径</span></th>
+                  <th title="小端直圆柱拉伸至与腔体等长的长芯轴外径 (mm)">长芯轴径<span class="note-inline">全长芯轴</span></th>
+                  <th title="仅含大端扩口段(≤200mm)的短芯轴外径，未延伸处为 '-'">短芯轴径<span class="note-inline">工作段芯轴</span></th>
+                  <th title="原始三维扫描实测壁厚 (mm)">原壁厚<span class="note-inline">实测壁厚</span></th>
+                  <th title="经 TL* 等壁厚平台规整后的壁厚，芯轴由此减出 (mm)">修正壁厚<span class="note-inline">规整壁厚</span></th>
+                  <th title="腔体与长芯轴的单侧径向间隙 (腔体外径-长芯轴径)/2 (mm)">壁厚间隙<span class="note-inline">单侧余隙</span></th>
+                </tr>
+              </thead>
+              <tbody id="stationTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 3：WebGL 三维扩口腔体与芯轴同轴配合交互模型 -->
+  <section class="panel" id="panel3">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">3</span>
+        <span>扩口型腔 &amp; 扩口芯轴三维实体同轴配合（WebGL）</span>
+        <span class="panel-sub">半透明型腔 + 2 条分型边 + 3 面全局 C2 长/短芯轴；支持一键 xOy 半剖查看壁厚间隙与站位双环联动</span>
+      </div>
+      <div class="legend-row">
+        <button class="btn-sm active" id="btnThemeLight">工程白底</button>
+        <button class="btn-sm" id="btnThemeDark">CAD 暗底</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <strong>视角：</strong>
+          <button class="btn-sm" data-cam="iso">3D 等轴测</button>
+          <button class="btn-sm" data-cam="xoy">xOy 正视</button>
+          <button class="btn-sm" data-cam="xoz">xOz 俯视</button>
+          <button class="btn-sm" data-cam="yoz">yOz 端视</button>
+          <button class="btn-sm" data-cam="large">放大大径扩口端</button>
+          <button class="btn-sm" data-cam="small">放大小径直段</button>
+        </div>
+        <div class="sep"></div>
+        <div class="toolbar-group">
+          <strong>图层：</strong>
+          <label class="chk"><input type="checkbox" id="chkCav" checked /> 扩口腔体 (4面)</label>
+          <span>透明</span>
+          <input type="range" id="rngCavOpacity" min="10" max="100" value="38" style="width:72px" />
+          <span class="mono" id="lblCavOpacity">38%</span>
+          <label class="chk"><input type="checkbox" id="chkParting" checked /> 腔体分型边</label>
+          <label class="chk"><input type="checkbox" id="chkLong" checked /> 长芯轴 (3面)</label>
+          <label class="chk"><input type="checkbox" id="chkShort" /> 短芯轴 (3面)</label>
+          <select id="selShortPos" class="mini">
+            <option value="coaxial" selected>短芯轴：对齐大端扩口区</option>
+            <option value="origin">短芯轴：从 x=0 对齐</option>
+          </select>
+          <label class="chk"><input type="checkbox" id="chkStationRing" checked /> 当前站位双环</label>
+          <label class="chk"><input type="checkbox" id="chkWire" /> 网格线框</label>
+          <label class="chk"><input type="checkbox" id="chkAxes" checked /> XYZ 轴</label>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button class="btn-sm emerald" id="btnHalfCut">一键 xOy 半剖（透视壁厚间隙）</button>
+          <button class="btn-sm" id="btnOffCut">关闭剖切</button>
+          <label class="chk"><input type="checkbox" id="chkClip" /> 启用剖切</label>
+          <select id="selClipAxis" class="mini">
+            <option value="z" selected>Z 轴剖 (xOy 面)</option>
+            <option value="x">X 轴剖 (横截面)</option>
+            <option value="y">Y 轴剖 (纵截面)</option>
+          </select>
+          <input type="range" id="rngClipPos" min="-5" max="105" value="50" style="width:110px" />
+          <label class="chk"><input type="checkbox" id="chkClipFlip" /> 反转</label>
+          <label class="chk"><input type="checkbox" id="chkClipCavOnly" checked /> 仅剖腔体（芯轴完整保留）</label>
+        </div>
+      </div>
+
+      <div class="viewer3d-layout">
+        <div class="gl-wrap" id="glWrap">
+          <div id="glHost" class="gl-canvas-host"></div>
+          <div class="gl-overlay-tl">
+            <div class="gl-chip" id="glChip">左键旋转 · 右键平移 · 滚轮缩放</div>
+          </div>
+          <div class="gl-legend-br">
+            <div><i class="dot" style="background:#3b82f6"></i>扩口腔体（4面双半 NURBS）</div>
+            <div><i class="dot" style="background:#7c3aed"></i>腔体 2 条分型边</div>
+            <div><i class="dot" style="background:#f97316"></i>长芯轴（3面全局 C2 · mult=1）</div>
+            <div><i class="dot" style="background:#10b981"></i>短芯轴（3面 · 仅扩口段）</div>
+            <div><i class="dot" style="background:#ef4444"></i>当前选中站位截面环</div>
+          </div>
+        </div>
+
+        <div class="side-col">
+          <div class="info-card">
+            <h4>CAD 拓扑与 B-spline 精度体检</h4>
+            <table class="kv-table" id="cadDiagTable"></table>
+          </div>
+          <div class="info-card">
+            <h4>修正后 STEP 实体下载（当前算法）</h4>
+            <div id="stepDownloadBox"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 面板 4：本管件多算法横向对比 -->
+  <section class="panel" id="panel4">
+    <div class="panel-hd">
+      <div class="panel-title">
+        <span class="badge-num">4</span>
+        <span>本管件多算法（A / B / C）扩口数据与模型横向对比</span>
+        <span class="panel-sub">同时对比各算法修正壁厚、腔体外径、长芯轴直径及 B-spline 节点重数</span>
+      </div>
+      <div class="legend-row">
+        <label>横轴口径：
+          <select id="selCmpAxis" class="mini">
+            <option value="abs" selected>标准 X 坐标 (mm)</option>
+            <option value="rel">相对位置 (0~100%)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div style="overflow-x:auto;margin-bottom:14px">
+        <table class="cmp-table" id="cmpTable"></table>
+      </div>
+      <div class="curves-grid">
+        <div class="chart-box">
+          <div class="chart-title"><span>多算法腔体外径叠加对比 (mm)</span></div>
+          <canvas id="canvasCmpCav" class="curve-canvas"></canvas>
+          <div class="chart-note"><strong>图意：</strong>同一标准 X 轴下，对比算法 A / B / C 测算并生成的扩口腔体外径变化，用于确认不同截面算法提取的型腔外形一致性。</div>
+        </div>
+        <div class="chart-box">
+          <div class="chart-title"><span>多算法长芯轴外径叠加对比 (mm)</span></div>
+          <canvas id="canvasCmpLong" class="curve-canvas"></canvas>
+          <div class="chart-note"><strong>图意：</strong>同一标准 X 轴下，对比算法 A / B / C 的长芯轴直径（包含小端直圆柱拉伸直径与大端扩口区轮廓）。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="assets/three_bundle.min.js"></script>
+<script>
+const PART_DATA = __DATA_JSON__;
+
+const ALGS = PART_DATA.algorithms || {};
+const AVAILABLE_KEYS = ['A', 'B', 'C'].filter(k => !!ALGS[k]);
+let curAlg = (location.hash.match(/alg=([ABC])/) || [])[1];
+if (!curAlg || !ALGS[curAlg]) curAlg = PART_DATA.default_alg || AVAILABLE_KEYS[0];
+
+let curIdx = 0;
+let filteredStations = [];
+let hoverRawIdx = null;
+let hoverEffIdx = null;
+
+// ---------------- 通用 Canvas 高清适配 ----------------
+function setupCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(260, Math.floor(rect.width));
+  const h = Math.max(90, Math.floor(rect.height));
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function niceTicks(lo, hi, n = 5) {
+  if (!(hi > lo)) return [lo];
+  const step0 = (hi - lo) / Math.max(1, n - 1);
+  const mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const norm = step0 / mag;
+  const mult = norm < 1.5 ? 1 : (norm < 3 ? 2 : (norm < 7 ? 5 : 10));
+  const step = mult * mag;
+  const start = Math.ceil(lo / step) * step;
+  const out = [];
+  for (let v = start; v <= hi + step * 1e-6; v += step) out.push(v);
+  return out.length >= 2 ? out : [lo, hi];
+}
+
+function drawLineChart(canvas, opts) {
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = opts.pad || { l: 54, r: 16, t: 18, b: 26 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+  if (pw <= 20 || ph <= 20) return null;
+
+  const xs = opts.x;
+  let xmin = opts.xmin !== undefined ? opts.xmin : Math.min(...xs);
+  let xmax = opts.xmax !== undefined ? opts.xmax : Math.max(...xs);
+  if (!(xmax > xmin)) xmax = xmin + 1;
+
+  let allY = [];
+  (opts.series || []).forEach(s => s.y.forEach(v => { if (v !== null && Number.isFinite(v)) allY.push(v); }));
+  (opts.refs || []).forEach(rf => allY.push(rf.y));
+  if (!allY.length) allY = [0, 1];
+  let ymin = opts.ymin !== undefined ? opts.ymin : Math.min(...allY);
+  let ymax = opts.ymax !== undefined ? opts.ymax : Math.max(...allY);
+  if (ymax - ymin < 1e-6) { ymin -= 0.5; ymax += 0.5; }
+  else {
+    const dy = (ymax - ymin) * 0.08;
+    ymin -= dy; ymax += dy;
+  }
+
+  const X = v => pad.l + ((v - xmin) / (xmax - xmin)) * pw;
+  const Y = v => pad.t + ph - ((v - ymin) / (ymax - ymin)) * ph;
+
+  // 背景区段色带
+  (opts.bands || []).forEach(b => {
+    const x0 = Math.max(pad.l, X(b.x0));
+    const x1 = Math.min(pad.l + pw, X(b.x1));
+    if (x1 > x0) {
+      ctx.fillStyle = b.color;
+      ctx.fillRect(x0, pad.t, x1 - x0, ph);
+      if (b.label && (x1 - x0) > 28) {
+        ctx.fillStyle = b.textColor || '#475569';
+        ctx.font = '10px Microsoft YaHei, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.label, (x0 + x1) / 2, pad.t + 11);
+      }
+    }
+  });
+
+  // 网格
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 1;
+  ctx.font = '10px Consolas, monospace';
+  ctx.fillStyle = '#64748b';
+  niceTicks(ymin, ymax, 4).forEach(t => {
+    const py = Y(t);
+    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
+    ctx.textAlign = 'right';
+    ctx.fillText(t.toFixed(opts.yDec ?? 2), pad.l - 5, py + 3);
+  });
+  niceTicks(xmin, xmax, 5).forEach(t => {
+    const px = X(t);
+    ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillText(t.toFixed(opts.xDec ?? 0), px, pad.t + ph + 15);
+  });
+
+  // 参考线
+  (opts.refs || []).forEach(rf => {
+    const py = Y(rf.y);
+    ctx.save();
+    ctx.strokeStyle = rf.color || '#cbd5e1';
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
+    if (rf.label) {
+      ctx.fillStyle = rf.color || '#64748b';
+      ctx.textAlign = 'left';
+      ctx.fillText(rf.label, pad.l + 4, py - 3);
+    }
+    ctx.restore();
+  });
+
+  // 曲线
+  (opts.series || []).forEach(s => {
+    const sx = s.x || xs;
+    ctx.save();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.width || 1.8;
+    if (s.dash) ctx.setLineDash(s.dash);
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < sx.length; i++) {
+      const yv = s.y[i];
+      if (yv === null || !Number.isFinite(yv)) { started = false; continue; }
+      const px = X(sx[i]);
+      const py = Y(yv);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // 选中站位竖线
+  if (opts.markerX !== undefined && opts.markerX !== null) {
+    const mx = X(opts.markerX);
+    if (mx >= pad.l && mx <= pad.l + pw) {
+      ctx.save();
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(mx, pad.t); ctx.lineTo(mx, pad.t + ph); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // 外框
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.strokeRect(pad.l, pad.t, pw, ph);
+  return { pad, pw, ph, xmin, xmax };
+}
+
+function attachChartPointer(canvas, getGeom, getXArr, onHover, onClick) {
+  canvas.addEventListener('mousemove', ev => {
+    const g = getGeom();
+    const xArr = getXArr();
+    if (!g || !xArr || !xArr.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const ratio = Math.max(0, Math.min(1, (mx - g.pad.l) / g.pw));
+    const xv = g.xmin + ratio * (g.xmax - g.xmin);
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < xArr.length; i++) {
+      const d = Math.abs(xArr[i] - xv);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    onHover(best, xv);
+  });
+  canvas.addEventListener('mouseleave', () => onHover(null, null));
+  canvas.addEventListener('click', ev => {
+    const g = getGeom();
+    const xArr = getXArr();
+    if (!g || !xArr || !xArr.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const ratio = Math.max(0, Math.min(1, (mx - g.pad.l) / g.pw));
+    const xv = g.xmin + ratio * (g.xmax - g.xmin);
+    onClick(xv);
+  });
+}
+
+// ---------------- 渲染顶部与 KPI ----------------
+function renderHeader() {
+  document.getElementById('hdrPartName').textContent = `${PART_DATA.part} · 扩口数据修正与三维看板`;
+  const g = ALGS[curAlg];
+  const m = g.meta;
+  document.getElementById('hdrSub').textContent =
+    `当前算法 ${curAlg} · 构建时间 ${PART_DATA.built_at} · 原始长度 ${m.source_length_mm.toFixed(2)} mm → 剔除 Ls=${m.large_end_straight_mm.toFixed(2)} mm → 有效腔体 ${m.cavity_length_mm.toFixed(2)} mm`;
+
+  const tabs = document.getElementById('algTabs');
+  tabs.innerHTML = '';
+  ['A', 'B', 'C'].forEach(k => {
+    const btn = document.createElement('button');
+    btn.className = 'alg-btn' + (k === curAlg ? ' active' : '');
+    btn.textContent = `算法 ${k}`;
+    if (!ALGS[k]) {
+      btn.disabled = true;
+      btn.title = (PART_DATA.failure_reasons && PART_DATA.failure_reasons[k]) || '未生成此算法';
+    } else {
+      btn.onclick = () => switchAlgorithm(k);
+    }
+    tabs.appendChild(btn);
+  });
+
+  const c = g.cad;
+  const kpis = [
+    ['原长 / 剔除 Ls', `${m.source_length_mm.toFixed(2)} / ${m.large_end_straight_mm.toFixed(2)} mm`, '实测管件总长 / 扩口时剔除的大端等径直管段长度'],
+    ['有效腔体 / 长芯轴长', `${m.cavity_length_mm.toFixed(2)} mm`, '去掉大端直段 Ls 后的腔体与全长芯轴轴向长度'],
+    ['扩口工作段 / 短芯轴', `${m.short_length_mm.toFixed(2)} mm (x=${m.flare_interval_x[0].toFixed(1)}~${m.flare_interval_x[1].toFixed(1)})`, '实际扩口成形区间长度及在标准 X 轴的起止坐标'],
+    ['圆角过渡 / 延伸段', `${m.fillet_mm.toFixed(2)} / ${m.extension_length_mm.toFixed(2)} mm`, '长芯轴直段与扩口交界圆角长 / 小端直圆柱拉伸长度'],
+    ['壁厚自动分段', `${m.wall_segments_count} 段 (${m.wall_summary})`, '等壁厚平台自动切分数量及各平台标称壁厚'],
+    ['外径平滑 / 壁厚最大修正', `≤${m.max_radial_smooth_mm.toFixed(4)} / ${m.max_wall_corr_mm.toFixed(3)} mm`, '外径周长最大径向平滑量 / 平台规整后壁厚最大改变量'],
+    ['芯轴节点 / 内部重数', `${c.long_knots} knots / mult=${c.long_max_mult}`, '长芯轴母线 B-spline 节点数；mult=1 表示无分段拆面环线'],
+    ['腔体 / 芯轴面数', `${c.cav_faces}面(${c.cav_parting_edges}分型边) / ${c.long_faces}面`, '腔体=2对称半侧面+2端面；芯轴=1整侧面+2端面'],
+  ];
+  document.getElementById('kpiStrip').innerHTML = kpis.map(
+    ([kl, kv, kn]) => `<div class="kpi-item"><div class="kl">${kl} <span class="tip" title="${kn}">?</span></div><div class="kv mono">${kv}</div><span class="note-inline">${kn}</span></div>`
+  ).join('');
+}
+
+// ---------------- 面板 1：原始 vs 修正曲线 ----------------
+let geomP1Main = null, geomP1Wall = null;
+function renderPanel1() {
+  const g = ALGS[curAlg];
+  const rs = g.raw_series;
+  const m = g.meta;
+  const st = g.belling_stations[curIdx];
+  const markerS = st ? st.s : null;
+
+  const bandsPerim = [];
+  if (m.large_end_straight_mm > 0) {
+    bandsPerim.push({ x0: 0, x1: m.large_end_straight_mm, color: 'rgba(239,68,68,0.10)', label: `剔除直段 Ls=${m.large_end_straight_mm.toFixed(1)}mm`, textColor: '#dc2626' });
+  }
+  geomP1Main = drawLineChart(document.getElementById('canvasPerimMain'), {
+    x: rs.s,
+    bands: bandsPerim,
+    markerX: markerS,
+    yDec: 1,
+    series: [
+      { y: rs.pr, color: '#94a3b8', dash: [4, 3], width: 1.5 },
+      { y: rs.ps, color: '#2563eb', width: 2.0 },
+    ],
+  });
+  drawLineChart(document.getElementById('canvasPerimDiff'), {
+    x: rs.s,
+    bands: bandsPerim,
+    markerX: markerS,
+    yDec: 3,
+    ymin: -0.036, ymax: 0.036,
+    refs: [
+      { y: 0, color: '#94a3b8' },
+      { y: 0.03, color: '#ef4444', label: '+0.03mm' },
+      { y: -0.03, color: '#ef4444', label: '-0.03mm' },
+    ],
+    series: [{ y: rs.dr, color: '#059669', width: 1.6 }],
+  });
+
+  const bandsWall = (g.wall_segments || []).map(seg => ({
+    x0: seg.s0, x1: seg.s1,
+    color: seg.kind === 'flat' ? 'rgba(124,58,237,0.06)' : 'rgba(217,119,6,0.07)',
+    label: seg.kind === 'flat' ? `${seg.name}:${seg.t0.toFixed(2)}` : seg.name,
+    textColor: seg.kind === 'flat' ? '#6d28d9' : '#b45309',
+  }));
+  geomP1Wall = drawLineChart(document.getElementById('canvasWallMain'), {
+    x: rs.s,
+    bands: bandsWall,
+    markerX: markerS,
+    yDec: 2,
+    series: [
+      { y: rs.tr, color: '#94a3b8', dash: [4, 3], width: 1.5 },
+      { y: rs.tc, color: '#7c3aed', width: 2.2 },
+    ],
+  });
+  drawLineChart(document.getElementById('canvasWallDiff'), {
+    x: rs.s,
+    bands: bandsWall,
+    markerX: markerS,
+    yDec: 3,
+    refs: [{ y: 0, color: '#94a3b8', label: '0' }],
+    series: [{ y: rs.dt, color: '#059669', width: 1.6 }],
+  });
+
+  document.getElementById('wallSegTags').innerHTML = (g.wall_segments || []).map(seg => (
+    seg.kind === 'flat'
+      ? `<span class="seg-tag">${seg.name}: ${seg.t0.toFixed(2)} mm (${seg.s0.toFixed(0)}~${seg.s1.toFixed(0)} mm, 长 ${seg.length.toFixed(0)})</span>`
+      : `<span class="seg-tag trans">${seg.name}: ${seg.t0.toFixed(2)}→${seg.t1.toFixed(2)} mm (长 ${seg.length.toFixed(0)})</span>`
+  )).join('');
+}
+
+// ---------------- 面板 2：扩口站位曲线、同心圆截面与明细表 ----------------
+let geomP2Dia = null, geomP2Gap = null;
+function renderPanel2Charts() {
+  const g = ALGS[curAlg];
+  const sts = g.belling_stations;
+  const xs = sts.map(s => s.x);
+  const st = sts[curIdx];
+  const m = g.meta;
+
+  const bands = [
+    ...(m.extension_length_mm > 0 ? [{ x0: 0, x1: m.extension_length_mm, color: 'rgba(5,150,105,0.06)', label: '小端直圆柱延伸段', textColor: '#047857' }] : []),
+    { x0: m.flare_interval_x[0], x1: m.flare_interval_x[1], color: 'rgba(37,99,235,0.06)', label: '扩口工作段', textColor: '#1d4ed8' },
+  ];
+  geomP2Dia = drawLineChart(document.getElementById('canvasBellingDia'), {
+    x: xs,
+    bands,
+    markerX: st ? st.x : null,
+    yDec: 1,
+    series: [
+      { y: sts.map(s => s.dc), color: '#2563eb', width: 2.0 },
+      { y: sts.map(s => s.dl), color: '#059669', width: 2.0 },
+      { y: sts.map(s => s.ds), color: '#7c3aed', width: 2.2, dash: [5, 3] },
+    ],
+  });
+  geomP2Gap = drawLineChart(document.getElementById('canvasBellingGap'), {
+    x: xs,
+    bands,
+    markerX: st ? st.x : null,
+    yDec: 3,
+    series: [
+      { y: sts.map(s => s.tr), color: '#94a3b8', dash: [4, 3], width: 1.4 },
+      { y: sts.map(s => s.tc), color: '#7c3aed', width: 2.0 },
+      { y: sts.map(s => s.gw), color: '#059669', dash: [6, 3], width: 1.8 },
+    ],
+  });
+}
+
+function renderStationSection() {
+  const g = ALGS[curAlg];
+  const st = g.belling_stations[curIdx];
+  if (!st) return;
+
+  const zoneLabel = { flare: '扩口工作段', fillet: '交界圆角区', straight_ext: '小端直圆柱延伸段' }[st.z] || st.z;
+  document.getElementById('stationTitle').textContent = `站位 #${st.i} · x=${st.x.toFixed(2)} mm (${zoneLabel})`;
+  const slider = document.getElementById('stationSlider');
+  slider.max = String(Math.max(0, g.belling_stations.length - 1));
+  slider.value = String(curIdx);
+
+  // 同心圆截面绘制
+  const { ctx, w, h } = setupCanvas(document.getElementById('canvasSection'));
+  const cx = w * 0.48, cy = h * 0.52;
+  const maxR = Math.min(w, h) * 0.36;
+  const rc = st.dc / 2.0;
+  const rl = st.dl / 2.0;
+  const ri = Math.max(0.5, st.di / 2.0);
+  const scale = maxR / Math.max(rc, ri, 1);
+
+  // 坐标十字
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - maxR - 18, cy); ctx.lineTo(cx + maxR + 18, cy);
+  ctx.moveTo(cx, cy - maxR - 18); ctx.lineTo(cx, cy + maxR + 18);
+  ctx.stroke();
+
+  // 腔体外圆与间隙环带
+  ctx.fillStyle = 'rgba(37,99,235,0.12)';
+  ctx.beginPath(); ctx.arc(cx, cy, rc * scale, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#2563eb'; ctx.lineWidth = 2.2; ctx.stroke();
+
+  // 原始实测内圆参考（虚线）
+  ctx.save();
+  ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1.4; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.arc(cx, cy, ri * scale, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+
+  // 长芯轴实心截面
+  ctx.fillStyle = 'rgba(249,115,22,0.22)';
+  ctx.beginPath(); ctx.arc(cx, cy, rl * scale, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#ea580c'; ctx.lineWidth = 2.0; ctx.stroke();
+
+  // 分型点标记
+  [1, -1].forEach(sgn => {
+    ctx.fillStyle = '#7c3aed';
+    ctx.beginPath(); ctx.arc(cx, cy - sgn * rc * scale, 4, 0, Math.PI * 2); ctx.fill();
+  });
+
+  // 注释文本
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '11px Consolas, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`腔体 OD = ${st.dc.toFixed(3)} mm`, 10, 18);
+  ctx.fillStyle = '#c2410c';
+  ctx.fillText(`长芯轴 = ${st.dl.toFixed(3)} mm`, 10, 34);
+  ctx.fillStyle = '#059669';
+  ctx.fillText(`单侧间隙 = ${st.gw.toFixed(3)} mm`, 10, 50);
+  if (st.ds !== null) {
+    ctx.fillStyle = '#6d28d9';
+    ctx.fillText(`短芯轴 = ${st.ds.toFixed(3)} mm`, 10, 66);
+  }
+
+  document.getElementById('stationKv').innerHTML = `
+    <tr><td>标准 X 坐标 / 原弧长 s<span class="note-inline">X=距小端位置；s=原始数据距大端弧长</span></td><td>${st.x.toFixed(3)} / ${st.s.toFixed(3)} mm</td></tr>
+    <tr><td>原始 / 平滑外径周长<span class="note-inline">实测周长 vs 保形平滑后周长</span></td><td>${st.pr.toFixed(3)} / ${st.pc.toFixed(3)} mm</td></tr>
+    <tr><td>原始 / 修正壁厚<span class="note-inline">实测壁厚 vs 等壁厚平台规整壁厚</span></td><td>${st.tr.toFixed(3)} / ${st.tc.toFixed(3)} mm</td></tr>
+    <tr><td>扩口腔体外径 D_cav<span class="note-inline">平滑外径周长 ÷ π</span></td><td>${st.dc.toFixed(3)} mm</td></tr>
+    <tr><td>长芯轴外径 D_long<span class="note-inline">扩口区=腔体减壁厚；直延伸段=小端内径定值</span></td><td>${st.dl.toFixed(3)} mm</td></tr>
+    <tr><td>短芯轴外径 D_short<span class="note-inline">仅在大端扩口段有定义，工作段内等于长芯轴</span></td><td>${st.ds !== null ? st.ds.toFixed(3) + ' mm' : '未及此处 (仅扩口段)'}</td></tr>
+    <tr><td>单侧壁厚间隙 (D_cav-D_long)/2<span class="note-inline">腔体内表面到芯轴外表面的单侧径向余隙</span></td><td>${st.gw.toFixed(3)} mm</td></tr>
+  `;
+}
+
+function renderStationTable() {
+  const g = ALGS[curAlg];
+  const zf = document.getElementById('selZoneFilter').value;
+  const kw = document.getElementById('inpSearchX').value.trim();
+  filteredStations = g.belling_stations.filter(st => {
+    if (zf !== 'all' && st.z !== zf) return false;
+    if (kw && !st.x.toFixed(2).includes(kw) && !st.s.toFixed(2).includes(kw) && String(st.i) !== kw) return false;
+    return true;
+  });
+  const zoneText = { flare: '扩口段', fillet: '圆角', straight_ext: '直延伸' };
+  const tbody = document.getElementById('stationTbody');
+  tbody.innerHTML = filteredStations.map(st => `
+    <tr data-idx="${st.i}" class="${st.i === curIdx ? 'active' : ''}">
+      <td>#${st.i}</td>
+      <td><span class="zone-pill zone-${st.z}">${zoneText[st.z] || st.z}</span></td>
+      <td>${st.x.toFixed(2)}</td>
+      <td>${st.s.toFixed(2)}</td>
+      <td>${st.dc.toFixed(3)}</td>
+      <td>${st.dl.toFixed(3)}</td>
+      <td>${st.ds !== null ? st.ds.toFixed(3) : '-'}</td>
+      <td>${st.tr.toFixed(3)}</td>
+      <td>${st.tc.toFixed(3)}</td>
+      <td>${st.gw.toFixed(3)}</td>
+    </tr>
+  `).join('');
+  tbody.querySelectorAll('tr').forEach(tr => {
+    tr.onclick = () => selectStation(Number(tr.getAttribute('data-idx')));
+  });
+}
+
+function selectStation(idx, scrollTable = false) {
+  const g = ALGS[curAlg];
+  if (!g || !g.belling_stations.length) return;
+  curIdx = Math.max(0, Math.min(g.belling_stations.length - 1, idx));
+  renderPanel1();
+  renderPanel2Charts();
+  renderStationSection();
+  const tbody = document.getElementById('stationTbody');
+  tbody.querySelectorAll('tr').forEach(tr => {
+    const active = Number(tr.getAttribute('data-idx')) === curIdx;
+    tr.classList.toggle('active', active);
+    if (active && scrollTable) tr.scrollIntoView({ block: 'nearest' });
+  });
+  updateStationRings3D();
+}
+
+function jumpByOrigS(sVal) {
+  const sts = ALGS[curAlg].belling_stations;
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < sts.length; i++) {
+    const d = Math.abs(sts[i].s - sVal);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  selectStation(best, true);
+}
+
+function jumpByX(xVal) {
+  const sts = ALGS[curAlg].belling_stations;
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < sts.length; i++) {
+    const d = Math.abs(sts[i].x - xVal);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  selectStation(best, true);
+}
+
+// ---------------- 面板 3：Three.js 3D 同轴渲染与剖切 ----------------
+let scene, camera, renderer, controls;
+let rootGroup, cavMesh, longMesh, shortMesh, partingGroup, wireGroup, axesHelper, ringCav, ringMandrel;
+let cavMat, longMat, shortMat;
+let clipPlane, modelBounds = { minX: 0, maxX: 500, maxR: 35 };
+
+function makeBufferGeo(m) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(m.v, 3));
+  geo.setIndex(m.f);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function initThree() {
+  const host = document.getElementById('glHost');
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color('#f8fafc');
+  camera = new THREE.PerspectiveCamera(40, host.clientWidth / Math.max(1, host.clientHeight), 0.5, 10000);
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(host.clientWidth, host.clientHeight);
+  renderer.localClippingEnabled = true;
+  host.innerHTML = '';
+  host.appendChild(renderer.domElement);
+
+  controls = new window.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+  const dl1 = new THREE.DirectionalLight(0xffffff, 0.78);
+  dl1.position.set(400, 500, 600);
+  scene.add(dl1);
+  const dl2 = new THREE.DirectionalLight(0xdbeafe, 0.45);
+  dl2.position.set(-400, -300, -400);
+  scene.add(dl2);
+
+  clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+  rootGroup = new THREE.Group();
+  scene.add(rootGroup);
+
+  function loop() {
+    requestAnimationFrame(loop);
+    controls.update();
+    renderer.render(scene, camera);
+  }
+  loop();
+
+  window.addEventListener('resize', () => {
+    const w = host.clientWidth, h = Math.max(1, host.clientHeight);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+  });
+}
+
+function rebuild3DScene() {
+  if (!scene) initThree();
+  while (rootGroup.children.length) rootGroup.remove(rootGroup.children[0]);
+
+  const g = ALGS[curAlg];
+  const ms = g.meshes;
+  const m = g.meta;
+
+  cavMat = new THREE.MeshPhongMaterial({
+    color: 0x3b82f6, specular: 0x93c5fd, shininess: 48,
+    transparent: true, opacity: Number(document.getElementById('rngCavOpacity').value) / 100,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  longMat = new THREE.MeshPhongMaterial({
+    color: 0xf97316, specular: 0xffedd5, shininess: 60, side: THREE.DoubleSide,
+  });
+  shortMat = new THREE.MeshPhongMaterial({
+    color: 0x10b981, specular: 0xd1fae5, shininess: 60, side: THREE.DoubleSide,
+  });
+
+  const geoCav = makeBufferGeo(ms.cavity);
+  const geoLong = makeBufferGeo(ms.long);
+  const geoShort = makeBufferGeo(ms.short);
+
+  cavMesh = new THREE.Mesh(geoCav, cavMat);
+  longMesh = new THREE.Mesh(geoLong, longMat);
+  shortMesh = new THREE.Mesh(geoShort, shortMat);
+  rootGroup.add(cavMesh, longMesh, shortMesh);
+
+  // 分型边高亮线
+  partingGroup = new THREE.Group();
+  const pMat = new THREE.LineBasicMaterial({ color: 0x6d28d9, linewidth: 2 });
+  (ms.parting_lines || []).forEach(line => {
+    if (!line.length) return;
+    const pts = line.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+    partingGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), pMat));
+  });
+  rootGroup.add(partingGroup);
+
+  // 线框图层
+  wireGroup = new THREE.Group();
+  const wMat = new THREE.LineBasicMaterial({ color: 0x334155, transparent: true, opacity: 0.28 });
+  wireGroup.add(new THREE.LineSegments(new THREE.WireframeGeometry(geoCav), wMat));
+  wireGroup.add(new THREE.LineSegments(new THREE.WireframeGeometry(geoLong), wMat));
+  rootGroup.add(wireGroup);
+
+  // 坐标轴与 xOy 半透明基准网格
+  axesHelper = new THREE.Group();
+  const axLen = Math.max(120, m.cavity_length_mm * 1.12);
+  axesHelper.add(new THREE.AxesHelper(axLen * 0.22));
+  const grid = new THREE.GridHelper(axLen, 20, 0x94a3b8, 0xe2e8f0);
+  grid.rotation.x = Math.PI / 2; // 放到 xOy 平面 (Z=0)
+  grid.position.set(m.cavity_length_mm / 2, 0, 0);
+  axesHelper.add(grid);
+  rootGroup.add(axesHelper);
+
+  // 当前站位双高亮环
+  const seg = 64;
+  const ringPts = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = (i / seg) * Math.PI * 2;
+    ringPts.push(new THREE.Vector3(0, Math.cos(a), Math.sin(a)));
+  }
+  const rGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
+  ringCav = new THREE.Line(rGeo, new THREE.LineBasicMaterial({ color: 0xef4444 }));
+  ringMandrel = new THREE.Line(rGeo, new THREE.LineBasicMaterial({ color: 0x16a34a }));
+  rootGroup.add(ringCav, ringMandrel);
+
+  modelBounds = {
+    minX: 0,
+    maxX: Math.max(m.cavity_length_mm, m.long_length_mm),
+    maxR: Math.max(m.cav_large_dia_mm / 2, 10),
+  };
+  applyLayerVisibility();
+  applyClip();
+  updateStationRings3D();
+  setCameraView('iso');
+}
+
+function applyLayerVisibility() {
+  if (!cavMesh) return;
+  const g = ALGS[curAlg];
+  const cavOp = Number(document.getElementById('rngCavOpacity').value) / 100;
+  document.getElementById('lblCavOpacity').textContent = `${Math.round(cavOp * 100)}%`;
+  cavMat.opacity = cavOp;
+  cavMat.transparent = cavOp < 0.99;
+  cavMat.depthWrite = cavOp >= 0.99;
+
+  cavMesh.visible = document.getElementById('chkCav').checked;
+  partingGroup.visible = document.getElementById('chkParting').checked;
+  longMesh.visible = document.getElementById('chkLong').checked;
+  shortMesh.visible = document.getElementById('chkShort').checked;
+  shortMesh.position.x = document.getElementById('selShortPos').value === 'coaxial' ? g.meta.short_x_offset : 0;
+  wireGroup.visible = document.getElementById('chkWire').checked;
+  axesHelper.visible = document.getElementById('chkAxes').checked;
+  const showRings = document.getElementById('chkStationRing').checked;
+  ringCav.visible = showRings;
+  ringMandrel.visible = showRings;
+}
+
+function updateStationRings3D() {
+  if (!ringCav) return;
+  const st = ALGS[curAlg].belling_stations[curIdx];
+  if (!st) return;
+  ringCav.position.set(st.x, 0, 0);
+  ringCav.scale.set(1, st.dc / 2, st.dc / 2);
+  ringMandrel.position.set(st.x, 0, 0);
+  ringMandrel.scale.set(1, st.dl / 2, st.dl / 2);
+}
+
+function applyClip() {
+  if (!cavMat) return;
+  const on = document.getElementById('chkClip').checked;
+  if (!on) {
+    cavMat.clippingPlanes = [];
+    longMat.clippingPlanes = [];
+    shortMat.clippingPlanes = [];
+    return;
+  }
+  const axis = document.getElementById('selClipAxis').value;
+  const pct = Number(document.getElementById('rngClipPos').value) / 100;
+  const flip = document.getElementById('chkClipFlip').checked ? -1 : 1;
+  const cavOnly = document.getElementById('chkClipCavOnly').checked;
+
+  const { minX, maxX, maxR } = modelBounds;
+  let normal, pos;
+  if (axis === 'z') {
+    normal = new THREE.Vector3(0, 0, -1 * flip);
+    pos = (pct * 2 - 1) * maxR * 1.15;
+    clipPlane.set(normal, flip * pos);
+  } else if (axis === 'y') {
+    normal = new THREE.Vector3(0, -1 * flip, 0);
+    pos = (pct * 2 - 1) * maxR * 1.15;
+    clipPlane.set(normal, flip * pos);
+  } else {
+    normal = new THREE.Vector3(-1 * flip, 0, 0);
+    pos = minX + pct * (maxX - minX);
+    clipPlane.set(normal, flip * pos);
+  }
+  cavMat.clippingPlanes = [clipPlane];
+  longMat.clippingPlanes = cavOnly ? [] : [clipPlane];
+  shortMat.clippingPlanes = cavOnly ? [] : [clipPlane];
+}
+
+function setCameraView(mode) {
+  if (!camera || !controls) return;
+  const L = modelBounds.maxX;
+  const R = modelBounds.maxR;
+  const cx = L * 0.5;
+  if (mode === 'iso') {
+    controls.target.set(cx, 0, 0);
+    camera.position.set(cx * 0.65, -L * 0.72, L * 0.45);
+  } else if (mode === 'xoy') {
+    controls.target.set(cx, 0, 0);
+    camera.position.set(cx, 0, L * 0.95);
+  } else if (mode === 'xoz') {
+    controls.target.set(cx, 0, 0);
+    camera.position.set(cx, L * 0.95, 0.01);
+  } else if (mode === 'yoz') {
+    controls.target.set(L * 0.8, 0, 0);
+    camera.position.set(L + Math.max(180, R * 6), 0, 0);
+  } else if (mode === 'large') {
+    const fx = Math.max(0, L - Math.min(180, L * 0.25));
+    controls.target.set(fx, 0, 0);
+    camera.position.set(fx + 140, -190, 140);
+  } else if (mode === 'small') {
+    controls.target.set(60, 0, 0);
+    camera.position.set(60, -190, 140);
+  }
+  controls.update();
+}
+
+function renderCadDiagAndSteps() {
+  const g = ALGS[curAlg];
+  const c = g.cad;
+  const m = g.meta;
+  document.getElementById('cadDiagTable').innerHTML = `
+    <tr><td>腔体面数 / 分型边<span class="note-inline">两半 NURBS 侧面 + 两平面端盖 + 2条分型边</span></td><td>${c.cav_faces} 面 (2 BSpline + 2 Plane) / ${c.cav_parting_edges} 条</td></tr>
+    <tr><td>腔体表面接缝度 / 体积<span class="note-inline">0° 表示两半侧面平滑无折角；实体几何体积</span></td><td>${c.cav_seam_deg.toFixed(4)}° / ${c.cav_volume_mm3.toFixed(1)} mm³</td></tr>
+    <tr><td>长芯轴面数 / 体积<span class="note-inline">1张无缝回转侧面 + 2平面端盖构成 3 面实体</span></td><td>${c.long_faces} 面 / ${c.long_volume_mm3.toFixed(1)} mm³</td></tr>
+    <tr><td>长芯轴母线节点 / 重数<span class="note-inline">mult=1 为全局 C2 连续，在 SolidWorks 不拆面</span></td><td>${c.long_knots} knots / max mult=${c.long_max_mult}</td></tr>
+    <tr><td>短芯轴面数 / 节点 / 重数<span class="note-inline">仅含扩口段的三面回转芯轴质量体检</span></td><td>${c.short_faces} 面 / ${c.short_knots} knots / mult=${c.short_max_mult}</td></tr>
+    <tr><td>同轴配合 STEP<span class="note-inline">腔体(4面)与长芯轴(3面)在同一坐标系的装配文件</span></td><td>${c.fit_solids} 实体 / ${c.fit_faces} 面 (长 ${m.cavity_length_mm.toFixed(2)} mm)</td></tr>
+  `;
+  const sf = g.step_files;
+  document.getElementById('stepDownloadBox').innerHTML = [
+    ['01_扩口_腔体.step（4面原生）', '由去直段+保形平滑外径生成的扩口型腔外实体', sf.cav],
+    ['02_扩口_短芯轴.step（3面）', '仅覆盖大端扩口段(≤200mm)的三面芯轴实体', sf.short],
+    ['02_扩口_长芯轴.step（3面 · mult=1）', '小端直圆柱拉伸至与腔体等长的三面芯轴实体', sf.long],
+    ['03_腔体与长芯轴配合.step（2体7面）', '腔体+长芯轴同轴装配（可直接导入 SolidWorks）', sf.fit],
+  ].map(([lbl, desc, item]) => `
+    <a class="step-dl" href="${item.href}" download title="${desc}">
+      <span>${lbl}<span class="note-inline">${desc}</span></span>
+      <span class="mono">${item.kb} KB ⬇</span>
+    </a>
+  `).join('');
+}
+
+// ---------------- 面板 4：多算法对比 ----------------
+function renderPanel4() {
+  const keys = AVAILABLE_KEYS;
+  const rowsSpec = [
+    ['原长 (mm)', '实测整管中心线总长', g => g.meta.source_length_mm.toFixed(2)],
+    ['剔除大端直段 Ls (mm)', '大端不参与扩口的等径直管段长度', g => `${g.meta.large_end_straight_mm.toFixed(2)} (${g.meta.large_end_straight_source})`],
+    ['有效腔体 / 长芯轴长 (mm)', '剔除直段后的扩口型腔与长芯轴全长', g => g.meta.cavity_length_mm.toFixed(2)],
+    ['壁厚自动分段', '等壁厚段TL*拉平后的各平台壁厚与长度', g => `${g.meta.wall_segments_count} 段 · ${g.meta.wall_summary}`],
+    ['最大壁厚修正 (mm)', '原始壁厚与平台规整壁厚的最大差值', g => g.meta.max_wall_corr_mm.toFixed(3)],
+    ['腔体小端 → 大端直径 (mm)', '扩口腔体两端的外径范围', g => `${g.meta.cav_small_dia_mm.toFixed(2)} → ${g.meta.cav_large_dia_mm.toFixed(2)}`],
+    ['长芯轴小端 → 大端直径 (mm)', '长芯轴两端的外径范围', g => `${g.meta.long_small_dia_mm.toFixed(2)} → ${g.meta.long_large_dia_mm.toFixed(2)}`],
+    ['长芯轴节点 / 最大重数', '母线控制点数及最大内部重数(1=无拆面)', g => `${g.cad.long_knots} / mult=${g.cad.long_max_mult}`],
+    ['腔体体积 (mm³)', '4面扩口腔体实体的几何体积', g => g.cad.cav_volume_mm3.toFixed(1)],
+    ['长芯轴体积 (mm³)', '3面长芯轴实体的几何体积', g => g.cad.long_volume_mm3.toFixed(1)],
+  ];
+  const thead = `<thead><tr><th>指标<span class="note-inline">参数含义说明</span></th>${keys.map(k => `<th>算法 ${k}</th>`).join('')}</tr></thead>`;
+  const tbody = `<tbody>${rowsSpec.map(([lbl, note, fn]) => `<tr><td><strong>${lbl}</strong><span class="note-inline">${note}</span></td>${keys.map(k => `<td class="mono">${fn(ALGS[k])}</td>`).join('')}</tr>`).join('')}</tbody>`;
+  document.getElementById('cmpTable').innerHTML = thead + tbody;
+
+  const axisMode = document.getElementById('selCmpAxis').value;
+  const colors = { A: '#2563eb', B: '#059669', C: '#7c3aed' };
+  const cavSeries = keys.map(k => ({
+    x: axisMode === 'rel' ? ALGS[k].cmp_curve.u.map(v => v * 100) : ALGS[k].cmp_curve.x,
+    y: ALGS[k].cmp_curve.dc,
+    color: colors[k], width: 2,
+  }));
+  const longSeries = keys.map(k => ({
+    x: axisMode === 'rel' ? ALGS[k].cmp_curve.u.map(v => v * 100) : ALGS[k].cmp_curve.x,
+    y: ALGS[k].cmp_curve.dl,
+    color: colors[k], width: 2,
+  }));
+  const baseX = cavSeries.length ? cavSeries[0].x : [0, 1];
+  const allX = cavSeries.flatMap(s => s.x);
+  const xmin = Math.min(...allX), xmax = Math.max(...allX);
+  drawLineChart(document.getElementById('canvasCmpCav'), { x: baseX, xmin, xmax, series: cavSeries, yDec: 1 });
+  drawLineChart(document.getElementById('canvasCmpLong'), { x: baseX, xmin, xmax, series: longSeries, yDec: 1 });
+}
+
+// ---------------- 算法切换 & 事件绑定 ----------------
+function switchAlgorithm(alg) {
+  curAlg = alg;
+  curIdx = Math.max(0, ALGS[curAlg].belling_stations.length - 1);
+  location.hash = `alg=${alg}`;
+  renderHeader();
+  renderStationTable();
+  selectStation(curIdx, false);
+  renderCadDiagAndSteps();
+  rebuild3DScene();
+  renderPanel4();
+}
+
+function bindEvents() {
+  document.getElementById('btnPrev10').onclick = () => selectStation(curIdx - 10, true);
+  document.getElementById('btnPrev1').onclick = () => selectStation(curIdx - 1, true);
+  document.getElementById('btnNext1').onclick = () => selectStation(curIdx + 1, true);
+  document.getElementById('btnNext10').onclick = () => selectStation(curIdx + 10, true);
+  document.getElementById('stationSlider').oninput = e => selectStation(Number(e.target.value), true);
+  document.getElementById('selZoneFilter').onchange = () => renderStationTable();
+  document.getElementById('inpSearchX').oninput = () => renderStationTable();
+
+  document.getElementById('btnExportCsv').onclick = () => {
+    const g = ALGS[curAlg];
+    const header = ['index', 'zone', 'x_mm', 's_orig_mm', 'perim_raw_mm', 'perim_smooth_mm', 'wall_raw_mm', 'wall_corr_mm', 'cavity_od_mm', 'long_mandrel_od_mm', 'short_mandrel_od_mm', 'wall_gap_mm'];
+    const lines = [header.join(',')];
+    g.belling_stations.forEach(st => {
+      lines.push([st.i, st.z, st.x, st.s, st.pr, st.pc, st.tr, st.tc, st.dc, st.dl, st.ds ?? '', st.gw].join(','));
+    });
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${PART_DATA.part}_alg${curAlg}_扩口站位数据.csv`;
+    a.click();
+  };
+
+  attachChartPointer(document.getElementById('canvasPerimMain'), () => geomP1Main, () => ALGS[curAlg].raw_series.s, (i) => {
+    const rs = ALGS[curAlg].raw_series;
+    document.getElementById('hoverPerim').textContent = i === null ? '悬停查看明细'
+      : `s=${rs.s[i].toFixed(2)}mm | 原=${rs.pr[i].toFixed(2)} 改=${rs.ps[i].toFixed(2)} (Δr=${rs.dr[i].toFixed(4)})`;
+  }, xv => jumpByOrigS(xv));
+
+  attachChartPointer(document.getElementById('canvasWallMain'), () => geomP1Wall, () => ALGS[curAlg].raw_series.s, (i) => {
+    const rs = ALGS[curAlg].raw_series;
+    document.getElementById('hoverWall').textContent = i === null ? '悬停查看明细'
+      : `s=${rs.s[i].toFixed(2)}mm | 原壁=${rs.tr[i].toFixed(3)} 改=${rs.tc[i].toFixed(3)} (Δ=${rs.dt[i].toFixed(3)})`;
+  }, xv => jumpByOrigS(xv));
+
+  attachChartPointer(document.getElementById('canvasBellingDia'), () => geomP2Dia, () => ALGS[curAlg].belling_stations.map(s => s.x), (i) => {
+    const st = i === null ? null : ALGS[curAlg].belling_stations[i];
+    document.getElementById('hoverDia').textContent = st ? `x=${st.x.toFixed(2)}mm | 腔=${st.dc.toFixed(2)} 长轴=${st.dl.toFixed(2)}` : '点击跳转站位';
+  }, xv => jumpByX(xv));
+
+  attachChartPointer(document.getElementById('canvasBellingGap'), () => geomP2Gap, () => ALGS[curAlg].belling_stations.map(s => s.x), (i) => {
+    const st = i === null ? null : ALGS[curAlg].belling_stations[i];
+    document.getElementById('hoverGap').textContent = st ? `x=${st.x.toFixed(2)}mm | 修正壁=${st.tc.toFixed(3)} 间隙=${st.gw.toFixed(3)}` : '点击跳转站位';
+  }, xv => jumpByX(xv));
+
+  // 3D 控件
+  document.querySelectorAll('[data-cam]').forEach(b => { b.onclick = () => setCameraView(b.getAttribute('data-cam')); });
+  ['chkCav', 'chkParting', 'chkLong', 'chkShort', 'chkStationRing', 'chkWire', 'chkAxes', 'selShortPos', 'rngCavOpacity'].forEach(id => {
+    document.getElementById(id).addEventListener('input', applyLayerVisibility);
+    document.getElementById(id).addEventListener('change', applyLayerVisibility);
+  });
+  ['chkClip', 'selClipAxis', 'rngClipPos', 'chkClipFlip', 'chkClipCavOnly'].forEach(id => {
+    document.getElementById(id).addEventListener('input', applyClip);
+    document.getElementById(id).addEventListener('change', applyClip);
+  });
+  document.getElementById('btnHalfCut').onclick = () => {
+    document.getElementById('chkClip').checked = true;
+    document.getElementById('selClipAxis').value = 'z';
+    document.getElementById('rngClipPos').value = '50';
+    document.getElementById('chkClipCavOnly').checked = true;
+    document.getElementById('rngCavOpacity').value = '70';
+    applyLayerVisibility();
+    applyClip();
+  };
+  document.getElementById('btnOffCut').onclick = () => {
+    document.getElementById('chkClip').checked = false;
+    document.getElementById('rngCavOpacity').value = '38';
+    applyLayerVisibility();
+    applyClip();
+  };
+  document.getElementById('btnThemeLight').onclick = () => {
+    document.getElementById('glWrap').classList.remove('dark');
+    if (scene) scene.background = new THREE.Color('#f8fafc');
+    document.getElementById('btnThemeLight').classList.add('active');
+    document.getElementById('btnThemeDark').classList.remove('active');
+  };
+  document.getElementById('btnThemeDark').onclick = () => {
+    document.getElementById('glWrap').classList.add('dark');
+    if (scene) scene.background = new THREE.Color('#0f172a');
+    document.getElementById('btnThemeDark').classList.add('active');
+    document.getElementById('btnThemeLight').classList.remove('active');
+  };
+  document.getElementById('selCmpAxis').onchange = renderPanel4;
+  document.getElementById('btnToggleNotes').onclick = () => {
+    const hidden = document.body.classList.toggle('hide-notes');
+    document.getElementById('btnToggleNotes').textContent = hidden ? '显示批注' : '隐藏批注';
+  };
+
+  window.addEventListener('resize', () => {
+    renderPanel1();
+    renderPanel2Charts();
+    renderStationSection();
+    renderPanel4();
+  });
+}
+
+bindEvents();
+switchAlgorithm(curAlg);
+</script>
+</body>
+</html>

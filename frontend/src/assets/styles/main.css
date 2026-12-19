@@ -46,15 +46,6 @@ body {
   display: flex;
 }
 
-.main-content {
-  flex: 1;
-  min-height: 0;
-  padding: 24px;
-  background: var(--bg-color);
-  overflow-x: hidden;
-  overflow-y: auto;
-}
-
 .page-container {
   box-sizing: border-box;
 }
@@ -85,19 +76,7 @@ body {
   margin: 16px 0 12px 0;
 }
 
-/* Sidebar layout styles live in AppSidebar.vue (scoped) */
-
-/* Header */
-.app-header {
-  height: 64px;
-  background: var(--bg-white);
-  border-bottom: 1px solid var(--border-color);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 24px;
-  box-shadow: var(--shadow-sm);
-}
+/* Sidebar and header layout styles live in AppSidebar.vue / AppHeader.vue (scoped) */
 
 /* Tables */
 .el-table {
@@ -141,9 +120,4 @@ body {
   margin-bottom: 32px;
 }
 
-/* Responsive adjustments */
-@media (max-width: 768px) {
-  .main-content {
-    padding: 16px;
-  }
-}
+/* Main content padding and responsive layout live in AppLayout.vue (scoped) */

@@ -1,5 +1,6 @@
 """Validated CAD solids shared by RFM and TP; preview and STEP use one shape."""
 import logging
+import math
 import os
 import tempfile
 
@@ -7,19 +8,27 @@ import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakePolygon,
+    BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing, BRepBuilderAPI_MakeSolid,
+    BRepBuilderAPI_NurbsConvert,
+)
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
+from OCP.BRepLib import BRepLib
 from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeRevol
 from OCP.Bnd import Bnd_Box
+from OCP.GC import GC_MakeSegment
 from OCP.GProp import GProp_GProps
-from OCP.GeomAPI import GeomAPI_Interpolate
+from OCP.GeomAPI import GeomAPI_Interpolate, GeomAPI_PointsToBSpline
+from OCP.GeomAbs import GeomAbs_C2
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
-from OCP.TColgp import TColgp_HArray1OfPnt
+from OCP.TColgp import TColgp_Array1OfPnt, TColgp_HArray1OfPnt
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Pnt, gp_Dir, gp_Ax1, gp_Ax2, gp_Circ, gp_Elips
 
 logger = logging.getLogger(__name__)
@@ -210,19 +219,20 @@ def revolve_profile(z, r):
     return valid_solid(builder.Shape())
 
 
-def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None):
-    """扩口段光滑曲线旋转面 + 可选单端精确解析圆柱延伸段 + 两平面端盖（3~4 面精确实体）。"""
-    z_raw = np.asarray(flare_z, dtype=float)
-    r_raw = np.asarray(flare_r, dtype=float)
-    if z_raw.ndim != 1 or r_raw.ndim != 1 or len(z_raw) != len(r_raw) or len(z_raw) < 2:
-        raise ValueError('扩口母线点数不足')
-    if not np.all(np.isfinite(z_raw)) or not np.all(np.isfinite(r_raw)) or np.any(r_raw <= 0):
-        raise ValueError('扩口母线轴向或半径必须为有限正数')
+def _dedup_axial_profile(axial_raw, r_raw):
+    """去重并确保轴向坐标严格递增、半径有限为正，同时严格保留首尾端点。"""
+    z_raw = np.asarray(axial_raw, dtype=float)
+    r_arr = np.asarray(r_raw, dtype=float)
+    if z_raw.ndim != 1 or r_arr.ndim != 1 or len(z_raw) != len(r_arr) or len(z_raw) < 2:
+        raise ValueError('回转母线点数不足')
+    if not np.all(np.isfinite(z_raw)) or not np.all(np.isfinite(r_arr)) or np.any(r_arr <= 0):
+        raise ValueError('回转母线轴向或半径必须为有限正数')
 
-    # 去重同时严格保留首尾端点，并保证轴向严格递增
     kept_idx = [0]
     for i in range(1, len(z_raw) - 1):
-        if z_raw[i] - z_raw[kept_idx[-1]] > 1e-6 and float(np.hypot(z_raw[i] - z_raw[kept_idx[-1]], r_raw[i] - r_raw[kept_idx[-1]])) > 1e-6:
+        dz = z_raw[i] - z_raw[kept_idx[-1]]
+        dr = r_arr[i] - r_arr[kept_idx[-1]]
+        if dz > 1e-6 and float(np.hypot(dz, dr)) > 1e-6:
             kept_idx.append(i)
     if len(z_raw) - 1 != kept_idx[-1]:
         if z_raw[-1] - z_raw[kept_idx[-1]] <= 1e-6 and len(kept_idx) > 1:
@@ -230,12 +240,158 @@ def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None):
         else:
             kept_idx.append(len(z_raw) - 1)
     z = z_raw[kept_idx]
-    r = r_raw[kept_idx]
+    r = r_arr[kept_idx]
     if len(z) < 2 or float(z[-1] - z[0]) <= 1e-8 or np.any(np.diff(z) <= 0):
-        raise ValueError('扩口母线轴向坐标必须严格递增')
+        raise ValueError('回转母线轴向坐标必须严格递增')
+    return z, r
 
+
+def _is_collinear_profile(z, r, tol=1e-7):
+    dz_tot = float(z[-1] - z[0])
+    dr_tot = float(r[-1] - r[0])
+    chord = float(np.hypot(dz_tot, dr_tot))
+    if len(z) <= 2 or chord <= 1e-12:
+        return True
+    perp = np.abs((z - z[0]) * dr_tot - (r - r[0]) * dz_tot) / chord
+    return float(np.max(perp)) < tol
+
+
+def _axial_pnt(axial, radius, axis='x'):
+    if axis == 'x':
+        return gp_Pnt(float(axial), 0.0, float(radius))
+    return gp_Pnt(float(radius), 0.0, float(axial))
+
+
+def _curve_for_segment(z_seg, r_seg, axis='x', approx_tol=0.005):
+    z_seg, r_seg = _dedup_axial_profile(z_seg, r_seg)
+    if _is_collinear_profile(z_seg, r_seg):
+        return GC_MakeSegment(
+            _axial_pnt(z_seg[0], r_seg[0], axis),
+            _axial_pnt(z_seg[-1], r_seg[-1], axis),
+        ).Value()
+    if approx_tol is not None and len(z_seg) > 12:
+        arr_approx = TColgp_Array1OfPnt(1, len(z_seg))
+        for i, (zi, ri) in enumerate(zip(z_seg, r_seg), 1):
+            arr_approx.SetValue(i, _axial_pnt(zi, ri, axis))
+        approx = GeomAPI_PointsToBSpline(arr_approx, 3, 3, GeomAbs_C2, float(approx_tol))
+        if approx.IsDone():
+            bs = approx.Curve()
+            bs.SetPole(1, _axial_pnt(z_seg[0], r_seg[0], axis))
+            bs.SetPole(bs.NbPoles(), _axial_pnt(z_seg[-1], r_seg[-1], axis))
+            return bs
+    arr = TColgp_HArray1OfPnt(1, len(z_seg))
+    for i, (zi, ri) in enumerate(zip(z_seg, r_seg), 1):
+        arr.SetValue(i, _axial_pnt(zi, ri, axis))
+    interp = GeomAPI_Interpolate(arr, False, 1e-7)
+    interp.Perform()
+    if not interp.IsDone():
+        raise ValueError('回转光滑母线插值失败')
+    return interp.Curve()
+
+
+def _sample_subcurve(z, r, z_lo, z_hi):
+    """截取 [z_lo, z_hi] 范围内的母线点列，端点通过线性插值精确补齐。"""
+    mask = (z > z_lo + 1e-7) & (z < z_hi - 1e-7)
+    r_lo = float(np.interp(z_lo, z, r))
+    r_hi = float(np.interp(z_hi, z, r))
+    zs = np.r_[float(z_lo), z[mask], float(z_hi)]
+    rs = np.r_[r_lo, r[mask], r_hi]
+    return zs, rs
+
+
+def _hermite_fillet_points(x0, y0, m0, x1, y1, m1, n_pts=17):
+    """Fritsch-Carlson 保单调三次 Hermite 圆角采样，零过冲、保证与直线段相切。"""
+    dx = float(x1 - x0)
+    alpha = (float(y1) - float(y0)) / dx
+    if abs(alpha) < 1e-12:
+        m0_c, m1_c = 0.0, 0.0
+    elif alpha > 0:
+        m0_c = float(np.clip(m0, 0.0, 3.0 * alpha))
+        m1_c = float(np.clip(m1, 0.0, 3.0 * alpha))
+    else:
+        m0_c = float(np.clip(m0, 3.0 * alpha, 0.0))
+        m1_c = float(np.clip(m1, 3.0 * alpha, 0.0))
+
+    t = np.linspace(0.0, 1.0, n_pts)
+    t2 = t * t
+    t3 = t2 * t
+    y = (
+        (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * dx * m0_c
+        + (-2.0 * t3 + 3.0 * t2) * y1
+        + (t3 - t2) * dx * m1_c
+    )
+    y[0] = float(y0)
+    y[-1] = float(y1)
+    return x0 + dx * t, y
+
+
+def _fit_edge_slope(z, r, anchor_z, side='right', win_mm=8.0):
+    if side == 'right':
+        mask = (z >= anchor_z - 1e-9) & (z <= anchor_z + win_mm + 1e-9)
+        if int(np.sum(mask)) < 2:
+            idx = int(np.searchsorted(z, anchor_z, side='right'))
+            idx = max(1, min(len(z) - 1, idx))
+            return float((r[idx] - r[idx - 1]) / max(1e-9, z[idx] - z[idx - 1]))
+    else:
+        mask = (z >= anchor_z - win_mm - 1e-9) & (z <= anchor_z + 1e-9)
+        if int(np.sum(mask)) < 2:
+            idx = int(np.searchsorted(z, anchor_z, side='left'))
+            idx = max(0, min(len(z) - 2, idx - 1))
+            return float((r[idx + 1] - r[idx]) / max(1e-9, z[idx + 1] - z[idx]))
+    zs = z[mask]
+    rs = r[mask]
+    if float(zs[-1] - zs[0]) <= 1e-9:
+        return 0.0
+    m = float(np.polyfit(zs - anchor_z, rs, 1)[0])
+    return m if np.isfinite(m) else 0.0
+
+
+def _densify_straight_segment(z_a, z_b, radius, step_mm=1.0):
+    """对直线圆柱延伸段均匀密化采样，保证全局 C2 B 样条拟合紧贴直圆柱轮廓。"""
+    za, zb, rad = float(z_a), float(z_b), float(radius)
+    span = abs(zb - za)
+    n = max(3, min(800, int(math.ceil(span / float(step_mm))) + 1))
+    return np.linspace(za, zb, n), np.full(n, rad, dtype=float)
+
+
+def _densify_flare_segment(z_seg, r_seg, axis_key):
+    """对稀疏扩口段（如少数测试截面）按光滑曲线加密采样，避免直-弧拼接全局拟合失真。"""
+    z_arr = np.asarray(z_seg, dtype=float)
+    r_arr = np.asarray(r_seg, dtype=float)
+    if len(z_arr) < 20 and float(z_arr[-1] - z_arr[0]) > 2.0:
+        curve = _curve_for_segment(z_arr, r_arr, axis_key, approx_tol=None)
+        u0 = float(curve.FirstParameter())
+        u1 = float(curve.LastParameter())
+        n = max(25, min(200, int(math.ceil(float(z_arr[-1] - z_arr[0]) / 0.5)) + 1))
+        us = np.linspace(u0, u1, n)
+        pts = [curve.Value(float(u)) for u in us]
+        if axis_key == 'x':
+            z_dense = np.array([p.X() for p in pts], dtype=float)
+            r_dense = np.array([p.Z() for p in pts], dtype=float)
+        else:
+            z_dense = np.array([p.Z() for p in pts], dtype=float)
+            r_dense = np.array([p.X() for p in pts], dtype=float)
+        z_dense[0], r_dense[0] = float(z_arr[0]), float(r_arr[0])
+        z_dense[-1], r_dense[-1] = float(z_arr[-1]), float(r_arr[-1])
+        return z_dense, r_dense
+    return z_arr, r_arr
+
+
+def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None, fillet_mm=4.0, axis='x', return_info=False):
+    """扩口段 + 可选小端直圆柱拉伸（有延伸必有交界圆角，默认 4 mm，硬性口径）→ 严格 3 面实体。
+
+    交界圆角不再以“扩口端起始斜率是否超过阈值”决定是否启用：只要存在小端直线延伸段
+    且几何空间允许，就必须在交界两侧各取一半长度（默认 4 mm）用单调 Hermite 平滑过渡。
+    起始斜率≈0 时该过渡带数值上接近直圆柱，但仍按 4 mm 过渡带建模并记入 transition_length_mm。
+    """
+    z, r = _dedup_axial_profile(flare_z, flare_r)
     if ext_before is not None and ext_after is not None:
         raise ValueError('芯轴只允许从单个小端面直线拉伸')
+
+    axis_key = str(axis or 'x').strip().lower()
+    if axis_key not in ('x', 'z'):
+        raise ValueError('回转轴向仅支持 x 或 z')
 
     r_start = float(r[0])
     r_end = float(r[-1])
@@ -254,47 +410,79 @@ def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None):
             raise ValueError('后端直线圆柱拉伸终点或半径不匹配')
         z_max = za
 
-    p_f0 = gp_Pnt(r_start, 0.0, z_f0)
-    p_f1 = gp_Pnt(r_end, 0.0, z_f1)
-
-    # 仅 2 点或所有点共线时直接构建解析直线边（圆锥/圆柱），否则拟合光滑 BSpline 曲线
-    dz_tot = z_f1 - z_f0
-    dr_tot = r_end - r_start
-    chord_len = float(np.hypot(dz_tot, dr_tot))
-    is_linear = len(z) == 2
-    if not is_linear and chord_len > 1e-12:
-        perp = np.abs((z - z_f0) * dr_tot - (r - r_start) * dz_tot) / chord_len
-        is_linear = float(np.max(perp)) < 1e-7
-
-    if is_linear:
-        e_flare = BRepBuilderAPI_MakeEdge(p_f0, p_f1).Edge()
+    flare_span = z_f1 - z_f0
+    used_fillet_mm = 0.0
+    requested_fillet = max(0.0, float(fillet_mm or 0.0))
+    if ext_before is not None:
+        fillet_delta = min(requested_fillet, 0.25 * flare_span, 0.5 * (z_f0 - z_min))
+    elif ext_after is not None:
+        fillet_delta = min(requested_fillet, 0.25 * flare_span, 0.5 * (z_max - z_f1))
     else:
-        arr = TColgp_HArray1OfPnt(1, len(z))
-        for i, (zi, ri) in enumerate(zip(z, r), 1):
-            arr.SetValue(i, gp_Pnt(float(ri), 0.0, float(zi)))
-        interp = GeomAPI_Interpolate(arr, False, 1e-7)
-        interp.Perform()
-        if not interp.IsDone():
-            raise ValueError('扩口段光滑母线插值失败')
-        e_flare = BRepBuilderAPI_MakeEdge(interp.Curve()).Edge()
+        fillet_delta = 0.0
+    use_fillet_blend = fillet_delta >= 0.2
+
+    # 若整条外轮廓本身严格共线且不要求交界圆角，直接用单条解析直线段旋转（精确零误差）。
+    # 有延伸段且要求圆角时，即使起始斜率为0也必须进入圆角混合分支，保持4 mm过渡带口径。
+    full_z = np.r_[z_min, z, z_max] if (ext_before is not None or ext_after is not None) else z
+    full_r = np.r_[r_start, r, r_end] if (ext_before is not None or ext_after is not None) else r
+    if _is_collinear_profile(full_z, full_r) and not use_fillet_blend:
+        merged_curve = _curve_for_segment([z_min, z_max], [r_start, r_end], axis_key)
+    elif ext_before is not None:
+        ext_len = z_f0 - z_min
+        delta = fillet_delta
+        if use_fillet_blend:
+            h = 0.5 * delta
+            z_a = z_f0 - h
+            z_b = z_f0 + h
+            r_b = float(np.interp(z_b, z, r))
+            m_b = _fit_edge_slope(z, r, z_b, side='right')
+            zf, rf = _hermite_fillet_points(z_a, r_start, 0.0, z_b, r_b, m_b, n_pts=17)
+            z_fl_sub, r_fl_sub = _sample_subcurve(z, r, z_b, z_f1)
+            z_fl, r_fl = _densify_flare_segment(z_fl_sub, r_fl_sub, axis_key)
+            z_ext, r_ext = _densify_straight_segment(z_min, z_a, r_start)
+            zs = np.concatenate([z_ext[:-1], zf[:-1], z_fl])
+            rs = np.concatenate([r_ext[:-1], rf[:-1], r_fl])
+            used_fillet_mm = float(delta)
+        else:
+            z_ext, r_ext = _densify_straight_segment(z_min, z_f0, r_start)
+            z_fl, r_fl = _densify_flare_segment(z, r, axis_key)
+            zs = np.concatenate([z_ext[:-1], z_fl])
+            rs = np.concatenate([r_ext[:-1], r_fl])
+        merged_curve = _curve_for_segment(zs, rs, axis_key, approx_tol=0.005)
+    elif ext_after is not None:
+        ext_len = z_max - z_f1
+        delta = fillet_delta
+        if use_fillet_blend:
+            h = 0.5 * delta
+            z_a = z_f1 - h
+            z_b = z_f1 + h
+            r_a = float(np.interp(z_a, z, r))
+            m_a = _fit_edge_slope(z, r, z_a, side='left')
+            zf, rf = _hermite_fillet_points(z_a, r_a, m_a, z_b, r_end, 0.0, n_pts=17)
+            z_fl_sub, r_fl_sub = _sample_subcurve(z, r, z_f0, z_a)
+            z_fl, r_fl = _densify_flare_segment(z_fl_sub, r_fl_sub, axis_key)
+            z_ext, r_ext = _densify_straight_segment(z_b, z_max, r_end)
+            zs = np.concatenate([z_fl[:-1], zf[:-1], z_ext])
+            rs = np.concatenate([r_fl[:-1], rf[:-1], r_ext])
+            used_fillet_mm = float(delta)
+        else:
+            z_fl, r_fl = _densify_flare_segment(z, r, axis_key)
+            z_ext, r_ext = _densify_straight_segment(z_f1, z_max, r_end)
+            zs = np.concatenate([z_fl[:-1], z_ext])
+            rs = np.concatenate([r_fl[:-1], r_ext])
+        merged_curve = _curve_for_segment(zs, rs, axis_key, approx_tol=0.005)
+    else:
+        merged_curve = _curve_for_segment(z, r, axis_key, approx_tol=0.005)
+
+    e_outer = BRepBuilderAPI_MakeEdge(merged_curve).Edge()
+
+    p_outer_start = _axial_pnt(z_min, r_start, axis_key)
+    p_outer_end = _axial_pnt(z_max, r_end, axis_key)
+    p_ax_start = _axial_pnt(z_min, 0.0, axis_key)
+    p_ax_end = _axial_pnt(z_max, 0.0, axis_key)
 
     wire = BRepBuilderAPI_MakeWire()
-    if ext_before is not None:
-        p_outer_start = gp_Pnt(r_start, 0.0, z_min)
-        wire.Add(BRepBuilderAPI_MakeEdge(p_outer_start, p_f0).Edge())
-    else:
-        p_outer_start = p_f0
-
-    wire.Add(e_flare)
-
-    if ext_after is not None:
-        p_outer_end = gp_Pnt(r_end, 0.0, z_max)
-        wire.Add(BRepBuilderAPI_MakeEdge(p_f1, p_outer_end).Edge())
-    else:
-        p_outer_end = p_f1
-
-    p_ax_end = gp_Pnt(0.0, 0.0, z_max)
-    p_ax_start = gp_Pnt(0.0, 0.0, z_min)
+    wire.Add(e_outer)
     wire.Add(BRepBuilderAPI_MakeEdge(p_outer_end, p_ax_end).Edge())
     wire.Add(BRepBuilderAPI_MakeEdge(p_ax_end, p_ax_start).Edge())
     wire.Add(BRepBuilderAPI_MakeEdge(p_ax_start, p_outer_start).Edge())
@@ -304,8 +492,50 @@ def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None):
     face = BRepBuilderAPI_MakeFace(wire.Wire(), True)
     if not face.IsDone():
         raise ValueError('芯轴回转截面成面失败')
-    builder = BRepPrimAPI_MakeRevol(face.Face(), gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)))
-    return valid_solid(builder.Shape())
+    rev_axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0) if axis_key == 'x' else gp_Dir(0, 0, 1))
+    builder = BRepPrimAPI_MakeRevol(face.Face(), rev_axis)
+    shape = valid_solid(builder.Shape())
+    if return_info:
+        return shape, {'transition_length_mm': round(used_fillet_mm, 4)}
+    return shape
+
+
+def revolve_smooth_cavity_four_face(x_vals, r_vals):
+    """原生 OCC 双半回转 + 独立 NURBS 侧面生成标准 X 轴 4 面扩口腔体实体。
+
+    两张半侧面先按低节点 C2 母线绕 +X 旋转 ±π，再各自转为独立 B_SPLINE_SURFACE_WITH_KNOTS
+    （保持两端盖为精确平面），防止 SolidWorks 导入时合并回转面吞掉分型线，并消除网页看图
+    软件在高密节点回转面上的离散凹陷。
+    """
+    x, r = _dedup_axial_profile(x_vals, r_vals)
+    curve = _curve_for_segment(x, r, axis='x', approx_tol=0.005)
+    e_merid = BRepBuilderAPI_MakeEdge(curve).Edge()
+    ax_x = gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
+
+    f_half1 = BRepBuilderAPI_NurbsConvert(BRepPrimAPI_MakeRevol(e_merid, ax_x, math.pi).Shape(), True).Shape()
+    f_half2 = BRepBuilderAPI_NurbsConvert(BRepPrimAPI_MakeRevol(e_merid, ax_x, -math.pi).Shape(), True).Shape()
+
+    def _cap_face(x_pos, radius, normal_dir):
+        circ = gp_Circ(gp_Ax2(gp_Pnt(float(x_pos), 0.0, 0.0), normal_dir, gp_Dir(0.0, 0.0, 1.0)), float(radius))
+        w = BRepBuilderAPI_MakeWire()
+        w.Add(BRepBuilderAPI_MakeEdge(circ, 0.0, math.pi).Edge())
+        w.Add(BRepBuilderAPI_MakeEdge(circ, math.pi, 2.0 * math.pi).Edge())
+        face = BRepBuilderAPI_MakeFace(w.Wire(), True)
+        if not face.IsDone():
+            raise ValueError('扩口腔体端盖成面失败')
+        return face.Face()
+
+    cap0 = _cap_face(float(x[0]), float(r[0]), gp_Dir(-1.0, 0.0, 0.0))
+    cap1 = _cap_face(float(x[-1]), float(r[-1]), gp_Dir(1.0, 0.0, 0.0))
+
+    sewing = BRepBuilderAPI_Sewing(1e-5)
+    for sh in (f_half1, f_half2, cap0, cap1):
+        sewing.Add(sh)
+    sewing.Perform()
+    shell = TopoDS.Shell_s(sewing.SewedShape())
+    solid = BRepBuilderAPI_MakeSolid(shell).Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    return valid_solid(solid)
 
 
 def cut_mold(cavity, config):

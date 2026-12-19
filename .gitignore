@@ -63,9 +63,10 @@ Thumbs.db
 .run/
 
 # ─── 许可证 / 密钥（绝密，严禁入库）─────────────────────────
-# 发证私钥与公钥
-tools/license_authority/keys/
-*.pem
+# 发证私钥与公钥（按项目需求入库共享）
+!tools/license_authority/keys/
+!tools/license_authority/keys/private_key.pem
+!tools/license_authority/keys/public_key.pem
 # 已签发的许可证
 tools/license_authority/issued/
 # 根目录下已签发的许可证（内部测试件，不入库）

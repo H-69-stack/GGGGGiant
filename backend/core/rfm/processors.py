@@ -11,7 +11,7 @@ from scipy.special import ellipe
 from scipy.optimize import brentq
 from core.common.solid_geometry import (
     ellipse_wire, parting_wire, contour_wire, loft, mesh_from_shape, step_bytes,
-    revolve_profile, revolve_smooth_mandrel,
+    revolve_profile, revolve_smooth_mandrel, revolve_smooth_cavity_four_face,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,223 @@ def perimeter_series(rows):
     if np.any(np.diff(s) <= 0):
         raise ValueError('截面站位重复或逆序，请重新确认工艺数据')
     return rows, s-s[0], p
+
+
+def smooth_perimeter_series(s, p, max_radial_dev_mm=0.03):
+    """RFM 建模前对周长曲线 P(s) 做轻量保形平滑（不改原始表，严格锁定首尾端点并限幅）。"""
+    s_arr = np.asarray(s, dtype=float)
+    p_arr = np.asarray(p, dtype=float)
+    if s_arr.size < 9 or float(s_arr[-1] - s_arr[0]) < 5.0:
+        return p_arr.copy()
+    r = p_arr / (2.0 * np.pi)
+    span = float(s_arr[-1] - s_arr[0])
+    n_uniform = max(int(round(span)) + 1, min(1200, int(s_arr.size) * 2))
+    n_uniform = min(n_uniform, 4000)
+    s_u = np.linspace(float(s_arr[0]), float(s_arr[-1]), n_uniform)
+    r_u = np.interp(s_u, s_arr, r)
+    win = min(11, n_uniform if n_uniform % 2 == 1 else n_uniform - 1)
+    if win < 5:
+        return p_arr.copy()
+    try:
+        from scipy.signal import savgol_filter
+        r_smooth_u = savgol_filter(r_u, window_length=win, polyorder=2)
+    except Exception:  # noqa: BLE001
+        return p_arr.copy()
+    r_smooth = np.interp(s_arr, s_u, r_smooth_u)
+    dev = float(max(0.0, max_radial_dev_mm))
+    r_clamped = np.clip(r_smooth, r - dev, r + dev)
+    r_clamped[0] = r[0]
+    r_clamped[-1] = r[-1]
+    return 2.0 * np.pi * r_clamped
+
+
+def regularize_wall_thickness_rows(rows):
+    """正式几何壁厚口径：逐站实测壁厚先按平台/过渡段规整，再用于芯轴半径。
+
+    调用系统内置 ``analyze_uploaded_wall``：等壁厚平台 TL1~TL4 拉平到名义平台值，
+    过渡段 TLM1~TLM3 线性化。规整只作用于建模副本，不修改调用方传入的实测行数据；
+    实测原始数据仍可用于对照或非正式分析。
+
+    截面不足（少于 10 站）、缺壁厚或规整曲线为空时保持逐站实测值，保证稀疏测试
+    数据和历史会话仍可生成几何。返回 (新行列表, 规整元数据)。
+    """
+    ordered = [dict(r) for r in (rows or [])]
+    info = {'applied': False, 'method': 'analyze_uploaded_wall'}
+    if len(ordered) < 10:
+        info['reason'] = '有效站位不足10站'
+        return ordered, info
+    try:
+        s = np.asarray([float(r['中心线长度(mm)']) for r in ordered], dtype=float)
+        wall_raw = np.asarray([float(r['壁厚(mm)']) for r in ordered], dtype=float)
+        outer_r = np.asarray([float(r['外径周长(mm)']) / (2.0 * np.pi) for r in ordered], dtype=float)
+    except (KeyError, TypeError, ValueError):
+        info['reason'] = '缺少有效壁厚或周长'
+        return ordered, info
+    if (
+        not np.all(np.isfinite(s))
+        or not np.all(np.isfinite(wall_raw))
+        or not np.all(np.isfinite(outer_r))
+        or np.any(wall_raw <= 0)
+        or np.any(outer_r <= 0)
+    ):
+        info['reason'] = '壁厚或周长必须为有限正数'
+        return ordered, info
+
+    from core.pp.wall_thickness_segments import analyze_uploaded_wall
+    section_like = [
+        {'cumulative_length': float(si), 'wall_thickness': float(wi)}
+        for si, wi in zip(s, wall_raw)
+    ]
+    try:
+        analysis = analyze_uploaded_wall(section_like)
+    except Exception as exc:  # noqa: BLE001 - 规整失败保留实测壁厚，避免阻断出图
+        info['reason'] = f'规整失败: {exc}'
+        return ordered, info
+    curve = analysis.get('curve') or []
+    if len(curve) < 2:
+        info['reason'] = '规整曲线为空'
+        return ordered, info
+    c_s = np.asarray([float(pt['cumulative_length']) for pt in curve], dtype=float)
+    c_t = np.asarray([float(pt['wall_thickness']) for pt in curve], dtype=float)
+    order = np.argsort(c_s)
+    corrected = np.interp(s, c_s[order], c_t[order])
+    # 安全防线：与查看器口径一致，保证规整壁厚严格为正且不会把芯轴半径压穿。
+    corrected = np.clip(corrected, 0.05, np.maximum(0.1, outer_r * 0.85))
+    for row, value in zip(ordered, corrected):
+        row['壁厚(mm)'] = float(value)
+
+    fields = analysis.get('fields') or {}
+    info.update({
+        'applied': True,
+        'fields': {k: (float(v) if isinstance(v, (int, float)) else v) for k, v in fields.items()},
+        'curve_points': int(len(curve)),
+        'max_abs_correction_mm': round(float(np.max(np.abs(corrected - wall_raw))), 4),
+        'mean_abs_correction_mm': round(float(np.mean(np.abs(corrected - wall_raw))), 4),
+    })
+    return ordered, info
+
+
+def detect_large_end_straight(rows, sections=None, end_straight_segments=None, tol_mm=0.01):
+    """识别大径端等截面直管段长度 Ls（mm），返回 (Ls, 来源)。
+
+    优先级：metadata (end_straight_segments) > marker (站位标记) > geometric (短平台兜底)。
+    若两端等径或大径端不在 s=0，不做几何误切。
+    """
+    if not rows or len(rows) < 2:
+        return 0.0, 'none'
+    s = np.asarray([float(r['中心线长度(mm)']) for r in rows], dtype=float)
+    s_span = float(s[-1] - s[0])
+    if s_span <= 1e-9:
+        return 0.0, 'none'
+
+    if isinstance(end_straight_segments, dict):
+        le = end_straight_segments.get('large_end')
+        if isinstance(le, dict) and le.get('detected'):
+            try:
+                ls_meta = float(le.get('length_mm') or 0.0)
+            except (TypeError, ValueError):
+                ls_meta = 0.0
+            if 1e-6 < ls_meta < s_span - 1e-6:
+                return ls_meta, 'metadata'
+
+    # 优先检查 rows 或同长 sections 上的逐站标记
+    if any(bool(r.get('end_straight_segment') or r.get('station_source') == 'end_straight_segment') for r in rows):
+        n_marked = 0
+        while n_marked < len(rows) and (
+            bool(rows[n_marked].get('end_straight_segment'))
+            or rows[n_marked].get('station_source') == 'end_straight_segment'
+        ):
+            n_marked += 1
+        if n_marked >= 2:
+            ls_row = float(s[n_marked - 1] - s[0])
+            if 1e-6 < ls_row < s_span - 1e-6:
+                return ls_row, 'marker'
+
+    if sections and len(sections) == len(rows):
+        flags = [bool(sec.get('end_straight_segment')) for sec in sections]
+        if any(flags):
+            n_marked = 0
+            while n_marked < len(flags) and flags[n_marked]:
+                n_marked += 1
+            if n_marked >= 2:
+                ls_sec = float(s[n_marked - 1] - s[0])
+                if 1e-6 < ls_sec < s_span - 1e-6:
+                    return ls_sec, 'marker'
+
+    # 几何兜底：仅当大径端在 s=0（首站外径明显大于末站 > 0.5 mm）且存在 >= 2 站连续短平台
+    p = np.asarray([float(r['外径周长(mm)']) for r in rows], dtype=float)
+    d_outer = p / np.pi
+    if float(d_outer[0] - d_outer[-1]) <= 0.5:
+        return 0.0, 'none'
+
+    has_all_wall = True
+    wall = np.empty(len(rows), dtype=float)
+    for i, r in enumerate(rows):
+        try:
+            w = float(r.get('壁厚(mm)'))
+        except (TypeError, ValueError):
+            has_all_wall = False
+            break
+        if not np.isfinite(w) or w <= 0:
+            has_all_wall = False
+            break
+        wall[i] = w
+
+    metric = (d_outer - 2.0 * wall) if has_all_wall else d_outer
+    if not np.all(np.isfinite(metric)):
+        return 0.0, 'none'
+    m0 = float(metric[0])
+    last = 0
+    for i in range(1, len(s)):
+        if abs(float(metric[i]) - m0) <= float(tol_mm):
+            last = i
+        else:
+            break
+    if last < 1:
+        return 0.0, 'none'
+    ls_geo = float(s[last] - s[0])
+    if ls_geo <= 1e-6 or ls_geo >= s_span - 1e-6:
+        return 0.0, 'none'
+    return ls_geo, 'geometric'
+
+
+def _trim_large_end_rows(rows, ls_mm):
+    """在精确 s = s0 + ls_mm 处插值并截除大径端直管段，站位归零。"""
+    ls = float(ls_mm or 0.0)
+    if ls <= 1e-9:
+        return [dict(r) for r in rows]
+    ordered = sorted(rows, key=lambda r: float(r['中心线长度(mm)']))
+    s = np.asarray([float(r['中心线长度(mm)']) for r in ordered], dtype=float)
+    p = np.asarray([float(r['外径周长(mm)']) for r in ordered], dtype=float)
+    cut = float(s[0]) + ls
+    if cut >= float(s[-1]) - 1e-6:
+        raise ValueError(f'大径端直管段长度 {ls:.3f} mm 超出可用型线长度')
+    p_cut = float(np.interp(cut, s, p))
+
+    has_wall = all(
+        r.get('壁厚(mm)') is not None
+        and np.isfinite(float(r['壁厚(mm)']))
+        and float(r['壁厚(mm)']) > 0
+        for r in ordered
+    )
+    first_row = {
+        '中心线长度(mm)': 0.0,
+        '外径周长(mm)': p_cut,
+        'station_source': 'large_end_cut',
+    }
+    if has_wall:
+        w = np.asarray([float(r['壁厚(mm)']) for r in ordered], dtype=float)
+        first_row['壁厚(mm)'] = float(np.interp(cut, s, w))
+
+    trimmed = [first_row]
+    for r in ordered:
+        sv = float(r['中心线长度(mm)'])
+        if sv <= cut + 1e-9:
+            continue
+        item = dict(r)
+        item['中心线长度(mm)'] = sv - cut
+        trimmed.append(item)
+    return trimmed
 
 
 def ellipse_perimeter(a, b):
@@ -665,6 +882,7 @@ class BaseProcessor:
         self.section_points = 384
         self.num_sections = 152
         self.loft_axial_subdiv = 1
+        self.smooth_perimeter = True
 
     def set_session_data(self, centerline, perimeter_data):
         self.centerline = None if centerline is None else np.asarray(centerline, float)
@@ -738,9 +956,16 @@ class BellingProcessor(BaseProcessor):
         super().__init__()
         self.belling_length = 200.
         self.wall_thickness = 2.
-        self.wall_thickness_source = 'constant'
+        self.wall_thickness_source = 'data'
+        # 正式几何口径：data 来源先用系统壁厚平台规整结果，再计算芯轴半径。
+        # 仅 wall_thickness_source='data' 且为芯轴时生效；腔体不使用壁厚。
+        self.regularize_wall_thickness = True
         self.length_allowance = 0.
         self.match_cavity_length = False
+        self.exclude_large_end_straight = True
+        self.end_straight_segments = None
+        # 硬性口径：长芯轴存在小端直圆柱延伸段时，交界 4 mm 光滑圆角过渡必生效。
+        self.junction_fillet_mm = 4.0
         self.resample_step_mm = 1.
         self.revolve_segments = 96
         self.cavity_mesh = self.cavity_shape = None
@@ -774,7 +999,7 @@ class BellingProcessor(BaseProcessor):
 
     @staticmethod
     def _prepend_uniform_head(grid, radii, outer_diameters, wall, ext_len, ext_radius, step=1.0):
-        """小端位于 s=0 时，将扩口段平移 [0, ext_len] 后并在前段等径直线段均匀补齐站位。"""
+        """前段等径直线圆柱延伸（[0, ext_len] 严格保持 ext_radius）并补齐预览采样站位。"""
         ext_len = float(ext_len)
         if ext_len <= 1e-9:
             return grid, radii, outer_diameters, wall
@@ -788,32 +1013,78 @@ class BellingProcessor(BaseProcessor):
         )
 
     def _build(self, mandrel=False):
-        rows, s, p = perimeter_series(self.perimeter_data)
+        raw_rows, raw_s, _ = perimeter_series(self.perimeter_data)
+        source_length = float(raw_s[-1])
+        raw_belling = float(self.belling_length)
+        if mandrel and (raw_belling <= 0 or raw_belling > source_length + 1e-6):
+            raise ValueError('扩口长度必须在已确认的周长数据范围内')
+
+        wall_regularization = None
+        if (
+            mandrel
+            and self.wall_thickness_source == 'data'
+            and getattr(self, 'regularize_wall_thickness', True)
+        ):
+            raw_rows, wall_regularization = regularize_wall_thickness_rows(raw_rows)
+            if not wall_regularization.get('applied'):
+                logger.info('扩口芯轴壁厚平台规整未生效，沿用逐站实测壁厚：%s', wall_regularization.get('reason'))
+
+        ls_mm = 0.0
+        ls_source = 'none'
+        if getattr(self, 'exclude_large_end_straight', True):
+            ls_mm, ls_source = detect_large_end_straight(
+                raw_rows,
+                sections=self.sections_full,
+                end_straight_segments=getattr(self, 'end_straight_segments', None),
+            )
+
+        rows = _trim_large_end_rows(raw_rows, ls_mm) if ls_mm > 1e-9 else raw_rows
+        rows, s, p = perimeter_series(rows)
+        if getattr(self, 'smooth_perimeter', True):
+            p = smooth_perimeter_series(s, p)
+
         cavity_length = float(s[-1])
-        length = float(self.belling_length) if mandrel else cavity_length
+        if mandrel:
+            length = raw_belling - ls_mm
+            if length <= 1e-6:
+                raise ValueError(
+                    f'剔除大径端直管段 {ls_mm:.3f} mm 后有效扩口长度不足（当前设置 {raw_belling:.3f} mm）'
+                )
+        else:
+            length = cavity_length
+
         if length <= 0 or length > cavity_length + 1e-6:
             raise ValueError('扩口长度必须在已确认的周长数据范围内')
+
         grid = np.unique(np.r_[0, s[(s > 0) & (s < length)], length])
-        radii = np.interp(grid, s, p)/(2*np.pi)
-        outer_diameters = 2*radii.copy()
+        radii = np.interp(grid, s, p) / (2.0 * np.pi)
+        outer_diameters = 2.0 * radii.copy()
         wall = None
         match_cavity = bool(getattr(self, 'match_cavity_length', False))
-        profile_interval = [0., length]
-        ext_before = None
-        ext_after = None
+        profile_interval = [0.0, float(length)]
         extended_end = None
         ext_len = 0.0
         ext_radius = float(min(radii[0], radii[-1]))
+        transition_len = 0.0
+
         if mandrel:
-            if self.wall_thickness_source == 'data':
-                try:
-                    values = np.array([row['壁厚(mm)'] for row in rows], float)
-                except (KeyError, TypeError, ValueError):
+            source_mode = self.wall_thickness_source
+            if source_mode == 'data':
+                if all(row.get('壁厚(mm)') is not None for row in rows):
+                    try:
+                        values = np.array([row['壁厚(mm)'] for row in rows], float)
+                    except (KeyError, TypeError, ValueError):
+                        raise ValueError('前序型线缺少壁厚，请补齐数据或指定统一壁厚')
+                    if not np.all(np.isfinite(values)) or np.any(values <= 0):
+                        raise ValueError('前序壁厚必须为有限正数')
+                    wall = np.interp(grid, s, values)
+                elif all('壁厚(mm)' not in row for row in rows) and np.isfinite(float(self.wall_thickness)) and float(self.wall_thickness) > 0:
+                    # 当传入数据完全未含「壁厚(mm)」列（例如仅含长度与周长的简易记录）时自动沿用默认统一壁厚
+                    wall = np.full(len(grid), float(self.wall_thickness))
+                    source_mode = 'constant'
+                else:
                     raise ValueError('前序型线缺少壁厚，请补齐数据或指定统一壁厚')
-                if not np.all(np.isfinite(values)) or np.any(values <= 0):
-                    raise ValueError('前序壁厚必须为有限正数')
-                wall = np.interp(grid, s, values)
-            elif self.wall_thickness_source == 'constant':
+            elif source_mode == 'constant':
                 wall = np.full(len(grid), float(self.wall_thickness))
                 if not np.all(np.isfinite(wall)) or np.any(wall <= 0):
                     raise ValueError('指定壁厚必须为有限正数')
@@ -822,59 +1093,99 @@ class BellingProcessor(BaseProcessor):
             radii -= wall
             if np.any(radii <= 0):
                 raise ValueError('壁厚过大，芯轴半径必须大于零')
+
             allowance = float(self.length_allowance)
             if allowance < 0:
                 raise ValueError('长度余量不能为负')
-            flare_z = grid.copy()
-            flare_r = radii.copy()
+
             base_end = cavity_length if match_cavity else length
             target_end = base_end + allowance
             ext_len = max(0.0, target_end - length)
-            r_start = float(flare_r[0])
-            r_end = float(flare_r[-1])
-            ext_radius = float(min(r_start, r_end))
+            r_start = float(radii[0])
+            r_end = float(radii[-1])
+
+            # 统一转入标准 X 轴坐标系：小径端在 x = 0，大径端在 x = target_end
+            if r_end <= r_start:
+                # 常规方向（s=0 大端 → s=length 小端，含等径）：反转使小端落于 x=0
+                ext_radius = r_end
+                x_flare = (length - grid)[::-1]
+                r_flare = radii[::-1]
+                outer_x = outer_diameters[::-1]
+                wall_x = wall[::-1]
+                small_side = 'end'
+            else:
+                # 反向（s=0 本身为小端）：x=0 本身即为小端
+                ext_radius = r_start
+                x_flare = grid.copy()
+                r_flare = radii.copy()
+                outer_x = outer_diameters.copy()
+                wall_x = wall.copy()
+                small_side = 'start'
+
             if ext_len > 1e-9:
-                if r_end <= r_start:
-                    # 常规情况（含等径）：小端在扩口段末端 s = belling_length，沿 +Z 直线圆柱拉伸
-                    extended_end = 'end'
-                    ext_radius = r_end
-                    ext_after = (float(target_end), ext_radius)
-                    grid, radii, outer_diameters, wall = self._append_uniform_tail(
-                        grid, radii, outer_diameters, wall, target_end, ext_radius, self.resample_step_mm
-                    )
-                else:
-                    # 反向情况：小端在 s = 0，从 s = 0 向外直线圆柱拉伸，并整体平移至 Z ∈ [0, target_end]
-                    extended_end = 'start'
-                    ext_radius = r_start
-                    flare_z = flare_z + ext_len
-                    profile_interval = [float(ext_len), float(target_end)]
-                    ext_before = (0.0, ext_radius)
-                    grid, radii, outer_diameters, wall = self._prepend_uniform_head(
-                        grid, radii, outer_diameters, wall, ext_len, ext_radius, self.resample_step_mm
-                    )
-            shape = revolve_smooth_mandrel(flare_z, flare_r, ext_before=ext_before, ext_after=ext_after)
+                extended_end = small_side
+                flare_shifted = x_flare + ext_len
+                profile_interval = [float(ext_len), float(target_end)]
+                shape, build_info = revolve_smooth_mandrel(
+                    flare_shifted,
+                    r_flare,
+                    ext_before=(0.0, ext_radius),
+                    fillet_mm=float(getattr(self, 'junction_fillet_mm', 4.0)),
+                    axis='x',
+                    return_info=True,
+                )
+                transition_len = float(build_info.get('transition_length_mm', 0.0))
+                grid, radii, outer_diameters, wall = self._prepend_uniform_head(
+                    x_flare, r_flare, outer_x, wall_x, ext_len, ext_radius, self.resample_step_mm
+                )
+            else:
+                shape, build_info = revolve_smooth_mandrel(
+                    x_flare,
+                    r_flare,
+                    axis='x',
+                    return_info=True,
+                )
+                grid, radii, outer_diameters, wall = x_flare, r_flare, outer_x, wall_x
         else:
             if np.any(radii <= 0):
                 raise ValueError('壁厚过大，芯轴半径必须大于零')
-            # A planar profile revolved by CAD keeps true circles and fractional ends.
-            shape = revolve_profile(np.r_[grid, grid[-1], grid[0]], np.r_[radii, 0, 0])
+            # 扩口腔体同样转入标准 X 轴坐标系：小径端在 x = 0，大径端在 x = cavity_length
+            if float(radii[-1]) <= float(radii[0]):
+                grid_x = (cavity_length - grid)[::-1]
+                radii_x = radii[::-1]
+                outer_x = outer_diameters[::-1]
+            else:
+                grid_x = grid.copy()
+                radii_x = radii.copy()
+                outer_x = outer_diameters.copy()
+            shape = revolve_smooth_cavity_four_face(grid_x, radii_x)
+            grid, radii, outer_diameters = grid_x, radii_x, outer_x
+
         summary = {
-            'profile_interval_mm': profile_interval, 'model_length_mm': float(grid[-1]),
-            'stations_mm': grid.tolist(), 'diameters_mm': (2*radii).tolist(),
+            'profile_interval_mm': profile_interval,
+            'model_length_mm': float(grid[-1]),
+            'source_length_mm': source_length,
+            'large_end_straight_mm': float(ls_mm),
+            'large_end_straight_source': ls_source,
+            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', True)),
+            'coordinates': 'canonical_x',
+            'stations_mm': grid.tolist(),
+            'diameters_mm': (2.0 * radii).tolist(),
             'outer_diameters_mm': outer_diameters.tolist(),
             'wall_thickness_mm': wall.tolist() if wall is not None else None,
             'wall_thickness_source': self.wall_thickness_source if mandrel else None,
+            'wall_thickness_regularization': wall_regularization if mandrel else None,
             'match_cavity_length': match_cavity if mandrel else None,
             'cavity_length_mm': cavity_length,
-            'transition_length_mm': 0.0,
+            'transition_length_mm': float(transition_len) if mandrel else 0.0,
             'extension_length_mm': float(ext_len) if mandrel else 0.0,
             'extension_diameter_mm': float(2.0 * ext_radius) if mandrel else None,
             'extended_end': extended_end if mandrel else None,
             'end_slope_dr_dz': 0.0 if mandrel else None,
         }
         setattr(self, 'mandrel_profile' if mandrel else 'cavity_profile', summary)
-        theta = np.arange(96)*2*np.pi/96
-        rings = [np.column_stack((r*np.cos(theta), r*np.sin(theta), np.full(96, z))) for z, r in zip(grid, radii)]
+        theta = np.arange(96) * 2.0 * np.pi / 96.0
+        rings = [np.column_stack((np.full(96, x_pos), r * np.cos(theta), r * np.sin(theta))) for x_pos, r in zip(grid, radii)]
         return shape, rings
 
     def generate_model(self):
@@ -912,6 +1223,8 @@ class FlatteningProcessor(BaseProcessor):
     def _ordered_perimeter_from_small_end(self):
         """将周长序列统一排列为「小径端 s=0 → 大径端 s=total」，压扁仍从大径端起算。"""
         rows, s, p = perimeter_series(self.perimeter_data)
+        if getattr(self, 'smooth_perimeter', True):
+            p = smooth_perimeter_series(s, p)
         total = float(self.total_length or s[-1])
         fl, tl = float(self.flattening_length), float(self.transition_length)
         if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
@@ -962,6 +1275,8 @@ class FlatteningProcessor(BaseProcessor):
         if self.canonical_align:
             return self.canonical_section_dimensions()
         rows, s, p = perimeter_series(self.perimeter_data)
+        if getattr(self, 'smooth_perimeter', True):
+            p = smooth_perimeter_series(s, p)
         total = float(self.total_length or s[-1])
         fl, tl = float(self.flattening_length), float(self.transition_length)
         if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
@@ -1026,6 +1341,8 @@ class BendingProcessor(FlatteningProcessor):
 
     def generate_model(self):
         rows, s, p = perimeter_series(self.perimeter_data)
+        if getattr(self, 'smooth_perimeter', True):
+            p = smooth_perimeter_series(s, p)
         cl = self.centerline
         if cl is None or len(cl) < 2 or not np.all(np.isfinite(cl)):
             raise ValueError('压弯缺少有效中心线，请重新读取管件')

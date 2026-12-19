@@ -116,7 +116,7 @@ function normalizeBendPercent(config, val) {
 </script>
 
 <style scoped>
-.rfm-page { padding: 16px; }
+.rfm-page { padding: 0; }
 .page-card { max-width: 1000px; margin: 0 auto; }
 .form-hint { margin-left: 8px; color: #909399; font-size: 12px; }
 .bend-control { display: flex; align-items: center; gap: 16px; width: 100%; max-width: 620px; flex-wrap: wrap; }

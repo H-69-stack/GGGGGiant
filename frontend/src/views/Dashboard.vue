@@ -95,25 +95,17 @@
           <p>从工艺设计出发，完成扩口、压扁、压弯、成型四道工序的模具生成</p>
         </div>
         <div class="rfm-steps">
-          <span class="step" :class="{ active: rfmStore.hasSession }">
-            <span class="step-num">1</span>加载数据
-          </span>
-          <span class="step-line"></span>
-          <span class="step" :class="{ done: currentStep >= 2 }">
-            <span class="step-num">2</span>扩口
-          </span>
-          <span class="step-line"></span>
-          <span class="step" :class="{ done: currentStep >= 3 }">
-            <span class="step-num">3</span>压扁
-          </span>
-          <span class="step-line"></span>
-          <span class="step" :class="{ done: currentStep >= 4 }">
-            <span class="step-num">4</span>压弯
-          </span>
-          <span class="step-line"></span>
-          <span class="step" :class="{ done: currentStep >= 5 }">
-            <span class="step-num">5</span>成型
-          </span>
+          <template v-for="(step, idx) in rfmSteps" :key="step.key">
+            <span v-if="idx > 0" class="step-line"></span>
+            <button
+              type="button"
+              class="step"
+              :class="stepClass(step)"
+              @click.stop="goRfmStep(step)"
+            >
+              <span class="step-num">{{ step.num }}</span>{{ step.label }}
+            </button>
+          </template>
         </div>
         <div class="card-arrow card-arrow-standalone">
           <el-icon><ArrowRight /></el-icon>
@@ -160,7 +152,8 @@
 
 <script setup>
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
 import { useRfmStore } from '../stores/rfm'
 import { canAccessWorkrole, WORKROLES } from '../utils/workrole'
@@ -171,27 +164,47 @@ import {
 
 const authStore = useAuthStore()
 const rfmStore = useRfmStore()
-const route = useRoute()
+const router = useRouter()
 
 const canAccessPP = computed(() => canAccessWorkrole(authStore.user, WORKROLES.PP))
 const canAccessMold = computed(() => canAccessWorkrole(authStore.user, WORKROLES.MOLD))
 const canAccessRFM = computed(() => canAccessWorkrole(authStore.user, WORKROLES.RFM))
 
-const currentStep = computed(() => {
-  if (!rfmStore.hasSession) return 0
-  const p = route.path
-  if (p.includes('shaping')) return 5
-  if (p.includes('belling')) return 2
-  if (p.includes('flattening')) return 3
-  if (p.includes('bending')) return 4
-  return 1
-})
+const rfmSteps = [
+  { key: 'load', num: 1, label: '加载数据', path: '/rfm/load-data', requiresSession: false },
+  { key: 'belling', num: 2, label: '扩口', path: '/rfm/belling', requiresSession: true },
+  { key: 'flattening', num: 3, label: '压扁', path: '/rfm/flattening', requiresSession: true },
+  { key: 'bending', num: 4, label: '压弯', path: '/rfm/bending', requiresSession: true },
+  { key: 'shaping', num: 5, label: '成型', path: '/rfm/shaping', requiresSession: true },
+]
+
+function stepClass(step) {
+  if (step.key === 'load') {
+    return rfmStore.hasSession ? { active: true } : { ready: true }
+  }
+  if (rfmStore.hasSession && rfmStore.processConfigs?.[step.key]) {
+    return { done: true }
+  }
+  if (rfmStore.hasSession || step.key === 'shaping') {
+    return { ready: true }
+  }
+  return {}
+}
+
+function goRfmStep(step) {
+  if (step.requiresSession && !rfmStore.hasSession && step.key !== 'shaping') {
+    ElMessage.info('请先加载一条工艺设计记录')
+    router.push('/rfm/load-data')
+    return
+  }
+  router.push(step.path)
+}
 </script>
 
 <style scoped>
 .page-content {
-  padding: 28px 32px;
-  max-width: 1000px;
+  padding: 4px 0;
+  max-width: 1080px;
 }
 
 /* Header */
@@ -360,13 +373,25 @@ const currentStep = computed(() => {
   border-top: 1px solid #f0f5ff;
 }
 .step {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 5px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  border: none;
+  background: transparent;
   font-size: 12px;
   color: #bfbfbf;
   white-space: nowrap;
-  transition: color 0.2s;
+  cursor: pointer;
+  transition: color 0.2s, background-color 0.2s;
+}
+.step:hover {
+  background: #f0f5ff;
+  color: #1890ff;
+}
+.step.ready {
+  color: #595959;
 }
 .step.done {
   color: #1890ff;

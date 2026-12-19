@@ -95,6 +95,11 @@
         <el-tag type="success" size="small">外壁实体分型 + 3 面整面芯轴（对齐坐标）</el-tag>
         <span class="entity-route-hint">一次同步输出外径型腔实体与 3 面周期连续侧壁芯轴，共享对齐坐标系并执行拓扑与体积自检。</span>
       </div>
+      <div v-else-if="props.operation === 'belling'" class="entity-route-row">
+        <span class="entity-route-label">原生实体输出</span>
+        <el-tag type="success" size="small">3 面精确回转芯轴 + 4 面双半回转型腔（对齐坐标）</el-tag>
+        <span class="entity-route-hint">已统一对齐至标准 X 轴坐标系（小径端原点 O、大径端 +X、关于 xOy 对称），原生直出 3 面芯轴与 4 面型腔。</span>
+      </div>
       <div v-else class="entity-route-row">
         <span class="entity-route-label">实体化路线</span>
         <el-select v-model="entityRoute" size="small" style="width: 230px" @change="onRouteChange">
@@ -119,11 +124,13 @@
       <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span><span v-if="sourcePart"> · 源件 {{ sourcePart }}</span></span></template>
       <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
       <el-alert
-        v-if="entityInfo && entityInfo.applied"
+        v-if="props.operation !== 'belling' && entityInfo && entityInfo.applied"
         type="success"
         :closable="false"
         style="margin-bottom:10px"
-        :title="`已实体化：路线 ${entityInfo.route}；${entityInfo.faces} 面 / ${entityInfo.solids} 实体 / 分型边 ${entityInfo.parting_edges} 条 / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³（原 ${fmtVolume(entityInfo.volume_before)} mm³）`"
+        :title="entityInfo.route === 'native'
+          ? `已生成原生光滑实体：${entityInfo.faces} 面 / ${entityInfo.solids} 实体 / 分型边 ${entityInfo.parting_edges} 条 / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³`
+          : `已实体化：路线 ${entityInfo.route}；${entityInfo.faces} 面 / ${entityInfo.solids} 实体 / 分型边 ${entityInfo.parting_edges} 条 / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³（原 ${fmtVolume(entityInfo.volume_before)} mm³）`"
         :description="entityDetail(entityInfo)"
       />
       <el-alert
@@ -215,7 +222,9 @@
         </el-tabs>
       </div>
       <div v-else-if="props.operation === 'belling'">
-        <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">芯轴：型线区间 {{ mandrelInfo.profile_interval_mm[0].toFixed(3) }}～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
+        <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">
+          芯轴：型线区间 {{ mandrelInfo.profile_interval_mm[0].toFixed(3) }}～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm<template v-if="mandrelInfo.large_end_straight_mm > 0">；已剔除大端直管段 {{ mandrelInfo.large_end_straight_mm.toFixed(3) }} mm</template><template v-if="mandrelInfo.transition_length_mm > 0">；交界圆角 {{ mandrelInfo.transition_length_mm.toFixed(1) }} mm</template>。
+        </p>
         <el-tag v-if="entityMandrelInfo?.applied && activePreviewTab === 'mandrel'" type="success" size="small" style="margin-bottom:6px">
           <template v-if="entityMandrelInfo.route === 'native'">
             芯轴已生成（精确回转体）：{{ entityMandrelInfo.faces }} 面 / {{ entityMandrelInfo.solids }} 实体 / 体积 {{ fmtVolume(entityMandrelInfo.volume_after) }} mm³
@@ -224,9 +233,16 @@
             芯轴已实体化（{{ entityMandrelInfo.route }}）：{{ entityMandrelInfo.faces }} 面 / {{ entityMandrelInfo.solids }} 实体 / 分型边 {{ entityMandrelInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityMandrelInfo.volume_after) }} mm³
           </template>
         </el-tag>
-        <p v-if="cavityInfo && activePreviewTab === 'cavity'">型腔：全长 {{ cavityInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ cavityInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ cavityInfo.diameters_mm.at(-1).toFixed(3) }} mm。</p>
+        <p v-if="cavityInfo && activePreviewTab === 'cavity'">
+          型腔：有效全长 {{ cavityInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ cavityInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ cavityInfo.diameters_mm.at(-1).toFixed(3) }} mm<template v-if="cavityInfo.large_end_straight_mm > 0">；已剔除大端直管段 {{ cavityInfo.large_end_straight_mm.toFixed(3) }} mm</template>。
+        </p>
         <el-tag v-if="entityCavityInfo?.applied && activePreviewTab === 'cavity'" type="success" size="small" style="margin-bottom:6px">
-          型腔已实体化（{{ entityCavityInfo.route }}）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体 / 分型边 {{ entityCavityInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
+          <template v-if="entityCavityInfo.route === 'native'">
+            型腔已生成（原生 4 面双半回转）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体 / 分型边 {{ entityCavityInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
+          </template>
+          <template v-else>
+            型腔已实体化（{{ entityCavityInfo.route }}）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体 / 分型边 {{ entityCavityInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
+          </template>
         </el-tag>
         <el-tabs v-model="activePreviewTab" style="margin-top:8px">
           <el-tab-pane label="扩口芯轴" name="mandrel" :disabled="!hasMandrel">
@@ -331,10 +347,20 @@ const routeOptions = computed(() => (props.operation === 'shaping'
     { value: 'c1', label: 'c1 外推（4 面）' },
     { value: '121', label: '121 保形（当前口径）' },
   ]))
-const routeHint = computed(() => (props.operation === 'shaping'
-  ? 'c1 = c1 测量口径 + C1 外推；121 = v1 测量口径 + 121 保形。与流水线同一条路线；缺缓存时后台测量（显示进度，可取消）。'
-  : 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'))
-const defaultEntityRoute = () => (props.operation === 'shaping' ? 'outer_envelope' : 'pipe')
+const routeHint = computed(() => {
+  if (props.operation === 'shaping') {
+    return 'c1 = c1 测量口径 + C1 外推；121 = v1 测量口径 + 121 保形。与流水线同一条路线；缺缓存时后台测量（显示进度，可取消）。'
+  }
+  if (props.operation === 'belling') {
+    return '扩口芯轴直接生成精确回转体（3～4 面），此路线仅用于扩口型腔的 4 面实体化；pipe 为默认，121 用参考截面保形。'
+  }
+  return 'pipe 为默认；c1/121 都基于当前工序外形，121 用参考截面保形。'
+})
+const defaultEntityRoute = () => {
+  if (props.operation === 'shaping') return 'outer_envelope'
+  if (['belling', 'flattening', 'bending'].includes(props.operation)) return 'native'
+  return 'pipe'
+}
 const entityRoute = ref(defaultEntityRoute())
 const generatedRoute = ref(defaultEntityRoute())
 const sourcePart = ref('')
@@ -443,9 +469,11 @@ watch(
     } else if (props.operation === 'belling') {
       config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
       config.match_cavity_length = false
+      config.exclude_large_end_straight = true
       config.length_allowance = 0
       config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
-      config.wall_thickness_source = rfmStore.T3 > 0 ? 'constant' : 'data'
+      const hasDataWall = Array.isArray(rfmStore.wallThicknessData) && rfmStore.wallThicknessData.length > 0 && rfmStore.wallThicknessData.every((r) => Number(r?.['壁厚(mm)']) > 0)
+      config.wall_thickness_source = hasDataWall ? 'data' : 'constant'
     } else if (props.operation === 'flattening') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
       config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)

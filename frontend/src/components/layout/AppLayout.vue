@@ -50,9 +50,16 @@ const appStore = useAppStore()
   flex: 1;
   height: calc(100vh - 64px);
   min-height: 0;
+  padding: 20px 24px;
   overflow-x: hidden;
   overflow-y: auto;
   position: relative;
-  background-color: #f5f7fa;
+  background-color: var(--bg-color);
+}
+
+@media (max-width: 768px) {
+  .main-content {
+    padding: 14px;
+  }
 }
 </style>

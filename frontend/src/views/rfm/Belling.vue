@@ -4,9 +4,13 @@
       <template #header><span>RFM - 扩口</span></template>
       <RfmShell operation="belling">
         <template #default="{ config }">
-          <el-form :model="config" label-width="130px">
+          <el-form :model="config" label-width="140px">
             <el-form-item label="扩口段长度 (mm)">
               <el-input-number v-model="config.belling_length" :min="0.01" :max="rfmStore.centerlineLength || 100000" :step="5" :precision="3" />
+            </el-form-item>
+            <el-form-item label="剔除大径端直管段">
+              <el-switch v-model="config.exclude_large_end_straight" />
+              <span class="form-hint">开启后扩口芯轴与型腔均自动剔除大端直管段并扣减对应长度</span>
             </el-form-item>
             <el-form-item label="小端延伸至与腔体等长">
               <el-switch v-model="config.match_cavity_length" />
@@ -23,8 +27,8 @@
             <el-form-item v-if="config.wall_thickness_source === 'constant'" label="壁厚 (mm)">
               <el-input-number v-model="config.wall_thickness" :min="0.5" :max="20" :step="0.1" :precision="2" />
             </el-form-item>
-            <p class="form-hint">芯轴取 s=0 至扩口段长度的型线，截面为正圆：芯轴直径 = 外径周长 ÷ π − 2×壁厚，扩口段以光滑回转曲面精确生成。默认关闭“小端延伸至与腔体等长”，仅生成扩口段短芯轴（可叠加延长余量）；开启后自动识别较小端口面，直接沿轴向直线圆柱拉伸至与扩口腔体等长（不再做斜率平滑过渡）。</p>
-            <p class="form-hint">外径型腔沿用完整管件型线。开启反切后，另生成外部模具，芯轴和型腔仍可分别查看、下载。</p>
+            <p class="form-hint">默认沿用工艺优化后的分段壁厚表（可切换指定统一壁厚），自动剔除大径端直管段并对周长曲线做轻量保形平滑；扩口芯轴输出严格 3 面精确回转体（开启延伸时小端直圆柱拉伸不缩径，交界处约 4 mm 光滑圆角过渡）。</p>
+            <p class="form-hint">扩口型腔原生直接输出 4 面双半回转完整实体，并与芯轴统一对齐至标准 X 轴坐标系（小径端在原点、大径端朝 +X、关于 xOy 对称）。开启反切后另生成外部模具，芯轴与型腔仍可分别查看下载。</p>
           </el-form>
         </template>
       </RfmShell>
@@ -39,7 +43,7 @@ const rfmStore = useRfmStore()
 </script>
 
 <style scoped>
-.rfm-page { padding: 16px; }
+.rfm-page { padding: 0; }
 .page-card { max-width: 1000px; margin: 0 auto; }
 .form-hint { margin-left: 8px; color: #909399; font-size: 12px; }
 </style>

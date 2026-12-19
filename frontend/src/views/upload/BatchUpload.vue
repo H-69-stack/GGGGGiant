@@ -535,7 +535,7 @@ onUnmounted(() => {
 
 <style scoped>
 .batch-upload-page {
-  padding: 20px;
+  padding: 0;
 }
 .page-head {
   margin-bottom: 12px;

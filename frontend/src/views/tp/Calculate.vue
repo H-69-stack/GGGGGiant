@@ -31,12 +31,12 @@
       <el-form :model="form" label-width="120px" class="calc-form">
         <el-form-item label="数据来源">
           <el-radio-group v-model="form.loadMode">
-            <el-radio-button label="design">来自工艺设计数据库</el-radio-button>
-            <el-radio-button label="dxf">来自DXF文件</el-radio-button>
+            <el-radio-button value="design">来自工艺设计数据库</el-radio-button>
+            <el-radio-button value="dxf">来自DXF文件</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="form.loadMode === 'design'" label="工艺设计记录">
-          <el-select v-model="selectedDesignId" placeholder="请选择工艺设计记录" style="width: 100%">
+          <el-select v-model="selectedDesignId" filterable clearable placeholder="请选择工艺设计记录" style="width: 100%">
             <el-option
               v-for="d in designOptions"
               :key="d.id"
@@ -46,8 +46,8 @@
           </el-select>
         </el-form-item>
         <el-row :gutter="20">
-          <el-col :span="12">
-            <el-form-item label="管件DXF文件" v-if="form.loadMode === 'dxf'">
+          <el-col :span="12" v-if="form.loadMode === 'dxf'">
+            <el-form-item label="管件DXF文件">
               <el-upload
                 :auto-upload="false"
                 :limit="1"

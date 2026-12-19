@@ -63,6 +63,7 @@ function attachResponseHandler(instance) {
         if (data.license_invalid) {
           localStorage.setItem('licenseValid', JSON.stringify(false))
           localStorage.setItem('licenseInfo', JSON.stringify(data.message || '许可证无效'))
+          window.dispatchEvent(new CustomEvent('gtapp:license-invalid'))
         }
       }
 

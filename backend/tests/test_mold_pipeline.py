@@ -36,7 +36,7 @@ def test_belling_fractional_end_true_circle_and_allowance():
     p.generate_model(); p.generate_cavity_model()
     assert volume(p.shape) == pytest.approx(np.pi*8**2*63.9,rel=1e-8)
     assert volume(p.cavity_shape) == pytest.approx(np.pi*10**2*60.65,rel=1e-8)
-    assert bounds(p.shape)[1][2] == pytest.approx(63.9)
+    assert bounds(p.shape)[1][0] == pytest.approx(63.9)
 
 
 def test_flatten_preserves_axes_and_perimeter_through_transition():

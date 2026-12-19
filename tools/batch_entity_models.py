@@ -141,14 +141,14 @@ def _smooth_mandrel_solid(stations, radii):
 
 
 def build_belling(rows, sections, length: float):
-    """返回 {'腔体': shape, '芯轴': shape}，已搬到标准坐标系。扩口段贴在管件大径端。
+    """返回 {'腔体': shape, '芯轴': shape}，已在标准 X 轴坐标系下（小端在原点、大端在 +X）。
 
     口径（与网页 RFM 页面一致）：
-      * 腔体 → 4 面实体（2 张光滑侧面 + 2 个平面端盖），直接复用网页的实体化流水线
-        ``core.entity.rfm_bridge.convert_shape``（pipe 不可用时自动走 121 保形）；
-      * 芯轴 → 默认生成扩口段精确回转实体（1 光滑扩口面 [+ 1 直线圆柱面] + 2 平面端盖）。
+      * 自动剔除大径端直管段 Ls 并对周长曲线做轻量保形平滑；
+      * data 壁厚来源采用系统 analyze_uploaded_wall 平台/过渡段规整后的正式口径；
+      * 腔体 → 原生 OCC 双半回转 4 面实体（2 对称光滑侧面 + 2 平面端盖，免 FreeCAD）；
+      * 芯轴 → 原生 OCC 单母线精确回转 3 面实体（开启延伸时小端直圆柱拉伸+4mm圆角，仍保持 3 面）。
     """
-    from core.entity import rfm_bridge
     from core.rfm.processors import get_processor
 
     proc = get_processor("belling")
@@ -158,16 +158,13 @@ def build_belling(rows, sections, length: float):
     proc.wall_thickness = 2.0
     proc.wall_thickness_source = "data"
     proc.match_cavity_length = False
+    proc.exclude_large_end_straight = True
     proc.generate_mandrel()
     mandrel_shape = proc.shape
     proc.generate_cavity_model()
-    conversion = rfm_bridge.convert_shape(
-        proc.cavity_shape, "belling", kind="cavity", entity_route="121", log=log
-    )
-    log(f"    扩口腔体实体化：{rfm_bridge.describe(conversion['info'])}")
     return {
-        "腔体": _belling_to_canonical(conversion["shape"], length),
-        "芯轴": _belling_to_canonical(mandrel_shape, length),
+        "腔体": proc.cavity_shape,
+        "芯轴": mandrel_shape,
     }
 
 
