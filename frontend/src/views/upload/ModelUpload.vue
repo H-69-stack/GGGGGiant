@@ -36,26 +36,6 @@
             </button>
           </div>
 
-          <!-- 分析完成后提供「测量结果 / 参数与导入」切换 -->
-          <div v-if="infoReady" class="panel-tab-bar">
-            <button
-              type="button"
-              class="panel-tab-btn"
-              :class="{ active: leftPanelTab === 'results' }"
-              @click="leftPanelTab = 'results'"
-            >
-              测量结果
-            </button>
-            <button
-              type="button"
-              class="panel-tab-btn"
-              :class="{ active: leftPanelTab === 'config' }"
-              @click="leftPanelTab = 'config'"
-            >
-              参数与导入
-            </button>
-          </div>
-
           <!-- 导入来源切换 -->
           <el-radio-group
             v-if="!infoReady || leftPanelTab === 'config'"
@@ -100,16 +80,16 @@
                     type="button"
                     class="algo-card"
                     :class="{ active: algorithm === 'A' }"
-                    @click="algorithm = 'A'"
+                    @click="selectAlgorithm('A')"
                   >
                     <span class="algo-code">算法 A</span>
-                    <span class="algo-name">中心线法向</span>
+                    <span class="algo-name">型线法向</span>
                   </button>
                   <button
                     type="button"
                     class="algo-card"
                     :class="{ active: algorithm === 'B' }"
-                    @click="algorithm = 'B'"
+                    @click="selectAlgorithm('B')"
                   >
                     <span class="algo-code">算法 B</span>
                     <span class="algo-name">纯垂直 X</span>
@@ -118,22 +98,22 @@
                     type="button"
                     class="algo-card"
                     :class="{ active: algorithm === 'C' }"
-                    @click="algorithm = 'C'"
+                    @click="selectAlgorithm('C')"
                   >
                     <span class="algo-code">算法 C</span>
-                    <span class="algo-name">型线法向</span>
+                    <span class="algo-name">中心线法向</span>
                   </button>
                 </div>
                 <div class="cfg-desc">
-                  <template v-if="algorithm === 'A'">沿中心线法向实测，保留端部 C1/v1 外推；支持大径直管切分，优先 GPU。</template>
+                  <template v-if="algorithm === 'A'">仅支持 STEP：沿 xOy 外壁型线法向切面，纯实测不做端部外推，优先 GPU 批量切面。</template>
                   <template v-else-if="algorithm === 'B'">沿 X 轴纯垂直实测（端面不垂直将报错）；不做直管切分与端部外推。</template>
-                  <template v-else>仅支持 STEP：沿 xOy 外壁型线法向切面，纯实测不做端部外推，优先 GPU 批量切面。</template>
+                  <template v-else>沿中心线法向实测，保留端部 C1/v1 外推；支持大径直管切分，优先 GPU。</template>
                 </div>
               </div>
 
-              <!-- 3. 算法 C 基准型线（单行三等分） -->
-              <div v-if="algorithm === 'C'" class="cfg-block">
-                <div class="cfg-label">基准型线（算法 C）</div>
+              <!-- 3. 算法 A 基准型线（单行三等分） -->
+              <div v-if="algorithm === 'A'" class="cfg-block">
+                <div class="cfg-label">基准型线（算法 A）</div>
                 <div class="seg-inline">
                   <button
                     type="button"
@@ -197,9 +177,9 @@
                     </label>
                   </div>
                   <div class="upload-hint" style="line-height:1.55">
-                    {{ algorithm === 'A'
+                    {{ algorithm === 'C'
                       ? 'STP 端部舍弃后按实测形状梯度 C1 外推轮廓并保留完整长度坐标；留空自动识别，起点位于大周长端。'
-                      : '算法 B/C 不做端部 C1/v1 外推，仅输出实测截面；端部舍弃参数不用于端部外推。' }}
+                      : '算法 A/B 不做端部 C1/v1 外推，仅输出实测截面；端部舍弃参数不用于端部外推。' }}
                   </div>
 
                   <!-- 直线段预测量（实验） -->
@@ -303,6 +283,32 @@
 
           <!-- 测量结果视图（infoReady && leftPanelTab === 'results'） -->
           <template v-else>
+            <div
+              v-if="analysisAlarms.length"
+              class="measurement-alarm-banner"
+              role="alert"
+              aria-live="assertive"
+              data-testid="measurement-alarm-banner"
+            >
+              <div class="alarm-head">
+                <span class="alarm-icon" aria-hidden="true">!</span>
+                <div class="alarm-head-text">
+                  <strong>测量完成，发现 {{ analysisAlarms.length }} 条异常报警</strong>
+                  <span>结果已标记为“需复核”，请根据下方报警原因人工确认后再继续使用。</span>
+                </div>
+              </div>
+              <ul class="alarm-list">
+                <li
+                  v-for="(alarm, idx) in analysisAlarms"
+                  :key="`${alarm.code || 'ALARM'}-${alarm.side || ''}-${idx}`"
+                  class="alarm-item"
+                  :data-alarm-code="alarm.code || ''"
+                >
+                  <div class="alarm-title">{{ alarm.title || '测量异常报警' }}</div>
+                  <div class="alarm-reason">{{ alarm.reason }}</div>
+                </li>
+              </ul>
+            </div>
             <div class="metrics">
               <div class="stats-card">
                 <h3>中心线</h3>
@@ -496,7 +502,7 @@
                     <div class="guide-title">{{ selectedFile.name }}</div>
                     <div class="guide-meta">
                       {{ (selectedFile.size / 1024 / 1024).toFixed(2) }} MB · 算法 {{ algorithm }}
-                      <template v-if="algorithm === 'C'">（{{ profileReference === 'shorter' ? '自动较短' : profileReference === 'upper' ? '上型线 +Y' : '下型线 -Y' }}）</template>
+                      <template v-if="algorithm === 'A'">（{{ profileReference === 'shorter' ? '自动较短' : profileReference === 'upper' ? '上型线 +Y' : '下型线 -Y' }}）</template>
                     </div>
                     <div class="guide-actions">
                       <button type="button" class="guide-start-btn" @click="handleAnalyze">
@@ -949,6 +955,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useAppStore } from '../../stores/app'
 import { ppApi } from '../../api/pp'
 import GpuPluginBar from '../../components/GpuPluginBar.vue'
 import PpDevQaPanel from '../../components/PpDevQaPanel.vue'
@@ -979,6 +986,7 @@ const sectionCollapsed = ref({ wall: false, length: false, key: false, qa: false
 
 // ── State ──
 const route = useRoute()
+const appStore = useAppStore()
 const isDevBuild = import.meta.env.DEV
 const qaPanelRef = ref(null)
 const qaState = ref(null)
@@ -1043,6 +1051,10 @@ const infoReady = ref(false)
 const fileName = ref('')
 const centerlineLength = ref(0)
 const analysisQuality = ref(null)
+const analysisAlarms = computed(() => {
+  const alarms = analysisQuality.value?.alarms
+  return Array.isArray(alarms) ? alarms.filter((item) => item && typeof item === 'object') : []
+})
 const softwareRendering = ref(false)
 const sectionsFull = ref([])
 const thicknessStats = ref(null)
@@ -2310,7 +2322,7 @@ function buildHighlightSection(sec) {
   } else if (sec.outer_2d && sec.outer_2d.length > 2) {
     // Fallback: project the 2D outline using a local tangent frame built
     // from neighbouring centerline points. Orientation may not be exact
-    // for A algorithm, but it gives a reasonable visualisation.
+    // for centerline-normal sections (algorithm C), but it gives a reasonable visualisation.
     const full = sectionsFull.value
     const myIdx = full.indexOf(sec)
     const before = full[Math.max(0, myIdx - 1)] || sec
@@ -2388,9 +2400,32 @@ function hideHighlight() {
 }
 
 // ── File handling ──
+function isStlFileName(name) {
+  return /\.stl$/i.test(String(name || ''))
+}
+
+function autoSwitchStlToAlgorithmC(file) {
+  if (file && isStlFileName(file.name) && algorithm.value === 'A') {
+    algorithm.value = 'C'
+    ElMessage.info('STL 不支持算法 A（型线法向），已自动切换为算法 C（中心线法向）')
+  }
+}
+
+function selectAlgorithm(next) {
+  if (next === 'A' && selectedFile.value && isStlFileName(selectedFile.value.name)) {
+    ElMessage.warning('STL 不支持算法 A（型线法向），请选择算法 B 或 C')
+    return
+  }
+  algorithm.value = next
+}
+
 function handleFileSelect(e) {
   const f = e.target.files?.[0]
-  if (f) { selectedFile.value = f; statusText.value = `已选择: ${f.name}` }
+  if (f) {
+    selectedFile.value = f
+    statusText.value = `已选择: ${f.name}`
+    autoSwitchStlToAlgorithmC(f)
+  }
 }
 function handleDrop(e) {
   isDragOver.value = false
@@ -2398,6 +2433,7 @@ function handleDrop(e) {
   if (f && f.name.toLowerCase().match(/\.(stl|stp|step)$/i)) {
     selectedFile.value = f
     statusText.value = `已选择: ${f.name}`
+    autoSwitchStlToAlgorithmC(f)
   }
 }
 
@@ -2430,7 +2466,7 @@ async function handleAnalyze() {
   const formData = new FormData()
   formData.append('file', selectedFile.value)
   formData.append('algorithm', algorithm.value)
-  if (algorithm.value === 'C') {
+  if (algorithm.value === 'A') {
     formData.append('profile_reference', profileReference.value)
   }
   formData.append('trim_large_straight', trimLargeStraight.value ? '1' : '0')
@@ -3294,6 +3330,13 @@ watch(meshOpacity, (v) => {
   if (meshObj?.material) meshObj.material.opacity = v
 })
 
+// 左侧菜单点击「模型文件上传」时，仅切回上传/导入视图并展开中间栏；
+// 右侧已加载的测量结果、3D 场景与质检状态保持不变。
+watch(() => appStore.uploadConfigSignal, () => {
+  leftPanelTab.value = 'config'
+  leftPanelCollapsed.value = false
+})
+
 // Switching between "上传分析" and "数据库加载" panels: always start
 // from a clean slate so neither view shows leftover state from the
 // other. For DB mode we still refresh the list right after the reset.
@@ -3447,32 +3490,6 @@ watch(
   color: #409eff;
   border-color: #b3d8ff;
   background: #ecf5ff;
-}
-
-.panel-tab-bar {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 8px;
-  background: #f5f7fa;
-  border: 1px solid #e4e7ed;
-}
-.panel-tab-btn {
-  height: 28px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: #606266;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.panel-tab-btn.active {
-  background: #fff;
-  color: #409eff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .load-mode-group {
@@ -4744,6 +4761,43 @@ watch(
 .cs-info { margin-top: 6px; font-size: 11px; color: #606266; line-height: 1.5; }
 
 .stale { color: #e6a23c; font-weight: 600; }
+
+/* 测量后异常报警：必须在一屏内醒目可见，不只藏在提示/日志中 */
+.measurement-alarm-banner {
+  margin: 10px 0 12px;
+  padding: 11px 12px 10px;
+  border: 2px solid #d92d20;
+  border-left-width: 6px;
+  border-radius: 8px;
+  background: #fff4f2;
+  color: #7a1a12;
+  box-shadow: 0 2px 8px rgba(217, 45, 32, 0.12);
+}
+.alarm-head { display: flex; align-items: flex-start; gap: 9px; }
+.alarm-icon {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #d92d20;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 22px;
+  text-align: center;
+}
+.alarm-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.alarm-head-text strong { font-size: 13px; color: #b42318; line-height: 1.45; }
+.alarm-head-text span { font-size: 11px; color: #912018; line-height: 1.45; }
+.alarm-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+.alarm-item {
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid #fda29b;
+}
+.alarm-title { font-size: 12px; font-weight: 700; color: #b42318; margin-bottom: 2px; line-height: 1.45; }
+.alarm-reason { font-size: 11px; color: #5f1d15; line-height: 1.6; word-break: break-word; }
 
 @media (max-width: 1160px) {
   .confirm-row { grid-template-columns: minmax(0, 1fr); }

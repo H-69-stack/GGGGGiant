@@ -107,7 +107,7 @@ def _tessellate_step(stp_path: str, tolerance: float = 0.3) -> Optional[str]:
 def analyze_stp_tube(
     file_path: str,
     *,
-    algorithm: str = "A",
+    algorithm: str = "C",
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     tessellation_tolerance: float = 0.3,

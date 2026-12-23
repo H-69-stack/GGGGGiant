@@ -8,7 +8,7 @@
         形成完整的管件数据表。支持手工输入或文件上传壁厚形线数据，汇总后传递给工艺优化模块。
       </el-descriptions-item>
       <el-descriptions-item label="分析算法">
-        A算法（PCA主轴对齐 + 中心线法向截面）或 B算法（Z向切片质心中心线）
+        算法 A（默认，型线法向，仅支持 STEP）、算法 B（+X 向固定切片）或算法 C（中心线法向，支持 STEP / STL；STL 自动使用算法 C）。
       </el-descriptions-item>
       <el-descriptions-item label="手工输入">
         支持数据表编辑（TL1-TL4段长度 + T1-T4壁厚）或CSV/XLSX文件上传壁厚形线数据

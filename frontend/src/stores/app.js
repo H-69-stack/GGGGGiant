@@ -4,6 +4,7 @@ export const useAppStore = defineStore('app', {
   state: () => ({
     sidebarCollapsed: false,
     loading: false,
+    uploadConfigSignal: 0,
   }),
 
   actions: {
@@ -12,6 +13,9 @@ export const useAppStore = defineStore('app', {
     },
     setLoading(val) {
       this.loading = val
+    },
+    requestUploadConfigPanel() {
+      this.uploadConfigSignal += 1
     },
   },
 })

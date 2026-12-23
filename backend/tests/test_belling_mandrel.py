@@ -96,13 +96,13 @@ def test_mandrel_default_uses_canonical_x_and_short_three_face_solid(tmp_path):
     assert m_types.count(geom_plane) == 2
 
     rec_c = entity_checks.inspect_shape(p.cavity_shape)
-    assert rec_c.faces == 4
+    assert rec_c.faces == 3
     assert rec_c.solids == 1
     assert rec_c.valid is True
     assert rec_c.free_edges == 0
-    assert rec_c.parting_edges == 2
-    c_types, _, c_plane, c_bspline = _face_surface_types(p.cavity_shape)
-    assert c_types.count(c_bspline) == 2
+    assert rec_c.parting_edges == 0
+    c_types, _, c_plane, _ = _face_surface_types(p.cavity_shape)
+    assert len(c_types) == 3
     assert c_types.count(c_plane) == 2
     q_c = inspect_solid(p.cavity_shape)
     assert q_c['status'] == 'ok'
@@ -116,9 +116,9 @@ def test_mandrel_default_uses_canonical_x_and_short_three_face_solid(tmp_path):
     cpath = tmp_path / 'cavity.step'
     cav_bytes = p.get_cavity_step_bytes()
     cpath.write_bytes(cav_bytes)
-    assert b'SURFACE_OF_REVOLUTION' not in cav_bytes
+    assert any(tok in cav_bytes for tok in (b'SURFACE_OF_REVOLUTION', b'CONICAL_SURFACE', b'CYLINDRICAL_SURFACE'))
     reread_c = entity_checks.inspect_shape(read_shape(cpath))
-    assert reread_c.faces == 4 and reread_c.solids == 1 and reread_c.free_edges == 0 and reread_c.parting_edges == 2
+    assert reread_c.faces == 3 and reread_c.solids == 1 and reread_c.free_edges == 0 and reread_c.parting_edges == 0
 
 
 def test_mandrel_constant_wall_and_allowance_keeps_three_faces():
@@ -360,8 +360,8 @@ def test_all_belling_outputs_survive_generation_download_save_and_reload(tmp_pat
     cavity = client.post('/api/rfm/generate-cavity', json={'session_id': sid})
     assert cavity.status_code == 200, cavity.json
     assert cavity.json['entity']['route'] == 'native'
-    assert cavity.json['entity']['faces'] == 4
-    assert cavity.json['entity']['parting_edges'] == 2
+    assert cavity.json['entity']['faces'] == 3
+    assert cavity.json['entity']['parting_edges'] == 0
     assert cavity.json['entity']['free_edges'] == 0
     persisted = api._load_sess(sid)
     assert persisted['mandrel_step_bytes_b64'] == before
@@ -483,11 +483,11 @@ def test_mandrel_curved_flare_long_straight_extension_keeps_three_faces_and_exac
     assert bounds(reread)[1][0] == pytest.approx(764.0)
     assert abs(volume(reread) - raw_vol) / raw_vol < 1e-5
 
-    cav_types, _, cav_plane, cav_bspline = _face_surface_types(p.cavity_shape)
-    assert cav_types.count(cav_bspline) == 2
+    cav_types, _, cav_plane, _ = _face_surface_types(p.cavity_shape)
+    assert len(cav_types) == 3
     assert cav_types.count(cav_plane) == 2
     cav_bytes = p.get_cavity_step_bytes()
-    assert b'SURFACE_OF_REVOLUTION' not in cav_bytes
+    assert any(tok in cav_bytes for tok in (b'SURFACE_OF_REVOLUTION', b'CONICAL_SURFACE', b'CYLINDRICAL_SURFACE'))
     cav_step = tmp_path / 'cavity_long_curved.step'
     cav_step.write_bytes(cav_bytes)
     reread_cav = valid_solid(read_shape(cav_step))

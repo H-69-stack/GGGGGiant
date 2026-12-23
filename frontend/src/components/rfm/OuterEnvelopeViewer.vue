@@ -9,8 +9,8 @@
         <el-button size="small" @click="setCamera('yoz')">yOz 端视</el-button>
       </div>
       <div class="tb-group">
-        <el-checkbox v-if="!isMandrel" v-model="splitWalls" size="small">分色外壁</el-checkbox>
-        <el-checkbox v-if="!isMandrel" v-model="showLines" size="small">高亮分型线</el-checkbox>
+        <el-checkbox v-if="hasPartingLines" v-model="splitWalls" size="small">分色外壁</el-checkbox>
+        <el-checkbox v-if="hasPartingLines" v-model="showLines" size="small">高亮分型线</el-checkbox>
         <el-checkbox v-model="showWire" size="small">线框叠加</el-checkbox>
         <el-checkbox v-model="showAxes" size="small">O-XYZ &amp; xOy 面</el-checkbox>
       </div>
@@ -21,7 +21,7 @@
       <div class="gl-hint">
         <span>左键旋转 · 右键平移 · 滚轮缩放</span>
         <span v-if="previewData?.faces"> · 共 {{ previewData.faces }} 面</span>
-        <span v-if="previewData?.lines?.length"> · {{ previewData.lines.length }} 条分型线</span>
+        <span v-if="hasPartingLines"> · {{ previewData.lines.length }} 条分型线</span>
       </div>
     </div>
   </div>
@@ -39,6 +39,12 @@ const props = defineProps({
 
 const hostRef = ref(null)
 const isMandrel = computed(() => props.previewData?.kind === 'mandrel')
+const hasPartingLines = computed(() => (
+  !isMandrel.value
+  && props.previewData?.parting_topology !== 'three'
+  && Array.isArray(props.previewData?.lines)
+  && props.previewData.lines.length > 0
+))
 const splitWalls = ref(true)
 const showLines = ref(true)
 const showWire = ref(false)

@@ -676,7 +676,7 @@ def recover_missing_sections(shape, sections, step_mm=1.):
     return rows, failed, recovered
 
 
-def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
+def analyze_brep_tube(file_path, *, algorithm="C", sparse_step_mm=25., progress_callback=None,
                      end_treatment=None, straight_probes=None, straight_fill=None,
                      straight_end_mm=None, straight_span_mm=None,
                      skip_start_end_treatment: bool = False,
@@ -749,7 +749,7 @@ def analyze_brep_tube(file_path, *, algorithm="A", sparse_step_mm=25., progress_
     return result
 
 
-def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., progress_callback=None,
+def _analyze_brep_tube_impl(file_path, *, algorithm="C", sparse_step_mm=25., progress_callback=None,
                             end_treatment=None, pool=None, straight_probes=None, straight_fill=None,
                             straight_end_mm=None, straight_span_mm=None,
                             skip_start_end_treatment: bool = False,
@@ -768,7 +768,7 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="A", sparse_step_mm=25., pro
         shape = read_shape(file_path)
     pts = shape_points(shape)
     origin = pts.mean(axis=0)
-    axis = pca_long_axis(pts) if algorithm.upper() == "A" else np.array([1., 0., 0.])
+    axis = pca_long_axis(pts) if algorithm.upper() == "C" else np.array([1., 0., 0.])
     # Deterministic orientation; large-perimeter end is selected after measurement.
     if axis[np.argmax(abs(axis))] < 0:
         axis = -axis

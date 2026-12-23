@@ -4,7 +4,7 @@
 覆盖：
 - 配置优先级、旧 enabled 格式迁移、API 形态（gpu-status/gpu-mode/gpu-toggle）；
 - local_gpu：探测/缺 DLL 回退、几何导出格式、mock DLL 会话、故障注入、跨进程锁；
-- 算法 A/B/C 在 local_gpu 不可用时安全回退 local_ocp，绝不转云端；
+- 算法 A（型线）/ B（固定 X）/ C（中心线）在 local_gpu 不可用时安全回退 local_ocp，绝不转云端；
 - 几何导出结构（LIUYU_GEOM）与 dump_geometry_cpp.cpp 契约逐段对齐。
 """
 from __future__ import annotations
@@ -186,10 +186,10 @@ def test_local_gpu_fallback_never_crosses_to_cloud(tmp_path, isolated_state, mon
 
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: CloudPlugin())
 
-    # 算法 A：local_gpu 失败 -> local_ocp（绝不打云端）
+    # 算法 C（中心线法向）：local_gpu 失败 -> local_ocp（绝不打云端）
     p = tmp_path / "tube.stp"
     write_step(tube(14., 12., 60.), p)
-    res = tube_mod.analyze_tube(str(p), "stp", algorithm="A",
+    res = tube_mod.analyze_tube(str(p), "stp", algorithm="C",
                                 compute_backend="local_gpu",
                                 trim_large_straight=False, preprocess_canonical=False)
     assert "error" not in res
@@ -210,15 +210,16 @@ def test_local_gpu_fallback_never_crosses_to_cloud(tmp_path, isolated_state, mon
     assert "本地 GPU" in reason
     assert cloud_calls["n"] == 0
 
-    # 算法 C：弯管（elbow 夹具）local_gpu 缺 DLL -> local_ocp_profile_c
+    # 算法 A（型线法向）：弯管（elbow 夹具）local_gpu 缺 DLL -> local_ocp_profile_c
     p_c = tmp_path / "elbow.stp"
     write_step(elbow(60., 14., 12., 35.), p_c)
-    res_c = tube_mod.analyze_tube(str(p_c), "stp", algorithm="C",
+    res_a = tube_mod.analyze_tube(str(p_c), "stp", algorithm="A",
                                   compute_backend="local_gpu",
                                   trim_large_straight=False, profile_reference="shorter")
-    assert "error" not in res_c, res_c
-    assert res_c["analysis_quality"]["backend"] == "local_ocp_profile_c"
-    assert "本地 GPU" in res_c["analysis_quality"]["gpu_fallback_reason"]
+    assert "error" not in res_a, res_a
+    assert res_a["algorithm"] == "A"
+    assert res_a["analysis_quality"]["backend"] == "local_ocp_profile_c"
+    assert "本地 GPU" in res_a["analysis_quality"]["gpu_fallback_reason"]
     assert cloud_calls["n"] == 0
 
 

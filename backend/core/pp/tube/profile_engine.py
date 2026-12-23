@@ -1,4 +1,4 @@
-"""独立测量算法 C：基于 xOy 交线中较短型线的法向截面测量引擎（仅支持 STEP）。
+"""独立测量算法 A：基于 xOy 交线中较短型线的法向截面测量引擎（仅支持 STEP）。
 
 算法定义：
 1. 在规范化坐标系下，用 xOy 平面（``z = 0``，法向 ``[0, 0, 1]``）与管件实体求交，
@@ -34,7 +34,7 @@ _PROFILE_REFERENCE_MODES = ("shorter", "upper", "lower")
 
 
 def normalize_profile_reference(value: Optional[str]) -> str:
-    """规范化算法 C 基准型线选择参数（默认 ``'shorter'``）。"""
+    """规范化算法 A 基准型线选择参数（默认 ``'shorter'``）。"""
     if value is None:
         return "shorter"
     raw = str(value).strip().lower()
@@ -42,7 +42,7 @@ def normalize_profile_reference(value: Optional[str]) -> str:
         return "shorter"
     if raw in ("upper", "lower"):
         return raw
-    raise ValueError(f"无效的算法 C 基准型线：{value}（可选：shorter / upper / lower）")
+    raise ValueError(f"无效的算法 A 基准型线：{value}（可选：shorter / upper / lower）")
 
 
 def _progress(cb: Optional[Callable[[int, str], None]], pct: int, msg: str) -> None:
@@ -429,7 +429,7 @@ def analyze_profile_tube(
     profile_reference: str = "shorter",
     compute_backend: Optional[str] = None,
 ) -> dict:
-    """独立算法 C 主入口：沿 xOy 交线中选定基准型线（默认较短，可选上/下）的法向截面测得完整管件数据。"""
+    """独立算法 A 主入口：沿 xOy 交线中选定基准型线（默认较短，可选上/下）的法向截面测得完整管件数据。"""
     started = time.monotonic()
     timings: dict[str, float] = {}
     clock = {"t": started}
@@ -440,7 +440,7 @@ def analyze_profile_tube(
         clock["t"] = now
 
     ref_mode = normalize_profile_reference(profile_reference)
-    _progress(progress_callback, 3, "算法 C：提取 xOy 交线上/下型线...")
+    _progress(progress_callback, 3, "算法 A：提取 xOy 交线上/下型线...")
     shape = read_shape(file_path)
     plines = extract_xoy_profile_lines(shape, profile_reference=ref_mode)
     ref_side = plines["reference_side"]
@@ -471,8 +471,8 @@ def analyze_profile_tube(
         ref_points.append(pos)
         ref_normals.append(tang)
 
-    _progress(progress_callback, 12, f"算法 C：沿{'上' if ref_side == 'upper' else '下'}型线法向精测（{len(stations)} 站）...")
-    logger.info("[算法C] 模式=%s 基准=%s型线 (上=%.2f mm, 下=%.2f mm, 基准=%.2f mm)，站位 %d 个，并行进程 %d",
+    _progress(progress_callback, 12, f"算法 A：沿{'上' if ref_side == 'upper' else '下'}型线法向精测（{len(stations)} 站）...")
+    logger.info("[算法A] 模式=%s 基准=%s型线 (上=%.2f mm, 下=%.2f mm, 基准=%.2f mm)，站位 %d 个，并行进程 %d",
                 ref_mode, ref_side, plines["upper"]["length_mm"], plines["lower"]["length_mm"],
                 L_ref, len(stations), measurement_workers())
 
@@ -480,7 +480,7 @@ def analyze_profile_tube(
         file_path, shape, planes, stations=stations.tolist(), use_gpu=use_gpu,
         compute_backend=compute_backend,
         progress_callback=progress_callback, progress_lo=12.0, progress_hi=90.0,
-        label="算法C截面测量",
+        label="算法A截面测量",
     )
     from . import backend_state
     resolved_backend, _backend_source = backend_state.resolve_compute_backend(
@@ -532,9 +532,9 @@ def analyze_profile_tube(
         sections.append(entry)
 
     if len(sections) < 6:
-        raise ValueError(f"算法 C 有效法向截面不足（仅 {len(sections)} 站），无法完成测量")
+        raise ValueError(f"算法 A 有效法向截面不足（仅 {len(sections)} 站），无法完成测量")
 
-    _progress(progress_callback, 92, "算法 C：整理纯实测站位...")
+    _progress(progress_callback, 92, "算法 A：整理纯实测站位...")
     for s in sections:
         s["normal_deviation_deg"] = 0.0
         s["centroid_residual_mm"] = 0.0
@@ -611,12 +611,12 @@ def analyze_profile_tube(
     lower_len = float(plines["lower"]["length_mm"])
     if ref_mode == "shorter":
         ref_warning = (
-            f"算法 C：xOy 交线中{side_cn}更短（上={upper_len:.2f} mm，下={lower_len:.2f} mm），"
+            f"算法 A：xOy 交线中{side_cn}更短（上={upper_len:.2f} mm，下={lower_len:.2f} mm），"
             f"已按默认规则取较短侧（{side_cn}，{L_ref:.2f} mm）为基准按型线法向切面实测 {len(measured)} 站。"
         )
     else:
         ref_warning = (
-            f"算法 C：已按手动指定取{side_cn}（{L_ref:.2f} mm；上={upper_len:.2f} mm，下={lower_len:.2f} mm）"
+            f"算法 A：已按手动指定取{side_cn}（{L_ref:.2f} mm；上={upper_len:.2f} mm，下={lower_len:.2f} mm）"
             f"为基准按型线法向切面实测 {len(measured)} 站。"
         )
     warnings = [ref_warning]
@@ -716,9 +716,9 @@ def analyze_profile_tube(
         "longer_length_mm": round(float(plines["longer_length_mm"]), 4),
     }
 
-    _progress(progress_callback, 100, f"算法 C（{side_cn}法向截面）测量完成")
+    _progress(progress_callback, 100, f"算法 A（{side_cn}法向截面）测量完成")
     payload = {
-        "algorithm": "C",
+        "algorithm": "A",
         "source_format": "stp",
         "analysis_quality": quality,
         "profile_lines": profile_payload,

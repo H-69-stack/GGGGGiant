@@ -32,6 +32,7 @@ class StepUploadTests(unittest.TestCase):
                 options = {'start_trim_mm': 6, 'end_trim_mm': 7}
                 response = client.post('/api/pp/upload', data={
                     'file': (io.BytesIO(Path(file).read_bytes()), 'circle.step'),
+                    'algorithm': 'C',
                     'end_treatment': json.dumps(options),
                 })
                 self.assertEqual(response.status_code, 200)

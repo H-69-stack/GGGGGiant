@@ -85,46 +85,51 @@ def test_analyze_tube_gpu_dispatch_straight_skip_and_fallback(isolated_switch, m
             calls["gpu"] += 1
             if self._fail:
                 raise RuntimeError("mock cloud timeout")
-            return {"source_format": "stp", "analysis_quality": {"backend": "gpu_service", "warnings": []}}
+            return {
+                "algorithm": "A",  # 旧云端协议把中心线法向称为 A
+                "source_format": "stp",
+                "analysis_quality": {"backend": "gpu_service", "warnings": []},
+            }
 
     monkeypatch.setattr(tube_mod, "analyze_stp_tube", fake_ocp)
 
     # 1) 显式 cloud_gpu + 服务正常 -> 走云端 GPU
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=True))
-    res = tube_mod.analyze_tube("dummy.stp", "stp", compute_backend="cloud_gpu")
+    res = tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C", compute_backend="cloud_gpu")
+    assert res["algorithm"] == "C"
     assert res["analysis_quality"]["backend"] == "gpu_service"
     assert calls["gpu"] == 1 and calls["ocp"] == 0
 
     # 2) 动态关闭开关 -> 走原生 OCP
     tube_mod.set_gpu_tube_enabled(False, probe=False)
-    res_off = tube_mod.analyze_tube("dummy.stp", "stp")
+    res_off = tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C")
     assert res_off["analysis_quality"]["backend"] == "local_ocp"
     assert "gpu_fallback_reason" not in res_off["analysis_quality"]
     assert calls["ocp"] == 1
 
     # 3) 开启开关，但显式启用直线段预测量 -> 自动回退原生 OCP 并记录原因
     tube_mod.set_gpu_tube_enabled(True, probe=False)
-    res_straight = tube_mod.analyze_tube("dummy.stp", "stp", straight_probes=5, straight_fill="const")
+    res_straight = tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C", straight_probes=5, straight_fill="const")
     assert res_straight["analysis_quality"]["backend"] == "local_ocp"
     assert "直线段预测量" in res_straight["analysis_quality"]["gpu_fallback_reason"]
     assert res_straight["kwargs"]["straight_probes"] == 5
 
     # 4) GPU 服务不可达 + fallback=True -> 自动回退原生 OCP
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=False, fallback=True))
-    res_down = tube_mod.analyze_tube("dummy.stp", "stp")
+    res_down = tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C")
     assert res_down["analysis_quality"]["backend"] == "local_ocp"
     assert "不可达" in res_down["analysis_quality"]["gpu_fallback_reason"]
 
     # 5) GPU 运行报错 + fallback=True -> 自动回退原生 OCP
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=True, fail=True, fallback=True))
-    res_err = tube_mod.analyze_tube("dummy.stp", "stp")
+    res_err = tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C")
     assert res_err["analysis_quality"]["backend"] == "local_ocp"
     assert "mock cloud timeout" in res_err["analysis_quality"]["gpu_fallback_reason"]
 
     # 6) fallback=False 时直接抛错
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: FakePlugin(ok=False, fallback=False))
     with pytest.raises(RuntimeError, match="禁用回退"):
-        tube_mod.analyze_tube("dummy.stp", "stp")
+        tube_mod.analyze_tube("dummy.stp", "stp", algorithm="C")
 
 
 def test_pp_gpu_toggle_apis_manage_state(isolated_switch, monkeypatch):
@@ -261,16 +266,40 @@ def test_host_trimmed_body_sends_skip_start_to_gpu(monkeypatch):
 
         def analyze_stp(self, file_path, **kwargs):
             captured.update(kwargs)
-            return {"analysis_quality": {"backend": "gpu_service", "warnings": []}}
+            return {"algorithm": "A", "analysis_quality": {"backend": "gpu_service", "warnings": []}}
 
     monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: Plugin())
     result, reason = tube_mod._analyze_stp_with_gpu(
-        "body.stp", algorithm="A", sparse_step_mm=25., progress_callback=None,
+        "body.stp", algorithm="C", sparse_step_mm=25., progress_callback=None,
         end_treatment=None, use_gpu=True, straight_probes=None, straight_fill=None,
         straight_end_mm=None, straight_span_mm=None, skip_start_end_treatment=True,
     )
     assert result is not None and reason is None
+    assert captured["algorithm"] == "A"
+    assert result["algorithm"] == "C"
     assert captured["skip_start_end_treatment"] is True
+
+
+def test_host_gpu_adapter_rejects_non_c_without_calling_plugin(monkeypatch):
+    called = {"n": 0}
+
+    class Plugin:
+        def available(self):
+            called["n"] += 1
+            return True
+
+        def analyze_stp(self, *args, **kwargs):
+            called["n"] += 1
+            return {}
+
+    monkeypatch.setattr(tube_mod, "_import_gpu_plugin", lambda: Plugin())
+    with pytest.raises(ValueError, match="算法 C"):
+        tube_mod._analyze_stp_with_gpu(
+            "body.stp", algorithm="A", sparse_step_mm=25., progress_callback=None,
+            end_treatment=None, use_gpu=True, straight_probes=None, straight_fill=None,
+            straight_end_mm=None, straight_span_mm=None,
+        )
+    assert called["n"] == 0
 
 
 def test_plugin_capability_gate_blocks_v1_0_before_submitting_job(tmp_path, monkeypatch):
@@ -299,7 +328,7 @@ def test_plugin_capability_gate_blocks_v1_0_before_submitting_job(tmp_path, monk
     assert exc_planes.value.status == 501
     assert calls["measure"] == 0
 
-    # 普通算法 A（不跳过大径端）仍兼容旧版 v1.0.0 服务
+    # 插件旧协议 algorithm='A'（中心线法向，不跳过大径端）仍兼容旧版 v1.0.0 服务
     res_a = plugin.analyze_stp(str(stp), skip_start_end_treatment=False)
     assert res_a["sections_full"][0]["cumulative_length"] == 0.0
     assert calls["measure"] == 1

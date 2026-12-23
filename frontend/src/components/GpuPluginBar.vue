@@ -211,8 +211,8 @@ const cloudCapabilityText = computed(() => {
   const hasAlgorithmA = normalized.includes('algorithm_a')
   const hasCustomPlanes = normalized.includes('custom_planes')
   if (hasAlgorithmA && hasCustomPlanes) return 'A/B/C 就绪'
-  if (hasAlgorithmA) return 'A 就绪'
-  if (hasCustomPlanes) return 'B/C 就绪'
+  if (hasCustomPlanes) return 'A/B 就绪'
+  if (hasAlgorithmA) return 'C 就绪'
   return `能力：${caps.join(' / ')}`
 })
 

@@ -82,11 +82,55 @@ def terminal_data(solid):
             raise ValueError("四面重建需要两块可识别的平面端盖。")
         # A capped tube may preserve separate planar annular patches around the fill.
         # Use the dominant support plane and all topologically adjacent coplanar patches.
-        equation=cap_equation(max(planar,key=area))
-        coincident=[face for face in planar if np.max(np.abs(corners@(cap_equation(face)-equation)))
-                    <= max(1e-5,1e-6*transverse)]
+        support = max(planar, key=area)
+        equation = cap_equation(support)
+        coincident = [face for face in planar if np.max(np.abs(corners @ (cap_equation(face) - equation)))
+                      <= max(1e-5, 1e-6 * transverse)]
+        # Previously filled tubes can still carry spline patches along the rim.
+        # Test their whole extent normal to the cap, even for inclined end planes.
+        to_plane = gp_Trsf()
+        to_plane.SetTransformation(BRepAdaptor_Surface(support).Plane().Position())
+        for face, _, _ in group:
+            if BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane:
+                continue
+            extent = bounds(BRepBuilderAPI_Transform(face, to_plane, False).Shape())
+            if max(abs(extent[2]), abs(extent[5])) <= .001:
+                coincident.append(face)
         caps.append((equation, cap_outline(coincident), len(coincident) > 1))
     return caps
+
+
+def rim_distance(points, outline):
+    starts = outline[:-1]
+    segments = np.diff(outline, axis=0)
+    lengths_sq = np.maximum(np.sum(segments * segments, axis=1), 1e-20)
+    largest = 0.
+    for point in points:
+        delta = point - starts
+        t = np.clip(np.sum(delta * segments, axis=1) / lengths_sq, 0., 1.)
+        distances = np.linalg.norm(delta - t[:, None] * segments, axis=1)
+        largest = max(largest, float(distances.min()))
+    return largest
+
+
+def check_end_outlines(source, result, axis):
+    # Radial wall probes start inside the tube and can miss a notch at the cap.
+    motion = rotation_to_x(axis)
+    source_caps, result_caps = [
+        terminal_data(BRepBuilderAPI_Transform(shape, motion, False).Shape())
+        for shape in (source, result)
+    ]
+    errors = []
+    for index, (before, after) in enumerate(zip(source_caps, result_caps, strict=True), 1):
+        original = outer_loop(before[1], .0002)
+        rebuilt = outer_loop(after[1], .0002)
+        gap = max(rim_distance(original, rebuilt), rim_distance(rebuilt, original))
+        # Use the same relative mismatch limit as the section-to-seam check.
+        limit = .01 * min(np.ptp(original[:, 1]), np.ptp(original[:, 2]))
+        if gap > limit:
+            raise ValueError(f"第 {index} 个端口外轮廓偏差 {gap:.4f} mm，请检查管口是否有局部缺口。")
+        errors.append(gap)
+    return errors
 
 def curve_brackets(edge):
     g=BRepAdaptor_Curve(edge)

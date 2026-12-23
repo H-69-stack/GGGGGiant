@@ -16,6 +16,17 @@ export const rfmApi = {
     return api.post('/api/rfm/process', { session_id: sessionId, config })
   },
 
+  /** 预计算压扁/先压扁的压弯默认长轴、默认 K 与等效圆报警 */
+  flatteningDefaults(designId, perimeterOffsetMm, sessionId = '') {
+    const body = {}
+    if (sessionId) body.session_id = sessionId
+    else if (designId !== undefined && designId !== null && designId !== '') body.design_id = designId
+    if (perimeterOffsetMm !== undefined && perimeterOffsetMm !== null && perimeterOffsetMm !== '') {
+      body.perimeter_offset_mm = Number(perimeterOffsetMm)
+    }
+    return api.post('/api/rfm/flattening-defaults', body)
+  },
+
   /** Generate 3D model */
   generate(sessionId, extra = {}) {
     return api.post('/api/rfm/generate', { session_id: sessionId, ...extra }, { timeout: 300000 })

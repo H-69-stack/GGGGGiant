@@ -31,23 +31,23 @@ def test_step_tapered_canonical_and_algorithm_b_pos_x(tmp_path):
     src_step = tmp_path / "tapered_raw.stp"
     write_step(shape, src_step)
     orig_hash = _sha256(src_step)
-    canon_a = tmp_path / "tapered_canon_a.stp"
+    canon_c = tmp_path / "tapered_canon_c.stp"
     canon_b = tmp_path / "tapered_canon_b.stp"
 
-    res_a = tube_mod.analyze_tube(
-        str(src_step), "stp", algorithm="A", use_gpu=False,
-        canonical_output_path=str(canon_a),
+    res_c = tube_mod.analyze_tube(
+        str(src_step), "stp", algorithm="C", use_gpu=False,
+        canonical_output_path=str(canon_c),
     )
     res_b = tube_mod.analyze_tube(
         str(src_step), "stp", algorithm="B", use_gpu=False,
         canonical_output_path=str(canon_b),
     )
-    assert "error" not in res_a, res_a
+    assert "error" not in res_c, res_c
     assert "error" not in res_b, res_b
     assert _sha256(src_step) == orig_hash
-    assert canon_a.is_file() and canon_b.is_file()
+    assert canon_c.is_file() and canon_b.is_file()
 
-    for res in (res_a, res_b):
+    for res in (res_c, res_b):
         assert res["canonical_preprocessing"]["applied"] is True
         assert res["analysis_quality"]["canonical_preprocessing"]["applied"] is True
         sections = res["sections_full"]
@@ -57,9 +57,10 @@ def test_step_tapered_canonical_and_algorithm_b_pos_x(tmp_path):
         np.testing.assert_allclose(p_small, [0.0, 0.0, 0.0], atol=0.35)
         assert res_b["canonical_preprocessing"]["convention"] == "small_end_yoz_origin_inward_normal_pos_x_bend_xoy_pos_y"
 
-    assert res_b["center_line_length"] == pytest.approx(res_a["center_line_length"], abs=0.5)
+    assert res_c["algorithm"] == "C"
+    assert res_b["center_line_length"] == pytest.approx(res_c["center_line_length"], abs=0.5)
     assert res_b["wall_thickness_stats"]["median_mm"] == pytest.approx(
-        res_a["wall_thickness_stats"]["median_mm"], abs=0.05
+        res_c["wall_thickness_stats"]["median_mm"], abs=0.05
     )
 
 

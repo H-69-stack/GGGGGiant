@@ -20,7 +20,11 @@ from core.pp.profile_qa.length_correction import (
     apply_split_length_correction_to_sections,
     correction_args_from_validation,
 )
-from core.rfm.processors import get_processor, PROCESSOR_MAP
+from core.rfm.processors import (
+    PROCESSOR_MAP,
+    flattening_defaults_for_rows,
+    get_processor,
+)
 from core.rfm.quality import inspect_solid
 from core.common.solid_geometry import cut_mold, mesh_from_shape, step_bytes
 
@@ -73,7 +77,7 @@ def _part_label(sess):
 def _shaping_mode_tag(sess):
     cfg = sess.get('config') or {}
     mode = str(cfg.get('parting_mode') or 'ab').lower()
-    topo = str(cfg.get('parting_topology') or 'four').lower()
+    topo = str(cfg.get('parting_topology') or 'three').lower()
     if mode == 'none':
         return '外壁实体'
     if mode == 'cd':
@@ -86,7 +90,7 @@ def _shaping_mode_tag(sess):
         head = f'C-D{ang_str}°'
     else:
         head = '1-2'
-    tail = '四面' if topo == 'four' else '原曲面'
+    tail = '三面' if topo == 'three' else ('四面' if topo == 'four' else '原曲面')
     return f'{head}{tail}'
 
 
@@ -112,7 +116,7 @@ def _download_name(sess, kind='', preview=False):
     else:
         model = _RFM_MODEL_NAMES.get(op, '模型')
     if op == 'shaping' and not kind:
-        return f'{part}_{label}_{model}_{_shaping_mode_tag(sess)}{ext}'
+        return f'{part}_{label}_{model}{ext}'
     entity = sess.get((kind + '_' if kind else '') + 'entity') or {}
     route = entity.get('route') if isinstance(entity, dict) else None
     suffix = f'__{route}' if entity.get('applied') and route in ('c1', 'pipe') else ''
@@ -377,6 +381,7 @@ def c1_cancel(task_id):
 
 _QA_AUTO_PASS_MAX_STATIONS = 3
 _QA_AUTO_PASS_MAX_NORMAL_DEG = 5.0
+_QA_AUTO_PASS_MAX_END_REJECTED = 2
 _QA_STRICT = os.environ.get('GTAPP_QA_STRICT', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
@@ -413,15 +418,40 @@ def measurement_review_summary(results):
         residual_value = float(max_residual) if max_residual is not None else None
     except (TypeError, ValueError):
         residual_value = None
+
+    qa_passed = str((results.get('qa') or {}).get('status') or '') == 'QA_PASS'
+    endpoint_rejected_only = False
+    if rejected and len(rejected) <= _QA_AUTO_PASS_MAX_END_REJECTED and len(sections) >= 10:
+        total_stations = len(sections) + len(rejected)
+        all_end = True
+        for item in rejected:
+            if not isinstance(item, dict) or item.get('index') is None:
+                all_end = False
+                break
+            try:
+                idx = int(item['index'])
+            except (TypeError, ValueError):
+                all_end = False
+                break
+            if not (idx <= 1 or idx >= total_stations - 2):
+                all_end = False
+                break
+        endpoint_rejected_only = all_end
+
     blocked = bool(count or rejected or flagged)
-    auto_passable = bool(
-        blocked
-        and not rejected
-        and 0 < count <= _QA_AUTO_PASS_MAX_STATIONS
+    minor_review_ok = (
+        0 < count <= _QA_AUTO_PASS_MAX_STATIONS
         and normal_value is not None
         and normal_value <= _QA_AUTO_PASS_MAX_NORMAL_DEG
+    )
+    auto_passable = bool(
+        blocked
         and not wall_bad
         and (residual_value is None or residual_value <= 0.2)
+        and (
+            (not rejected and minor_review_ok)
+            or (endpoint_rejected_only and (count == 0 or minor_review_ok))
+        )
     )
     return {
         'blocked': blocked,
@@ -431,6 +461,8 @@ def measurement_review_summary(results):
         'max_centroid_residual_mm': residual_value,
         'wall_thickness_abnormal': wall_bad,
         'acknowledged': bool(quality.get('review_acknowledged')),
+        'qa_passed': qa_passed,
+        'endpoint_rejected_only': endpoint_rejected_only,
         'auto_passable': auto_passable,
         'auto_pass_max_stations': _QA_AUTO_PASS_MAX_STATIONS,
         'auto_pass_max_normal_deg': _QA_AUTO_PASS_MAX_NORMAL_DEG,
@@ -441,21 +473,39 @@ def check_measurement_quality(results, *, auto_pass=True):
     """Block clearly unreliable measurements, warn through tiny ones.
 
     A single station at 2.1° used to block the whole design with no way for the
-    operator to continue. Stations that only squeak past the 2° normal threshold
-    (<=3 stations, <=3°, no rejected/thin/centroid problems) now pass with a
-    warning; the UI can also persist an explicit operator acknowledgement.
+    operator to continue. Stations that only squeak past the 2°–5° normal
+    threshold, or <=2 endpoint stations grazed off the tube rim, now pass with
+    a warning; confirmed QA_PASS or explicit operator acknowledgement also
+    allows <=2 rejected stations through.
     """
     info = measurement_review_summary(results)
     if not info['blocked']:
         return info
-    if info['acknowledged'] and not info['rejected_count']:
-        logger.info('管件测量待复核截面已由操作员确认放行：%s 站', info['review_station_count'])
+    if info['acknowledged'] and info['rejected_count'] <= _QA_AUTO_PASS_MAX_END_REJECTED:
+        logger.info(
+            '管件测量待复核/少量剔除截面已由操作员确认放行：待复核 %s 站，剔除 %s 站',
+            info['review_station_count'],
+            info['rejected_count'],
+        )
+        return info
+    if (
+        info['qa_passed']
+        and not info['wall_thickness_abnormal']
+        and info['rejected_count'] <= _QA_AUTO_PASS_MAX_END_REJECTED
+    ):
+        logger.warning(
+            '管件形线 QA 已通过，少量异常截面按警告放行：待复核 %s 站，剔除 %s 站',
+            info['review_station_count'],
+            info['rejected_count'],
+        )
+        info['qa_passed_override'] = True
         return info
     if auto_pass and not _QA_STRICT and info['auto_passable']:
         logger.warning(
-            '管件测量存在 %s 个微小超差截面（最大法向偏差 %.3f°），按微小偏差自动放行',
+            '管件测量存在轻微异常（待复核 %s 站，最大法向偏差 %.3f°，端部剔除 %s 站），按警告自动放行',
             info['review_station_count'],
             info['max_normal_deviation_deg'] or 0.0,
+            info['rejected_count'],
         )
         info['auto_passed'] = True
         return info
@@ -492,6 +542,7 @@ def _config(config):
         'length_allowance': (0, 1000), 'resample_step_mm': (.2, 5),
         'revolve_segments': (32, 256), 'flattening_length': (.01, 100000),
         'transition_length': (0, 100000), 'flattening_allowance': (0, 50),
+        'perimeter_offset_mm': (1.0, 8.0),
         'total_length': (.01, 100000), 'num_sections': (2, 1000),
         'section_points': (32, 512), 'loft_axial_subdiv': (1, 4),
         'ellipse_x': (.01, 1000), 'ellipse_y': (.01, 1000),
@@ -513,9 +564,9 @@ def _config(config):
                 raise ValueError('分型模式仅支持 ab（1–2 最长竖直线段）、cd（C–D 斜对角）或 none（仅外壁实体）')
             result[key] = mode
         elif key == 'parting_topology':
-            topo = str(value or 'four').strip().lower()
-            if topo not in ('four', 'exact'):
-                raise ValueError('输出结构仅支持 four（四面实体）或 exact（保留原曲面）')
+            topo = str(value or 'three').strip().lower()
+            if topo not in ('three', 'four', 'exact'):
+                raise ValueError('输出结构仅支持 three（三面实体）、four（四面实体）或 exact（保留原曲面）')
             result[key] = topo
         elif key == 'press_axis':
             axis = str(value or 'y').strip().lower()
@@ -557,7 +608,41 @@ def _build_processor_from_sess(sess):
     for key, value in _config(sess.get('config', {})).items():
         if hasattr(proc, key):
             setattr(proc, key, value)
+    if sess['operation'] in ('flattening', 'bending'):
+        # QA 已确认的形线关闭二次平滑，避免破坏直管段与最终确认形状。
+        proc.smooth_perimeter = not bool(sess.get('qa_applied'))
     return proc
+
+
+def _validate_flattening_session(sess):
+    """Validate offset/axis/K for flattening and flattened-then-bent sessions.
+
+    Returns the computed defaults dict when the new canonical flow applies,
+    otherwise ``None``.  Raises ValueError for HTTP 400 on invalid geometry or
+    K outside the allowed band.
+    """
+    op = sess.get('operation')
+    if op not in ('flattening', 'bending'):
+        return None
+    cfg = sess.get('config') or {}
+    if op == 'bending' and not bool(cfg.get('flattening_executed')):
+        return None
+    proc = _build_processor_from_sess(sess)
+    if not getattr(proc, 'canonical_align', False):
+        return None
+    info = proc.flattening_defaults()
+    proc.resolve_flattening_ratio(info)
+    return info
+
+
+def _normalise_perimeter_offset(value, default=2.0):
+    raw = default if value in (None, '') else value
+    if isinstance(raw, bool):
+        raise ValueError('perimeter_offset_mm 必须是数值')
+    checked = _config({'perimeter_offset_mm': raw})
+    if 'perimeter_offset_mm' not in checked:
+        raise ValueError('perimeter_offset_mm 必须在 1.0–8.0 范围内')
+    return float(checked['perimeter_offset_mm'])
 
 
 def _is_step_file(path: str) -> bool:
@@ -644,19 +729,133 @@ def _inspect_shaping_source(sess):
         return None, str(sess.get('source_file_name') or ''), str(exc)
 
 
-def _resolve_design_perimeter_rows(design, results):
-    """汇总并覆写工艺优化后的逐站壁厚（兼容历史 pp_design.db 记录）。"""
-    base = (
-        (design or {}).get('centerline_perimeter_data')
-        or (results or {}).get('centerline_perimeter_data')
-        or (results or {}).get('wall_thickness_data')
-        or []
+def _coerce_qa_profile_arrays(profile):
+    if not isinstance(profile, dict):
+        return None
+    raw_s = profile.get('s_mm')
+    raw_p = profile.get('outer_circumference_mm')
+    if not isinstance(raw_s, (list, tuple)) or not isinstance(raw_p, (list, tuple)):
+        return None
+    try:
+        s = np.asarray(raw_s, dtype=float).ravel()
+        p = np.asarray(raw_p, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return None
+    if s.size < 2 or p.size != s.size:
+        return None
+    if not np.all(np.isfinite(s)) or not np.all(np.isfinite(p)) or np.any(p <= 0):
+        return None
+    order = np.argsort(s)
+    s, p = s[order], p[order]
+    if np.any(np.diff(s) <= 0):
+        return None
+    return s, p
+
+
+def _qa_effective_profile(qa):
+    """Return ``(s, p, source, profile)`` for a QA_PASS bundle, else Nones."""
+    if not isinstance(qa, dict) or str(qa.get('status') or '') != 'QA_PASS':
+        return None
+    choice = str(qa.get('profile_choice') or '').strip().lower()
+    source = 'manual' if choice == 'manual' else 'auto'
+    profile = None
+    try:
+        from core.pp.profile_qa.pipeline import resolve_chosen_profile
+        _chosen, resolved, _label = resolve_chosen_profile(qa)
+        profile = resolved
+    except Exception:  # noqa: BLE001 - 历史 QA 记录仅存 final/working
+        profile = qa.get('final_profile') or qa.get('working_profile')
+    if profile is None:
+        profile = qa.get('final_profile') or qa.get('working_profile')
+    arrays = _coerce_qa_profile_arrays(profile)
+    if arrays is None:
+        return None
+    return arrays[0], arrays[1], source, profile
+
+
+def _qa_source_info(results):
+    qa = (results or {}).get('qa')
+    if not isinstance(qa, dict) or str(qa.get('status') or '') != 'QA_PASS':
+        warning = '当前记录尚未完成形线 QA 确认，已降级使用实测数据'
+        return None, {'applied': False, 'source': 'raw_fallback', 'warning': warning}
+    resolved = _qa_effective_profile(qa)
+    if resolved is None:
+        warning = '当前记录缺少 QA 最终确认形线，已降级使用实测数据'
+        return None, {'applied': False, 'source': 'raw_fallback', 'warning': warning}
+    s, p, source, profile = resolved
+    return (s, p), {'applied': True, 'source': source, 'warning': ''}
+
+
+def _rows_synchronized_with_profile(rows, s_profile, p_profile):
+    if len(rows) != len(s_profile):
+        return False
+    try:
+        s_rows = np.asarray([float(r['中心线长度(mm)']) for r in rows], dtype=float)
+        p_rows = np.asarray([float(r['外径周长(mm)']) for r in rows], dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not np.all(np.isfinite(s_rows)) or not np.all(np.isfinite(p_rows)):
+        return False
+    return (
+        np.allclose(s_rows, s_profile, rtol=1e-5, atol=1e-3)
+        and np.allclose(p_rows, p_profile, rtol=1e-5, atol=1e-3)
     )
-    rows = [dict(r) for r in base if isinstance(r, dict)]
+
+
+def _rows_from_qa_profile(s_profile, p_profile, base_rows):
+    """Build process rows from the authoritative QA profile, preserving metadata."""
+    base = [dict(r) for r in (base_rows or []) if isinstance(r, dict)]
+    exact = {}
+    base_s = []
+    for row in base:
+        try:
+            s_val = float(row.get('中心线长度(mm)'))
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(s_val):
+            continue
+        base_s.append((s_val, row))
+        exact.setdefault(round(s_val, 4), row)
+    base_s.sort(key=lambda item: item[0])
+    s_base = np.asarray([item[0] for item in base_s], dtype=float)
+
+    def interpolate(field):
+        values = []
+        for _sv, row in base_s:
+            try:
+                value = float(row.get(field))
+            except (TypeError, ValueError):
+                return None
+            if not np.isfinite(value):
+                return None
+            values.append(value)
+        if len(values) < 2:
+            return None
+        return np.interp(s_profile, s_base, np.asarray(values, dtype=float))
+
+    wall_interp = interpolate('壁厚(mm)')
+    x_interp = interpolate('x_length')
+    y_interp = interpolate('y_length')
+    rows = []
+    for index, (s_val, p_val) in enumerate(zip(s_profile, p_profile)):
+        row = dict(exact.get(round(float(s_val), 4), {}))
+        row['中心线长度(mm)'] = float(s_val)
+        row['外径周长(mm)'] = float(p_val)
+        if wall_interp is not None:
+            row['壁厚(mm)'] = float(wall_interp[index])
+        if x_interp is not None:
+            row['x_length'] = float(x_interp[index])
+        if y_interp is not None:
+            row['y_length'] = float(y_interp[index])
+        rows.append(row)
+    return rows
+
+
+def _apply_design_wall_modifications(rows, design):
+    """Overlay process-optimization confirmed per-station wall thickness."""
     mod_rows = ((design or {}).get('params') or {}).get('壁厚数据') or []
     if not rows or not isinstance(mod_rows, list) or not mod_rows:
-        return rows
-
+        return rows, False
     mod_map = {}
     for item in mod_rows:
         if not isinstance(item, dict):
@@ -671,17 +870,118 @@ def _resolve_design_perimeter_rows(design, results):
             continue
         if np.isfinite(t_val) and t_val > 0:
             mod_map[s_val] = round(t_val, 3)
+    if not mod_map:
+        return rows, False
+    for row in rows:
+        try:
+            s_val = round(float(row.get('中心线长度(mm)', 0) or 0), 2)
+        except (TypeError, ValueError):
+            continue
+        if s_val in mod_map:
+            if '原始壁厚(mm)' not in row and row.get('壁厚(mm)') is not None:
+                row['原始壁厚(mm)'] = row.get('壁厚(mm)')
+            row['壁厚(mm)'] = mod_map[s_val]
+    return rows, True
 
-    if mod_map:
-        for row in rows:
-            try:
-                s_val = round(float(row.get('中心线长度(mm)', 0) or 0), 2)
-            except (TypeError, ValueError):
-                continue
-            if s_val in mod_map:
-                if '原始壁厚(mm)' not in row and row.get('壁厚(mm)') is not None:
-                    row['原始壁厚(mm)'] = row.get('壁厚(mm)')
-                row['壁厚(mm)'] = mod_map[s_val]
+
+def _apply_qa_segment_wall_thickness(rows, qa):
+    """Fallback wall thickness from QA confirmed T/TL/TLM segments.
+
+    Stations use the QA s coordinate (large end -> small end).  Equal-thickness
+    plateaus take Ti; transition segments TLMi interpolate linearly from Ti to
+    T(i+1).
+    """
+    if not rows or not isinstance(qa, dict):
+        return rows
+    parsed = (qa.get('wall_thickness') or {}).get('parsed') or {}
+    if not isinstance(parsed, dict) or not parsed:
+        return rows
+
+    def positive(key):
+        raw = parsed.get(key)
+        if raw in (None, ''):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if np.isfinite(value) and value > 0 else None
+
+    points = []
+
+    def add_point(x_val, y_val):
+        if points and abs(points[-1][0] - x_val) <= 1e-9:
+            points[-1] = (float(x_val), float(y_val))
+        else:
+            points.append((float(x_val), float(y_val)))
+
+    cursor = 0.0
+    last_t = None
+    for i in range(1, 5):
+        t_i = positive(f'T{i}')
+        tl_i = positive(f'TL{i}')
+        if t_i is not None and tl_i is not None:
+            add_point(cursor, t_i)
+            cursor += tl_i
+            add_point(cursor, t_i)
+            last_t = t_i
+        if i < 4:
+            tlm_i = positive(f'TLM{i}')
+            if tlm_i is not None:
+                t_next = positive(f'T{i + 1}')
+                t_start = last_t if last_t is not None else t_next
+                t_end = t_next if t_next is not None else t_start
+                if t_start is not None and t_end is not None:
+                    add_point(cursor, t_start)
+                    cursor += tlm_i
+                    add_point(cursor, t_end)
+                    last_t = t_end
+    if len(points) < 2:
+        return rows
+    xs = np.asarray([item[0] for item in points], dtype=float)
+    ys = np.asarray([item[1] for item in points], dtype=float)
+    out = []
+    for row in rows:
+        item = dict(row)
+        try:
+            s_val = float(item.get('中心线长度(mm)'))
+        except (TypeError, ValueError):
+            out.append(item)
+            continue
+        if np.isfinite(s_val):
+            item['壁厚(mm)'] = float(np.interp(s_val, xs, ys))
+        out.append(item)
+    return out
+
+
+def _resolve_design_perimeter_rows(design, results, *, return_info=False):
+    """装配压扁/压弯逐站数据：QA 最终形线 > 工艺设计覆盖 > 实测兜底。
+
+    Returns the row list by default (backwards-compatible).  With
+    ``return_info=True`` also returns ``qa_source_info`` for the session/API.
+    """
+    design_rows = (design or {}).get('centerline_perimeter_data') or []
+    results_rows = (
+        (results or {}).get('centerline_perimeter_data')
+        or (results or {}).get('wall_thickness_data')
+        or []
+    )
+    qa_arrays, qa_info = _qa_source_info(results)
+    base_rows = design_rows or results_rows
+    rows = [dict(r) for r in base_rows if isinstance(r, dict)]
+    if qa_info.get('applied') and qa_arrays is not None:
+        s_profile, p_profile = qa_arrays
+        if design_rows and _rows_synchronized_with_profile(design_rows, s_profile, p_profile):
+            rows = [dict(r) for r in design_rows if isinstance(r, dict)]
+        elif results_rows and _rows_synchronized_with_profile(results_rows, s_profile, p_profile):
+            rows = [dict(r) for r in results_rows if isinstance(r, dict)]
+        else:
+            rows = _rows_from_qa_profile(s_profile, p_profile, base_rows)
+    rows, mod_applied = _apply_design_wall_modifications(rows, design)
+    if qa_info.get('applied') and not mod_applied:
+        rows = _apply_qa_segment_wall_thickness(rows, (results or {}).get('qa'))
+    if return_info:
+        return rows, qa_info
     return rows
 
 
@@ -708,7 +1008,9 @@ def _init(results, operation, design=None, source=None):
     except ValueError:
         source_part = ''
     sections = _sections_for_rfm(results)
-    rows = _resolve_design_perimeter_rows(design, results)
+    rows, qa_source_info = _resolve_design_perimeter_rows(design, results, return_info=True)
+    qa_applied = bool(qa_source_info.get('applied'))
+    qa_warning = str(qa_source_info.get('warning') or '')
     if operation != 'shaping':
         if len(rows) < 2:
             raise ValueError('缺少工艺周长数据')
@@ -722,7 +1024,7 @@ def _init(results, operation, design=None, source=None):
         length = float(rows[-1]['中心线长度(mm)']) if rows else 0.0
     if operation == 'shaping':
         config['parting_mode'] = 'ab'
-        config['parting_topology'] = 'four'
+        config['parting_topology'] = 'three'
         config['parting_angle'] = 45.0
     if operation == 'belling':
         config['belling_length'] = min(float(params.get('L1') or 200), length)
@@ -730,12 +1032,21 @@ def _init(results, operation, design=None, source=None):
         config['wall_thickness_source'] = 'data' if _rows_have_valid_wall(rows) else 'constant'
         config['match_cavity_length'] = False
         config['exclude_large_end_straight'] = True
+    flattening_defaults = None
     if operation in ('flattening', 'bending'):
         config['flattening_length'] = min(float(params.get('L1') or 200), length)
         config['transition_length'] = min(150., max(0., length-config['flattening_length']))
         config['total_length'] = length
-        config['flattening_ratio'] = 1.0
-        config['press_axis'] = 'y'
+        config['flattening_allowance'] = 0.0
+        config['perimeter_offset_mm'] = 2.0
+        flattening_defaults = flattening_defaults_for_rows(
+            sections, rows, 2.0, smooth_perimeter=not qa_applied)
+        config['flattening_ratio'] = (
+            float(flattening_defaults['default_k'])
+            if flattening_defaults.get('valid') and flattening_defaults.get('default_k') is not None
+            else 1.0
+        )
+        config['press_axis'] = flattening_defaults.get('press_axis') or 'y'
         config['canonical_align'] = True
     if operation == 'bending':
         config['bend_percent'] = 100
@@ -749,6 +1060,8 @@ def _init(results, operation, design=None, source=None):
             'source_file_path': src_file_path,
             'source_file_name': src_file_name,
             'sections_full': sections, 'perimeter_data': rows,
+            'qa_source_info': qa_source_info, 'qa_applied': qa_applied, 'qa_warning': qa_warning,
+            'flattening_defaults': flattening_defaults,
             'end_straight_segments': results.get('end_straight_segments'),
             'analysis_quality': results.get('analysis_quality', {}),
             'source_part': source_part,
@@ -774,7 +1087,9 @@ def _init(results, operation, design=None, source=None):
                    source_step_error=shaping_step_error,
                    pp_method=sess['pp_method'], vehicle_spec=sess['vehicle_spec'], tube_number=sess['tube_number'],
                    centerline_length=length, num_sections=len(sections), wall_thickness_data_rows=len(rows),
-                   config=config, analysis_quality=sess['analysis_quality'])
+                   config=config, analysis_quality=sess['analysis_quality'],
+                   qa_applied=qa_applied, qa_warning=qa_warning, qa_source_info=qa_source_info,
+                   flattening_defaults=flattening_defaults)
 
 
 @rfm_bp.route('/init-from-design', methods=['POST'])
@@ -854,9 +1169,64 @@ def process():
     sess = _require(sid)
     config = _config(data.get('config', {}))
     sess['config'] = {**sess.get('config', {}), **config}
+    info = _validate_flattening_session(sess)
+    if info is not None:
+        sess['flattening_defaults'] = info
     _clear_outputs(sess)
     _save_sess(sid, sess)
-    return jsonify(success=True, message='配置已保存，原生成结果已失效')
+    return jsonify(
+        success=True, message='配置已保存，原生成结果已失效',
+        qa_applied=bool(sess.get('qa_applied')),
+        qa_warning=str(sess.get('qa_warning') or ''),
+        qa_source_info=sess.get('qa_source_info') or {},
+        flattening_defaults=sess.get('flattening_defaults'),
+    )
+
+
+@rfm_bp.route('/flattening-defaults', methods=['POST'])
+def flattening_defaults():
+    """压扁/先压扁的压弯：实时预计算长轴锁定、等效圆报警与默认 K。"""
+    data = _body()
+    sid = data.get('session_id')
+    design_id = data.get('design_id')
+    qa_applied = True
+    qa_warning = ''
+    qa_source_info = {}
+    if sid:
+        sess = _require(str(sid))
+        default_offset = float((sess.get('config') or {}).get('perimeter_offset_mm', 2.0))
+        offset = _normalise_perimeter_offset(data.get('perimeter_offset_mm'), default_offset)
+        proc = _build_processor_from_sess(sess)
+        info = proc.flattening_defaults(offset)
+        qa_source_info = sess.get('qa_source_info') or {}
+        qa_applied = bool(sess.get('qa_applied', qa_source_info.get('applied')))
+        qa_warning = str(sess.get('qa_warning') or qa_source_info.get('warning') or '')
+    elif design_id not in (None, ''):
+        design = get_pp_design(int(design_id or 0), PP_DESIGN_DB)
+        if not design:
+            raise ValueError('工艺设计不存在')
+        tube = get_full_analysis(int(design.get('source_tube_id') or 0), PP_TUBE_DB)
+        if not tube:
+            raise ValueError('工艺设计缺少关联管件，请重新保存工艺设计')
+        results = tube.get('results') or {}
+        rows, qa_source_info = _resolve_design_perimeter_rows(design, results, return_info=True)
+        if len(rows) < 2:
+            raise ValueError('缺少工艺周长数据')
+        qa_applied = bool(qa_source_info.get('applied'))
+        qa_warning = str(qa_source_info.get('warning') or '')
+        offset = _normalise_perimeter_offset(data.get('perimeter_offset_mm'), 2.0)
+        sections = _sections_for_rfm(results)
+        info = flattening_defaults_for_rows(
+            sections, rows, offset, smooth_perimeter=not qa_applied)
+    else:
+        raise ValueError('必须提供 design_id 或 session_id')
+    return jsonify(
+        success=True,
+        **info,
+        qa_applied=qa_applied,
+        qa_warning=qa_warning,
+        qa_source_info=qa_source_info,
+    )
 
 
 def _v1_121_shape(sess, log):
@@ -1006,7 +1376,7 @@ def shaping_upload_step():
         _save_sess(sid, sess)
     else:
         sid = 'rfm_' + uuid.uuid4().hex
-        config = {'parting_mode': 'ab', 'parting_topology': 'four', 'parting_angle': 45.0}
+        config = {'parting_mode': 'ab', 'parting_topology': 'three', 'parting_angle': 45.0}
         sess = {
             'operation': 'shaping',
             'config': config,
@@ -1038,7 +1408,7 @@ def shaping_upload_step():
         session_id=sid,
         source_step_available=True,
         source_step_name=orig_name,
-        config=sess.get('config') or {'parting_mode': 'ab', 'parting_topology': 'four', 'parting_angle': 45.0},
+        config=sess.get('config') or {'parting_mode': 'ab', 'parting_topology': 'three', 'parting_angle': 45.0},
     )
 
 
@@ -1083,7 +1453,7 @@ def _generate_shaping_outer_envelope(sess, sid, data):
 
     cfg = sess.get('config') or {}
     parting_mode = str(cfg.get('parting_mode') or 'ab').strip().lower()
-    parting_topology = str(cfg.get('parting_topology') or 'four').strip().lower()
+    parting_topology = str(cfg.get('parting_topology') or 'three').strip().lower()
     parting_angle = float(cfg.get('parting_angle') if cfg.get('parting_angle') is not None else 45.0)
     step_path = _resolve_shaping_step(sess)
 
@@ -1142,10 +1512,13 @@ def _generate_shaping_outer_envelope(sess, sid, data):
             'cd': f'C–D 斜对角 ({parting_angle:g}°)',
             'none': '仅外壁实体',
         }
-        topo_labels = {'four': '四面实体', 'exact': '保留原曲面'}
-        dir_label = mode_labels.get(parting_mode, parting_mode)
-        if parting_mode != 'none':
-            dir_label += f' · {topo_labels.get(parting_topology, parting_topology)}'
+        topo_labels = {'three': '三面连续实体（无分型线）', 'four': '四面实体', 'exact': '保留原曲面'}
+        if parting_topology == 'three' and parting_mode == 'ab':
+            dir_label = '三面连续外径型腔（无分型线）'
+        else:
+            dir_label = mode_labels.get(parting_mode, parting_mode)
+            if parting_mode != 'none':
+                dir_label += f' · {topo_labels.get(parting_topology, parting_topology)}'
         entity_info = {
             'applied': True,
             'route': 'outer_envelope',
@@ -1290,6 +1663,9 @@ def _generate(kind):
         if kind in ('cavity', 'mandrel'):
             raise ValueError('此工序不支持所选模型')
         return _generate_shaping_outer_envelope(sess, sid, data)
+    validated = _validate_flattening_session(sess)
+    if validated is not None:
+        sess['flattening_defaults'] = validated
     proc = _build_processor_from_sess(sess)
     if kind in ('cavity', 'mandrel') and op != 'belling':
         raise ValueError('此工序不支持所选模型')
@@ -1323,8 +1699,8 @@ def _generate(kind):
         shape, mold_info = cut_mold(shape, sess['config'])
         mesh = mesh_from_shape(shape)
 
-    # 实体化：原生双弧光滑 4 面实体（压扁/压弯标准坐标系预处理）直接复用原 4 面实体，
-    # 完整保留 xOy 两侧镜像分型线，不再走 FreeCAD pipe 重蒙皮；其余工序照常走流水线。
+    # 实体化：原生光滑 3 面连续实体（扩口/压扁/压弯标准坐标系预处理）直接复用原 3 面实体，
+    # 不含分型线，不再走 FreeCAD pipe 重蒙皮；其余工序照常走流水线。
     entity_info = None
     if mold_info is None:
         if op == 'belling':
@@ -1345,14 +1721,14 @@ def _generate(kind):
                     'valid': rec.valid,
                     'volume_before': rec.volume_mm3,
                     'volume_after': rec.volume_mm3,
-                    'direction': 'X轴标准系·原生4面双半回转(xOy镜像±Z)' if is_cavity else 'X轴标准系·3面精确回转体',
+                    'direction': 'X轴标准系·3面光滑回转体（无分型线）' if is_cavity else 'X轴标准系·3面精确回转体',
                     'sections_used': len(prof.get('stations_mm') or []),
                     'sections_total': len(sess.get('sections_full') or sess['perimeter_data']),
                     'problems': [],
                 }
             except Exception as exc:  # noqa: BLE001 - 体检异常不阻断出图
                 entity_info = {'applied': False, 'error': str(exc)}
-        elif getattr(proc, 'native_four_face', False):
+        elif getattr(proc, 'native_three_face', False) or getattr(proc, 'native_four_face', False):
             try:
                 from core.entity import checks as entity_checks
                 rec = entity_checks.inspect_shape(shape)
@@ -1369,7 +1745,7 @@ def _generate(kind):
                     'valid': rec.valid,
                     'volume_before': rec.volume_mm3,
                     'volume_after': rec.volume_mm3,
-                    'direction': 'xOy两侧镜像(±Z)',
+                    'direction': '标准坐标系·3面连续实体（无分型线）' if getattr(proc, 'native_three_face', False) else 'xOy两侧镜像(±Z)',
                     'sections_used': int(len(stations_arr)) if stations_arr is not None else 0,
                     'sections_total': len(sess.get('sections_full') or sess['perimeter_data']),
                     'problems': [],
@@ -1415,7 +1791,7 @@ def _generate(kind):
                     entity_info = {'applied': False, 'error': str(exc)}
                     logger.warning('实体化失败，保留原模型：%s', exc)
     else:
-        entity_info = {'applied': False, 'reason': '反切模具不转 4 面实体'}
+        entity_info = {'applied': False, 'reason': '反切模具不转 3 面实体'}
 
     step = step_bytes(shape)
     stl = mesh.export(file_type='stl')
@@ -1441,6 +1817,29 @@ def _generate(kind):
         paths[fmt+'_path'] = path
     if isinstance(entity_info, dict):
         entity_info = dict(entity_info, download_name=_download_name(sess, kind))
+    section_summary = {
+        'source': '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
+        'stations': len(sess.get('sections_full') or sess['perimeter_data']),
+        'bend_percent': int(getattr(proc, 'bend_percent', 100)) if op == 'bending' else None,
+        'flattening_ratio': (
+            float(getattr(proc, 'resolved_flattening_ratio', proc.flattening_ratio))
+            if (
+                (op == 'flattening' or (op == 'bending' and getattr(proc, 'flattening_executed', False)))
+                and getattr(proc, 'resolved_flattening_ratio', proc.flattening_ratio) is not None
+            ) else None
+        ),
+        'press_axis': getattr(proc, 'press_axis', None) if op in ('flattening', 'bending') else None,
+        'perimeter_offset_mm': (
+            float(getattr(proc, 'applied_perimeter_offset_mm', 0.0))
+            if op == 'flattening' or (op == 'bending' and getattr(proc, 'flattening_executed', False))
+            else 0.0
+        ) if op in ('flattening', 'bending') else None,
+        'major_axis': getattr(proc, 'major_axis', None) if op in ('flattening', 'bending') else None,
+        'fixed_major_axis_mm': getattr(proc, 'fixed_major_axis_mm', None) if op in ('flattening', 'bending') else None,
+        'default_k': getattr(proc, 'default_k', None) if op in ('flattening', 'bending') else None,
+        'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
+        'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
+    }
     return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),
                    mold_info=mold_info, entity=entity_info,
                    download_name=_download_name(sess, kind),
@@ -1448,18 +1847,12 @@ def _generate(kind):
                    model_kind='mold' if mold_info else ('mandrel' if op == 'belling' and not kind else (kind or op)),
                    quality=quality,
                    belling_profile=(getattr(proc, 'mandrel_profile', None) or getattr(proc, 'cavity_profile', None)) if op == 'belling' else None,
-                   section_summary={
-                       'source': '原始外轮廓' if op == 'shaping' else '前序工艺周长/轴长',
-                       'stations': len(sess.get('sections_full') or sess['perimeter_data']),
-                       'bend_percent': int(getattr(proc, 'bend_percent', 100)) if op == 'bending' else None,
-                       'flattening_ratio': float(proc.flattening_ratio) if (
-                           (op == 'flattening' or (op == 'bending' and getattr(proc, 'flattening_executed', False)))
-                           and getattr(proc, 'flattening_ratio', None) is not None
-                       ) else None,
-                       'press_axis': getattr(proc, 'press_axis', None) if op in ('flattening', 'bending') else None,
-                       'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
-                       'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
-                   }, **paths)
+                   section_summary=section_summary,
+                   qa_applied=bool(sess.get('qa_applied')),
+                   qa_warning=str(sess.get('qa_warning') or ''),
+                   qa_source_info=sess.get('qa_source_info') or {},
+                   flattening_defaults=validated or sess.get('flattening_defaults'),
+                   **paths)
 
 
 @rfm_bp.route('/generate', methods=['POST'])

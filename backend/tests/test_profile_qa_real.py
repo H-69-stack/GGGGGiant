@@ -195,7 +195,7 @@ def real_stp_bundle():
     else:
         t0 = time.perf_counter()
         result = analyze_tube(
-            _STP_FIXTURE, file_type="stp", algorithm="A", sparse_step_mm=25.0
+            _STP_FIXTURE, file_type="stp", algorithm="C", sparse_step_mm=25.0
         )
         elapsed = time.perf_counter() - t0
     if "error" in result:

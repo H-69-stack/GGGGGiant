@@ -1,4 +1,4 @@
-"""端直管段智能识别分离测量 + 独立算法 C（较短型线法向截面）综合测试。"""
+"""端直管段智能识别分离测量 + 算法 A（型线法向）/ C（中心线法向）综合测试。"""
 import io
 import json
 import math
@@ -23,21 +23,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GNT_DIR = REPO_ROOT / "gnt管件"
 
 
-def test_algorithm_c_synthetic_elbow_analytic(tmp_path):
-    """合成标准弯管 elbow(R=120, r_o=11, r_i=9.5, angle=45°)：验证算法 C 解析精度。"""
+def test_default_algorithm_a_profile_synthetic_elbow_analytic(tmp_path):
+    """默认算法 A 为型线法向：验证合成弯管的解析精度与纯实测语义。"""
     shape = transformed(elbow(120.0, 11.0, 9.5, 45.0), angle=37, translation=(45, -80, 30))
-    stp = tmp_path / "elbow_c.stp"
+    stp = tmp_path / "elbow_a.stp"
     write_step(shape, stp)
 
     res = tube_mod.analyze_tube(
         str(stp),
         "stp",
-        algorithm="C",
         use_gpu=False,
         trim_large_straight=True,
     )
     assert "error" not in res, res
-    assert res["algorithm"] == "C"
+    assert res["algorithm"] == "A"
     assert res["analysis_quality"]["engine"] == "profile_normal_brep_v1"
 
     pl = res["profile_lines"]
@@ -54,8 +53,8 @@ def test_algorithm_c_synthetic_elbow_analytic(tmp_path):
     assert res["end_straight_segments"]["large_end"]["detected"] is False
 
 
-def test_alg_c_profile_reference_default_upper_and_lower(tmp_path):
-    """算法 C 默认较短型线，且支持自由切换上型线 (+Y) 与下型线 (-Y) 作为基准。"""
+def test_alg_a_profile_reference_default_upper_and_lower(tmp_path):
+    """算法 A 默认较短型线，且支持自由切换上型线 (+Y) 与下型线 (-Y) 作为基准。"""
     shape = transformed(elbow(120.0, 11.0, 9.5, 45.0), angle=25, translation=(-15, 20, 10))
     stp = tmp_path / "elbow_ref.stp"
     write_step(shape, stp)
@@ -63,16 +62,16 @@ def test_alg_c_profile_reference_default_upper_and_lower(tmp_path):
     expected_outer_arc = (120.0 + 11.0) * math.radians(45.0)
     expected_inner_arc = (120.0 - 11.0) * math.radians(45.0)
 
-    res_default = tube_mod.analyze_tube(str(stp), "stp", algorithm="C", use_gpu=False)
+    res_default = tube_mod.analyze_tube(str(stp), "stp", algorithm="A", use_gpu=False)
     res_upper = tube_mod.analyze_tube(
-        str(stp), "stp", algorithm="C", use_gpu=False, profile_reference="upper"
+        str(stp), "stp", algorithm="A", use_gpu=False, profile_reference="upper"
     )
     res_lower = tube_mod.analyze_tube(
-        str(stp), "stp", algorithm="C", use_gpu=False, profile_reference="lower"
+        str(stp), "stp", algorithm="A", use_gpu=False, profile_reference="lower"
     )
     for res in (res_default, res_upper, res_lower):
         assert "error" not in res, res
-        assert res["algorithm"] == "C"
+        assert res["algorithm"] == "A"
         assert res["analysis_quality"]["extrapolated_station_count"] == 0
         assert all(s["measurement_status"] != "extrapolated" for s in res["sections_full"])
 
@@ -102,23 +101,23 @@ def test_alg_c_profile_reference_default_upper_and_lower(tmp_path):
     assert longer_res["center_line_length"] > shorter_res["center_line_length"] + 10.0
 
 
-def test_alg_c_invalid_profile_reference_rejected(tmp_path):
+def test_alg_a_invalid_profile_reference_rejected(tmp_path):
     from core.pp.tube.profile_engine import normalize_profile_reference
 
-    with pytest.raises(ValueError, match="无效的算法 C 基准型线"):
+    with pytest.raises(ValueError, match="无效的算法 A 基准型线"):
         normalize_profile_reference("middle")
 
     stp = tmp_path / "elbow_bad_ref.stp"
     write_step(elbow(120.0, 11.0, 9.5, 45.0), stp)
     res = tube_mod.analyze_tube(
-        str(stp), "stp", algorithm="C", use_gpu=False, profile_reference="middle"
+        str(stp), "stp", algorithm="A", use_gpu=False, profile_reference="middle"
     )
     assert "error" in res
     assert "基准型线" in res["error"]
 
 
-def test_stl_rejects_algorithm_c_explicitly(tmp_path):
-    """算法 C 仅支持 STEP，STL 调用时必须返回明确错误。"""
+def test_stl_rejects_algorithm_a_explicitly(tmp_path):
+    """算法 A 仅支持 STEP，STL 显式或默认调用算法 A 时必须返回明确错误。"""
     from core.pp.tube.stp_engine import _tessellate_to_stl_via_ocp
 
     stp = tmp_path / "e.stp"
@@ -126,15 +125,36 @@ def test_stl_rejects_algorithm_c_explicitly(tmp_path):
     write_step(elbow(120.0, 11.0, 9.5, 45.0), stp)
     assert _tessellate_to_stl_via_ocp(str(stp), str(stl), tolerance=0.2)
 
-    res = tube_mod.analyze_tube(str(stl), "stl", algorithm="C")
+    res = tube_mod.analyze_tube(str(stl), "stl", algorithm="A")
     assert "error" in res
     assert "STEP" in res["error"]
+    assert "算法 A" in res["error"]
+
+    res_default = tube_mod.analyze_tube(str(stl), "stl")
+    assert "error" in res_default
+    assert "算法 A" in res_default["error"]
+
+
+def test_stl_algorithm_c_centerline_works(tmp_path):
+    """新算法 C 为中心线法向，STL 使用算法 C 可正常完成测量。"""
+    from core.pp.tube.stp_engine import _tessellate_to_stl_via_ocp
+
+    stp = tmp_path / "straight.stp"
+    stl = tmp_path / "straight.stl"
+    write_step(elbow(120.0, 11.0, 9.5, 30.0), stp)
+    assert _tessellate_to_stl_via_ocp(str(stp), str(stl), tolerance=0.2)
+
+    res = tube_mod.analyze_tube(str(stl), "stl", algorithm="C")
+    assert "error" not in res, res
+    assert res["algorithm"] == "C"
+    assert "profile_lines" not in res
+    assert len(res["sections_full"]) >= 6
 
 
 @pytest.mark.skipif(not (GNT_DIR / "H0A3Z2-DT.stp").is_file(), reason="缺少真实样件 H0A3Z2-DT.stp")
 @pytest.mark.parametrize("algorithm", ["A", "C"])
 def test_real_h0a3z2_straight_trim_and_algorithms(tmp_path, monkeypatch, algorithm):
-    """真实样件 H0A3Z2-DT：A/C 保留直管段切分；B 另由纯 X 适用性测试覆盖。"""
+    """真实样件 H0A3Z2-DT：新 A（型线法向）纯实测，新 C（中心线法向）保留端部外推；两者均支持直管段切分。"""
     monkeypatch.setenv("GTAPP_STATION_MM", "10")
     src = GNT_DIR / "H0A3Z2-DT.stp"
     res = tube_mod.analyze_tube(
@@ -165,9 +185,10 @@ def test_real_h0a3z2_straight_trim_and_algorithms(tmp_path, monkeypatch, algorit
     assert straight_rows[-1]["cumulative_length"] == pytest.approx(L_s, abs=1e-6)
     # 主体起点接续在 L_s 之后，且大径端无 extrapolated 站
     assert sections[0]["measurement_status"] == "measured"
-    if algorithm == "A":
+    if algorithm == "C":
         assert res["analysis_quality"]["end_treatment"]["ends"][0].get("skipped_by_straight_segment") is True
     else:
+        assert res["analysis_quality"]["engine"] == "profile_normal_brep_v1"
         assert res["analysis_quality"]["extrapolated_station_count"] == 0
         assert all(s["measurement_status"] != "extrapolated" for s in sections)
     assert np.all(np.diff([s["cumulative_length"] for s in sections]) > 0)
@@ -176,7 +197,7 @@ def test_real_h0a3z2_straight_trim_and_algorithms(tmp_path, monkeypatch, algorit
 @pytest.mark.skipif(not (GNT_DIR / "24TK_2052-2.stp").is_file(), reason="缺少真实样件 24TK_2052-2.stp")
 @pytest.mark.parametrize("algorithm", ["A", "C"])
 def test_real_2052_oblique_straight_trim_and_algorithms(tmp_path, monkeypatch, algorithm):
-    """真实样件 24TK_2052-2：A/C 保留斜向直管段实测与提示。"""
+    """真实样件 24TK_2052-2：新 A/C 均保留斜向直管段实测与提示。"""
     monkeypatch.setenv("GTAPP_STATION_MM", "10")
     src = GNT_DIR / "24TK_2052-2.stp"
     res = tube_mod.analyze_tube(
@@ -205,9 +226,10 @@ def test_real_2052_oblique_straight_trim_and_algorithms(tmp_path, monkeypatch, a
     sections = res["sections_full"]
     assert sections[0].get("end_straight_segment") is True
     assert sections[0]["measurement_status"] == "measured"
-    if algorithm == "A":
+    if algorithm == "C":
         assert res["analysis_quality"]["end_treatment"]["ends"][0].get("skipped_by_straight_segment") is True
     else:
+        assert res["analysis_quality"]["engine"] == "profile_normal_brep_v1"
         assert res["analysis_quality"]["extrapolated_station_count"] == 0
         assert all(s["measurement_status"] != "extrapolated" for s in sections)
     assert np.all(np.diff([s["cumulative_length"] for s in sections]) > 0)
@@ -215,19 +237,19 @@ def test_real_2052_oblique_straight_trim_and_algorithms(tmp_path, monkeypatch, a
 
 
 @pytest.mark.skipif(not (GNT_DIR / "24TK_1324-1.stp").is_file(), reason="缺少真实样件 24TK_1324-1.stp")
-def test_real_1324_no_straight_skip_and_algorithm_c(tmp_path, monkeypatch):
-    """真实样件 24TK_1324-1：无大径端直管段自动跳过，算法 C 提取上/下型线正常完成测量。"""
+def test_real_1324_no_straight_skip_and_algorithm_a(tmp_path, monkeypatch):
+    """真实样件 24TK_1324-1：无大径端直管段自动跳过，算法 A 提取上/下型线正常完成测量。"""
     monkeypatch.setenv("GTAPP_STATION_MM", "10")
     src = GNT_DIR / "24TK_1324-1.stp"
     res = tube_mod.analyze_tube(
         str(src),
         "stp",
-        algorithm="C",
+        algorithm="A",
         use_gpu=False,
         trim_large_straight=True,
     )
     assert "error" not in res, res
-    assert res["algorithm"] == "C"
+    assert res["algorithm"] == "A"
     assert res["end_straight_segments"]["large_end"]["detected"] is False
     assert res["end_straight_segments"]["large_end"]["trimmed"] is False
     pl = res["profile_lines"]
@@ -248,11 +270,11 @@ def test_trim_large_straight_disabled_keeps_full_tube(tmp_path, monkeypatch):
     pl = extract_xoy_profile_lines(read_shape(canon["canonical_path"]))
     assert pl["reference_length_mm"] > 450.0
 
-    # 调用完整算法 C 但关闭直管段切分
+    # 调用完整算法 A 但关闭直管段切分
     res = tube_mod.analyze_tube(
         str(canon["canonical_path"]),
         "stp",
-        algorithm="C",
+        algorithm="A",
         use_gpu=False,
         preprocess_canonical=False,
         trim_large_straight=False,
@@ -263,15 +285,14 @@ def test_trim_large_straight_disabled_keeps_full_tube(tmp_path, monkeypatch):
     assert all(not s.get("end_straight_segment") for s in res["sections_full"])
 
 
-def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
-    """验证 /api/pp/upload 与 /api/entity/upload 正确解析 algorithm='C' 与 trim_large_straight。"""
-    import api.entity as entity_api
+def test_pp_api_profile_algorithm_default_trim_and_stl_validation(tmp_path, monkeypatch):
+    """验证 /api/pp/upload 默认 A、算法 A 型线参数透传、直管段开关与 STL 明确 400。"""
     import api.pp as pp_api
 
     stp = tmp_path / "elbow_api.stp"
     write_step(elbow(120.0, 11.0, 9.5, 45.0), stp)
 
-    # 1) /api/pp/upload 支持 algorithm='C' + trim_large_straight='0'
+    # 1) /api/pp/upload 支持 algorithm='A' + trim_large_straight='0'
     orig_uploads = pp_api.PP_UPLOADS_DIR
     pp_api.PP_UPLOADS_DIR = str(tmp_path / "pp_uploads")
     sid = None
@@ -283,7 +304,7 @@ def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
             "/api/pp/upload",
             data={
                 "file": (io.BytesIO(stp.read_bytes()), "elbow_api.stp"),
-                "algorithm": "C",
+                "algorithm": "A",
                 "trim_large_straight": "0",
             },
         )
@@ -297,43 +318,28 @@ def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
             time.sleep(0.05)
         info = client.get("/api/pp/session-info", query_string={"id": sid}).json
         assert info["success"] is True
-        assert info["algorithm"] == "C"
+        assert info["algorithm"] == "A"
         assert info["trim_large_straight"] is False
+        assert info["analysis_quality"]["engine"] == "profile_normal_brep_v1"
         assert info["profile_lines"]["reference_side"] in ("upper", "lower")
     finally:
         pp_api.PP_UPLOADS_DIR = orig_uploads
         if sid:
             pp_api._pp_sessions.pop(sid, None)
 
-    # 2) /api/entity/upload 透传 algorithm='C' 与 trim_large_straight='0' 到任务与 run_prepare
-    captured = {}
+    # 2) STL 显式或默认使用算法 A 均返回 400
+    from core.pp.tube.stp_engine import _tessellate_to_stl_via_ocp
+    stl = tmp_path / "elbow_api.stl"
+    assert _tessellate_to_stl_via_ocp(str(stp), str(stl), tolerance=0.2)
+    for data in (
+        {"file": (io.BytesIO(stl.read_bytes()), "elbow_api.stl"), "algorithm": "A"},
+        {"file": (io.BytesIO(stl.read_bytes()), "elbow_default.stl")},
+    ):
+        bad = client.post("/api/pp/upload", data=data)
+        assert bad.status_code == 400
+        assert "算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL" in bad.json["message"]
 
-    class FakeExecutor:
-        def submit(self, fn, task_id):
-            captured["task_id"] = task_id
-            return None
-
-    monkeypatch.setattr(entity_api, "_uploads_dir", lambda: tmp_path / "entity_uploads")
-    monkeypatch.setattr(entity_api, "_upload_executor", lambda: FakeExecutor())
-
-    app2 = Flask(__name__)
-    app2.register_blueprint(entity_api.entity_bp, url_prefix="/api/entity")
-    client2 = app2.test_client()
-    resp2 = client2.post(
-        "/api/entity/upload",
-        data={
-            "files": (io.BytesIO(stp.read_bytes()), "elbow_ent.stp"),
-            "algorithm": "C",
-            "trim_large_straight": "0",
-        },
-    )
-    assert resp2.status_code == 200
-    task = entity_api._UPLOAD_TASKS[captured["task_id"]]
-    assert task["algorithm"] == "C"
-    assert task["trim_large_straight"] is False
-    assert task["profile_reference"] == "shorter"
-
-    # 3) /api/pp/upload 与 /api/entity/upload 支持 profile_reference='upper' 并拒绝非法值
+    # 3) /api/pp/upload 支持 profile_reference='upper' 并拒绝非法值
     pp_api.PP_UPLOADS_DIR = str(tmp_path / "pp_uploads2")
     sid2 = None
     try:
@@ -341,7 +347,7 @@ def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
             "/api/pp/upload",
             data={
                 "file": (io.BytesIO(stp.read_bytes()), "elbow_up.stp"),
-                "algorithm": "C",
+                "algorithm": "A",
                 "profile_reference": "upper",
             },
         )
@@ -362,7 +368,7 @@ def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
             "/api/pp/upload",
             data={
                 "file": (io.BytesIO(stp.read_bytes()), "elbow_bad.stp"),
-                "algorithm": "C",
+                "algorithm": "A",
                 "profile_reference": "sideways",
             },
         )
@@ -372,53 +378,43 @@ def test_pp_and_entity_api_accept_alg_c_and_trim_flag(tmp_path, monkeypatch):
         if sid2:
             pp_api._pp_sessions.pop(sid2, None)
 
-    resp_ent_up = client2.post(
-        "/api/entity/upload",
-        data={
-            "files": (io.BytesIO(stp.read_bytes()), "elbow_ent_lower.stp"),
-            "algorithm": "C",
-            "profile_reference": "lower",
-        },
-    )
-    assert resp_ent_up.status_code == 200
-    assert entity_api._UPLOAD_TASKS[captured["task_id"]]["profile_reference"] == "lower"
-
-    bad_ent = client2.post(
-        "/api/entity/upload",
-        data={
-            "files": (io.BytesIO(stp.read_bytes()), "elbow_ent_bad.stp"),
-            "algorithm": "C",
-            "profile_reference": "invalid_side",
-        },
-    )
-    assert bad_ent.status_code == 400
-
-
 def test_entity_cache_matches_options_checks_profile_reference():
     from core.entity.giant_adapter import _cache_matches_options
 
     analysis_shorter = {
-        "algorithm": "C",
+        "algorithm": "A",
         "end_straight_segments": {"enabled": True},
         "profile_lines": {"reference_mode": "shorter", "reference_side": "lower"},
     }
-    assert _cache_matches_options(analysis_shorter, "C", True, "shorter") is True
-    assert _cache_matches_options(analysis_shorter, "C", True, "upper") is False
-    assert _cache_matches_options(analysis_shorter, "C", True, "lower") is False
+    assert _cache_matches_options(analysis_shorter, "A", True, "shorter") is True
+    assert _cache_matches_options(analysis_shorter, "A", True, "upper") is False
+    assert _cache_matches_options(analysis_shorter, "A", True, "lower") is False
     # 历史缓存未写 reference_mode 时默认视作 shorter
-    legacy_c = {"algorithm": "C", "profile_lines": {"reference_side": "lower"}}
-    assert _cache_matches_options(legacy_c, "C", True, "shorter") is True
-    assert _cache_matches_options(legacy_c, "C", True, "upper") is False
+    legacy_a = {"algorithm": "A", "profile_lines": {"reference_side": "lower"}}
+    assert _cache_matches_options(legacy_a, "A", True, "shorter") is True
+    assert _cache_matches_options(legacy_a, "A", True, "upper") is False
+    # 旧缓存语义不可误复用：旧 A 为中心线（无 profile_lines），旧 C 为型线（有 profile_lines）
+    old_centerline_a = {"algorithm": "A", "end_straight_segments": {"enabled": True}}
+    assert _cache_matches_options(old_centerline_a, "A", True, "shorter") is False
+    new_centerline_c = {"algorithm": "C", "end_straight_segments": {"enabled": True}}
+    assert _cache_matches_options(new_centerline_c, "C", True, "shorter") is True
+    old_profile_c = {"algorithm": "C", "profile_lines": {"reference_mode": "shorter"}}
+    assert _cache_matches_options(old_profile_c, "C", True, "shorter") is False
 
 
 @pytest.mark.skipif(not (GNT_DIR / "24TK_2052-2.stp").is_file(), reason="缺少真实样件 24TK_2052-2.stp")
-def test_real_2052_oblique_step_algorithm_b_rejected(tmp_path, monkeypatch):
+def test_real_2052_oblique_step_algorithm_b_keeps_reference_with_alarms(tmp_path, monkeypatch):
+    """B 遇到斜向端面时继续输出参考实测，并通过结构化报警标记需复核。"""
     monkeypatch.setenv("GTAPP_STATION_MM", "10")
     result = tube_mod.analyze_tube(
         str(GNT_DIR / "24TK_2052-2.stp"), "stp", algorithm="B",
         use_gpu=False, trim_large_straight=True,
     )
-    assert "error" in result
-    assert "算法 A 或 C" in result["error"]
+    assert "error" not in result, result
+    assert result["algorithm"] == "B"
+    alarms = result["analysis_quality"].get("alarms") or []
+    assert alarms, "B 固定 X 的异常端面必须产生需复核报警"
+    assert any(str(a.get("code") or "").startswith("B_END_FACE") for a in alarms)
+    assert result["analysis_quality"].get("requires_review") is True
     assert result["end_straight_segments"]["enabled"] is False
     assert result["end_straight_segments"]["large_end"]["detected"] is False

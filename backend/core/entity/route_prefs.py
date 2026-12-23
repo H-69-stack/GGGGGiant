@@ -53,7 +53,7 @@ DIRECTIONS = (DEFAULT_DIRECTION, "X", "Y", "Z")
 DEFAULT_SHAPING_MODE = "ab"
 SHAPING_MODES = ("ab", "cd", "none")
 DEFAULT_SHAPING_TOPOLOGY = "four"
-SHAPING_TOPOLOGIES = ("four", "exact")
+SHAPING_TOPOLOGIES = ("three", "four", "exact")
 DEFAULT_SHAPING_ANGLE = 45.0
 
 #: 手动角度写法：``angle:-27`` / ``angle=-27`` / ``angle_z:-27`` / ``angle:-27°``

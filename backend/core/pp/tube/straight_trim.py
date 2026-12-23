@@ -658,7 +658,7 @@ def merge_straight_and_body_payload(
             row["index"] = idx
         out["sections_dense"] = dense_merged
 
-    # 同步算法 C 的型线总长度（含直管段部分）
+    # 同步算法 A 的型线总长度（含直管段部分）
     if isinstance(out.get("profile_lines"), dict):
         plines = copy.deepcopy(out["profile_lines"])
         for side_key in ("upper", "lower"):

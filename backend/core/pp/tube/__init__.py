@@ -1,4 +1,4 @@
-"""Tube analysis engine — A/B algorithm dispatcher with canonical preprocessing.
+"""Tube analysis engine — A/B/C algorithm dispatcher with canonical preprocessing.
 
 Import Canonical Preprocessing (default on):
     Before measurement, STEP / STL inputs are quickly located via coarse
@@ -8,13 +8,19 @@ Import Canonical Preprocessing (default on):
     - Bend plane in xOy (z = 0), arching toward +Y (symmetric about xOy)
     The original uploaded file is never overwritten.
 
-Algorithm A (PCA-guided):
-    Finds the long axis via PCA and cuts normal sections along the centerline.
+Algorithm A (xOy profile normal, STEP only):
+    Cuts sections normal to the outer xOy profile at the selected reference line.
+    It is pure measurement (no end extrapolation) and supports large-end straight
+    segment separation.
 
 Algorithm B (fixed +X):
     Takes one measured cut per x=const plane with normal [-1, 0, 0],
     ordered from the large end to the small end; mileage is x_max-x.
     It never fits a centerline, cuts secondary normals, or extrapolates ends.
+
+Algorithm C (PCA-guided centerline normal):
+    Finds the long axis via PCA and cuts normal sections along the centerline.
+    Supports STEP and STL, end C1/v1 extrapolation and large-end straight trim.
 
 STEP inputs use native CAD sections via brep_engine (or the optional GPU
 tube-cutting plugin), with measured quality metadata and no STL endpoint
@@ -175,6 +181,9 @@ def _analyze_stp_with_gpu(
     返回 ``(payload, fallback_reason)``；``local_gpu`` / ``local_ocp`` 在调用方
     分流，这里绝不把 ``local_gpu`` 失败转到云端。
     """
+    business_algorithm = str(algorithm or "C").strip().upper()
+    if business_algorithm != "C":
+        raise ValueError("云端 GPU 中心线法向仅支持算法 C")
     backend, _source = resolve_compute_backend(compute_backend, use_gpu)
     if backend != "cloud_gpu":
         return None, None
@@ -197,12 +206,15 @@ def _analyze_stp_with_gpu(
 
         result = plugin.analyze_stp(
             file_path,
-            algorithm=algorithm,
+            # 云端插件沿用旧协议：其 algorithm="A" 表示 PCA 中心线法向。
+            algorithm="A",
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
             end_treatment=end_treatment,
             skip_start_end_treatment=skip_start_end_treatment,
         )
+        if isinstance(result, dict):
+            result["algorithm"] = "C"
         return result, None
     except Exception as exc:  # noqa: BLE001 - fallback is the whole point
         try:
@@ -270,7 +282,7 @@ def _attach_end_straight_meta(result, seg_meta: Optional[dict]):
     return result
 
 
-def analyze_tube(
+def _analyze_tube_impl(
     file_path: str,
     file_type: str,
     algorithm: str = "A",
@@ -295,8 +307,9 @@ def analyze_tube(
     Args:
         file_path: absolute path to the uploaded STL/STP file.
         file_type: 'stl' or 'stp'.
-        algorithm: 'A' (PCA-guided), 'B' (measured x=const cuts along [-1, 0, 0]),
-            or 'C' (shorter xOy profile normal sections, STEP only).
+        algorithm: 'A' (xOy profile normal sections, STEP only),
+            'B' (measured x=const cuts along [-1, 0, 0]), or
+            'C' (PCA-guided centerline normal sections, STEP/STL).
         n_sections: deprecated; kept for backwards-compatibility.
         sparse_step_mm: arc-length step for the sparse sections used by
             the 3D viewport (default 25 mm).
@@ -329,8 +342,8 @@ def analyze_tube(
     file_type = (file_type or "").lower()
     if file_type not in ("stl", "stp", "step"):
         return {"error": f"不支持的文件类型: {file_type}"}
-    if file_type == "stl" and algorithm == "C":
-        return {"error": "算法 C（型线法向截面）仅支持 STEP 文件"}
+    if file_type == "stl" and algorithm == "A":
+        return {"error": "算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL"}
     try:
         profile_reference = normalize_profile_reference(profile_reference)
     except ValueError as exc:
@@ -449,7 +462,7 @@ def analyze_tube(
                     large_info["trimmed"] = False
                     large_info["trim_error"] = str(exc)
 
-        if algorithm == "C":
+        if algorithm == "A":
             result = analyze_profile_tube(
                 body_path,
                 sparse_step_mm=sparse_step_mm,
@@ -471,14 +484,14 @@ def analyze_tube(
             else:
                 result = _attach_end_straight_meta(result, detect_info)
             if isinstance(result, dict) and "algorithm" in result:
-                result["algorithm"] = "C"
+                result["algorithm"] = "A"
             return _attach_canonical_meta(result, canon_info)
 
-        # Algorithm A can skip only the already measured large straight end.
+        # Algorithm C can skip only the already measured large straight end.
         if skip_start:
             body_result, fallback_reason = _analyze_stp_with_gpu(
                 body_path,
-                algorithm="A",
+                algorithm="C",
                 sparse_step_mm=sparse_step_mm,
                 progress_callback=progress_callback,
                 end_treatment=end_treatment,
@@ -493,7 +506,7 @@ def analyze_tube(
             if body_result is None:
                 body_result = analyze_stp_tube(
                     body_path,
-                    algorithm="A",
+                    algorithm="C",
                     sparse_step_mm=sparse_step_mm,
                     progress_callback=progress_callback,
                     end_treatment=end_treatment,
@@ -514,11 +527,13 @@ def analyze_tube(
                 )
             else:
                 result = _attach_end_straight_meta(body_result, detect_info)
+            if isinstance(result, dict) and "algorithm" in result:
+                result["algorithm"] = "C"
             return _attach_canonical_meta(result, canon_info)
 
         gpu_result, fallback_reason = _analyze_stp_with_gpu(
             work_path,
-            algorithm=algorithm,
+            algorithm="C",
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
             end_treatment=end_treatment,
@@ -531,10 +546,12 @@ def analyze_tube(
         )
         if gpu_result is not None:
             gpu_result = _attach_end_straight_meta(gpu_result, detect_info)
+            if isinstance(gpu_result, dict) and "algorithm" in gpu_result:
+                gpu_result["algorithm"] = "C"
             return _attach_canonical_meta(gpu_result, canon_info)
         result = analyze_stp_tube(
             work_path,
-            algorithm=algorithm,
+            algorithm="C",
             sparse_step_mm=sparse_step_mm,
             progress_callback=progress_callback,
             end_treatment=end_treatment,
@@ -554,6 +571,8 @@ def analyze_tube(
             if fallback_reason not in warnings:
                 warnings.append(fallback_reason)
             result["analysis_quality"]["warnings"] = warnings
+        if isinstance(result, dict) and "algorithm" in result:
+            result["algorithm"] = "C"
         result = _attach_end_straight_meta(result, detect_info)
         return _attach_canonical_meta(result, canon_info)
     finally:
@@ -569,6 +588,22 @@ def analyze_tube(
                     os.remove(tmp_canon)
                 except OSError:
                     pass
+
+
+def analyze_tube(*args, **kwargs):
+    """Dispatch to the selected engine, then run the post-measurement alarms.
+
+    The alarm audit runs only after the measurement payload is complete
+    (including canonical transform, straight-end merge and fallback notes), so
+    all algorithms share the same wall-thickness check and persisted schema.
+    """
+    result = _analyze_tube_impl(*args, **kwargs)
+    try:
+        from .measurement_alarms import attach_measurement_alarms
+        return attach_measurement_alarms(result)
+    except Exception:  # noqa: BLE001
+        logger.exception("测量后异常报警审计失败（保留原始测量结果）")
+        return result
 
 
 __all__ = [

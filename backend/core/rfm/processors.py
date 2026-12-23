@@ -11,7 +11,8 @@ from scipy.special import ellipe
 from scipy.optimize import brentq
 from core.common.solid_geometry import (
     ellipse_wire, parting_wire, contour_wire, loft, mesh_from_shape, step_bytes,
-    revolve_profile, revolve_smooth_mandrel, revolve_smooth_cavity_four_face,
+    revolve_profile, revolve_smooth_mandrel, revolve_smooth_cavity_three_face,
+    revolve_smooth_cavity_four_face,
 )
 
 logger = logging.getLogger(__name__)
@@ -408,16 +409,12 @@ def identify_small_end_side(s, perimeters, window_mm=5.0, size_delta_mm=0.5):
     return 'start' if d_start < d_end else 'end'
 
 
-def canonicalize_centerline_xoy(points, small_end='start'):
-    """管件中心线预处理：小径端放原点、首个非零端部微分切向对齐 +X、拱起朝 +Y。
+def _canonical_xoy_alignment(points, small_end='start'):
+    """Return ``(aligned_points, origin, basis)`` for the canonical xOy rigid frame.
 
-    Parameters
-    ----------
-    points:
-        原始中心线点列 ``(N, 3)``。
-    small_end:
-        ``'start'`` 表示 ``points[0]`` 为小径端；``'end'`` 表示 ``points[-1]`` 为小径端
-        （此时会反序使返回点列恒为「小径端(原点、初始切向 +X) → 大径端」）。
+    ``basis`` has columns ``(ex, ey, ez)``; a world point ``w`` maps to
+    ``(w - origin) @ basis``.  Keeping the same transform available to section
+    outlines lets the flattening span check use the exact canonical frame.
     """
     pts = np.asarray(points, float)
     if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) < 2 or not np.all(np.isfinite(pts)):
@@ -428,7 +425,8 @@ def canonicalize_centerline_xoy(points, small_end='start'):
         pts = pts.copy()
 
     # 1) 小径端口面中心平移到原点
-    pts -= pts[0]
+    origin = pts[0].copy()
+    pts -= origin
     chord = pts[-1] - pts[0]
     chord_len = float(np.linalg.norm(chord))
     tangent = np.zeros(3)
@@ -481,7 +479,255 @@ def canonicalize_centerline_xoy(points, small_end='start'):
     basis = np.column_stack((ex, ey, ez))
     aligned = pts @ basis
     aligned[0] = 0.0
-    return aligned
+    return aligned, origin, basis
+
+
+def canonicalize_centerline_xoy(points, small_end='start'):
+    """管件中心线预处理：小径端放原点、首个非零端部微分切向对齐 +X、拱起朝 +Y。
+
+    Parameters
+    ----------
+    points:
+        原始中心线点列 ``(N, 3)``。
+    small_end:
+        ``'start'`` 表示 ``points[0]`` 为小径端；``'end'`` 表示 ``points[-1]`` 为小径端
+        （此时会反序使返回点列恒为「小径端(原点、初始切向 +X) → 大径端」）。
+    """
+    return _canonical_xoy_alignment(points, small_end)[0]
+
+
+_MISSING_OUTLINE_ERROR = '缺少原始截面外轮廓，无法自动判定 Y/Z 最大跨度，请重新读取管件'
+
+
+def _section_outline_in_canonical(section, origin, basis):
+    """Reconstruct one section outer outline from outer_2d and map it to canonical xOy."""
+    if not isinstance(section, dict):
+        return None
+    try:
+        position = np.asarray(section['position'], float)
+        basis_u = np.asarray(section['basis_u'], float)
+        basis_v = np.asarray(section['basis_v'], float)
+        outer = np.asarray(section['outer_2d'], float)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        position.shape != (3,)
+        or basis_u.shape != (3,)
+        or basis_v.shape != (3,)
+        or outer.ndim != 2
+        or outer.shape[1] != 2
+        or len(outer) < 3
+        or not np.all(np.isfinite(position))
+        or not np.all(np.isfinite(basis_u))
+        or not np.all(np.isfinite(basis_v))
+        or not np.all(np.isfinite(outer))
+    ):
+        return None
+    # w_j = p + u_j * b_u + v_j * b_v, then apply the same rigid frame as the
+    # centerline (small end at origin, initial tangent +X, bend toward +Y).
+    position_c = (position - origin) @ basis
+    basis_u_c = basis_u @ basis
+    basis_v_c = basis_v @ basis
+    return position_c + outer[:, :1] * basis_u_c + outer[:, 1:] * basis_v_c
+
+
+def flattening_defaults_from_sections(
+    sections_full,
+    s_qa,
+    p_qa,
+    perimeter_offset_mm=2.0,
+):
+    """锁定最大截面单截面长轴并反解默认扁度 K_default。
+
+    The span is measured on the largest-perimeter section in the canonical
+    preprocessing frame, never on the whole-tube 3D bounding box.  The returned
+    dict contains both the public precompute fields and ``major_axis`` /
+    ``press_axis``.  Invalid equivalent-circle checks return ``valid=False``
+    with a Chinese alarm in ``warning`` instead of raising, so callers can show
+    the blocking reason and refuse generation with HTTP 400.
+    """
+    try:
+        offset = float(perimeter_offset_mm)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('perimeter_offset_mm 必须是数值') from exc
+    if not np.isfinite(offset) or offset < 0:
+        raise ValueError('perimeter_offset_mm 必须是有限非负数')
+
+    s_arr = np.asarray(s_qa, float).ravel()
+    p_arr = np.asarray(p_qa, float).ravel()
+    if s_arr.size < 2 or p_arr.size != s_arr.size:
+        raise ValueError('至少需要两条有效的外径周长站位数据')
+    if not np.all(np.isfinite(s_arr)) or not np.all(np.isfinite(p_arr)) or np.any(p_arr <= 0):
+        raise ValueError('中心线长度和外径周长必须为有限正数')
+    order = np.argsort(s_arr)
+    s_arr, p_arr = s_arr[order], p_arr[order]
+    if np.any(np.diff(s_arr) <= 0):
+        raise ValueError('截面站位重复或逆序，请重新确认工艺数据')
+
+    sections = [item for item in (sections_full or []) if isinstance(item, dict)]
+    if not sections:
+        raise ValueError(_MISSING_OUTLINE_ERROR)
+    ordered_sections = []
+    for index, section in enumerate(sections):
+        try:
+            key = float(section.get('cumulative_length', index))
+        except (TypeError, ValueError):
+            key = float(index)
+        ordered_sections.append((key, index, section))
+    ordered_sections.sort(key=lambda item: (item[0], item[1]))
+    center_points = []
+    for _s, _index, section in ordered_sections:
+        try:
+            point = np.asarray(section.get('position'), float)
+        except (TypeError, ValueError):
+            continue
+        if point.shape == (3,) and np.all(np.isfinite(point)):
+            center_points.append(point)
+    if len(center_points) < 2:
+        raise ValueError(_MISSING_OUTLINE_ERROR)
+
+    small_end = identify_small_end_side(s_arr, p_arr)
+    _aligned, origin, basis = _canonical_xoy_alignment(
+        np.asarray(center_points, float), small_end=small_end)
+
+    candidates = []
+    for key, _index, section in ordered_sections:
+        outline = _section_outline_in_canonical(section, origin, basis)
+        if outline is None:
+            continue
+        perimeter_at = float(np.interp(key, s_arr, p_arr))
+        dy = float(np.max(outline[:, 1]) - np.min(outline[:, 1]))
+        dz = float(np.max(outline[:, 2]) - np.min(outline[:, 2]))
+        candidates.append((perimeter_at, dy, dz))
+    if not candidates:
+        raise ValueError(_MISSING_OUTLINE_ERROR)
+    _p_eff, max_dy, max_dz = max(candidates, key=lambda item: item[0])
+
+    max_perimeter_qa = float(np.max(p_arr))
+    max_perimeter_adjusted = max_perimeter_qa + offset
+    equiv_circle_diameter = max_perimeter_adjusted / np.pi
+    if max_dy >= max_dz:
+        major_axis, press_axis = 'y', 'z'
+        fixed_major_axis = max_dy + 4.0
+    else:
+        major_axis, press_axis = 'z', 'y'
+        fixed_major_axis = max_dz + 4.0
+
+    result = {
+        'valid': True,
+        'warning': '',
+        'major_axis': major_axis,
+        'press_axis': press_axis,
+        'max_section_dy_mm': max_dy,
+        'max_section_dz_mm': max_dz,
+        'max_perimeter_qa_mm': max_perimeter_qa,
+        'perimeter_offset_mm': offset,
+        'max_perimeter_adjusted_mm': max_perimeter_adjusted,
+        'equiv_circle_diameter_mm': equiv_circle_diameter,
+        'fixed_major_axis_mm': fixed_major_axis,
+        'default_minor_axis_mm': None,
+        'default_k': None,
+        'k_min': None,
+        'k_max': None,
+        'k_step': 0.05,
+    }
+    if fixed_major_axis < equiv_circle_diameter:
+        result.update({
+            'valid': False,
+            'warning': (
+                f'报警：最大截面固定长轴 A0 ({fixed_major_axis:.2f} mm) '
+                f'小于增容后等效圆直径 ({equiv_circle_diameter:.2f} mm，'
+                f"P'={max_perimeter_adjusted:.2f} mm)，无法构成有效椭圆，"
+                '禁止进入下一步。请适当减小外径周长增量。'
+            ),
+        })
+        return result
+    if 2.0 * fixed_major_axis >= max_perimeter_adjusted - 1e-6:
+        result.update({
+            'valid': False,
+            'warning': (
+                f'报警：最大截面固定长轴 2A0={2.0 * fixed_major_axis:.2f} mm '
+                f"已达到或超过增容后周长 (P'={max_perimeter_adjusted:.2f} mm)，"
+                '短轴无正实数解，禁止进入下一步。请适当减小外径周长增量。'
+            ),
+        })
+        return result
+
+    a0 = fixed_major_axis / 2.0
+    if abs(max_perimeter_adjusted - np.pi * fixed_major_axis) <= 1e-6:
+        b0 = a0
+    else:
+        b0 = brentq(
+            lambda b: ellipse_perimeter(a0, b) - max_perimeter_adjusted,
+            1e-9, a0, xtol=1e-14, rtol=1e-13,
+        )
+    default_minor_axis = 2.0 * b0
+    default_k = max(1.0, fixed_major_axis / default_minor_axis)
+    result.update({
+        'default_minor_axis_mm': default_minor_axis,
+        'default_k': default_k,
+        'k_min': max(1.0, default_k - 0.3),
+        'k_max': default_k + 0.3,
+    })
+    return result
+
+
+def flattening_defaults_for_rows(
+    sections_full,
+    perimeter_data,
+    perimeter_offset_mm=2.0,
+    *,
+    smooth_perimeter=True,
+):
+    """Extract (s, P) from process rows, optionally smooth, then compute defaults."""
+    _rows, s, p = perimeter_series(perimeter_data)
+    if smooth_perimeter:
+        p = smooth_perimeter_series(s, p)
+    return flattening_defaults_from_sections(
+        sections_full, s, p, perimeter_offset_mm=perimeter_offset_mm)
+
+
+def flattening_section_axes(
+    perimeter_adjusted,
+    *,
+    default_ratio,
+    ratio,
+    dist_from_large,
+    flattening_length,
+    transition_length,
+):
+    """三段截面半轴（全轴/2）：压扁段、平滑过渡段、增容后的圆管段。
+
+    ``perimeter_adjusted`` already includes ``perimeter_offset_mm``.
+    Returns ``(a_half, b_half)`` with ``a`` along the locked major axis.
+    """
+    perimeter_adj = float(perimeter_adjusted)
+    default_k = float(default_ratio)
+    chosen_k = float(ratio)
+    if not np.isfinite(perimeter_adj) or perimeter_adj <= 0:
+        raise ValueError('增容后的外径周长必须是有限正数')
+    if not np.isfinite(default_k) or default_k < 1.0 - 1e-9:
+        raise ValueError('默认扁度必须是 >= 1 的有限正数')
+    if not np.isfinite(chosen_k) or chosen_k < 1.0 - 1e-9:
+        raise ValueError('扁度 K 必须是 >= 1 的有限正数')
+    fl = float(flattening_length)
+    tl = float(transition_length)
+    dist = float(dist_from_large)
+    # 基准长半轴由 (P'_i, K_default) 决定；最大截面处 2*a_i,0 == A0。
+    base_major_full, _base_minor_full = ellipse_axes_from_ratio(perimeter_adj, default_k)
+    a0 = base_major_full / 2.0
+    if dist <= fl:
+        return a0, a0 / chosen_k
+    if tl > 0 and dist < fl + tl:
+        u = smoothstep((dist - fl) / tl)
+        b_flat = a0 / chosen_k
+        perimeter_flat = ellipse_perimeter(a0, b_flat)
+        k_local = chosen_k + (1.0 - chosen_k) * u
+        perimeter_trans = perimeter_flat + (perimeter_adj - perimeter_flat) * u
+        a_full, b_full = ellipse_axes_from_ratio(perimeter_trans, k_local)
+        return a_full / 2.0, b_full / 2.0
+    radius = perimeter_adj / (2.0 * np.pi)
+    return radius, radius
 
 
 def check_bend_curvature(points, axes):
@@ -510,6 +756,177 @@ def check_bend_curvature(points, axes):
         return ('弯度过大：最小弯曲半径 %.1f mm 小于截面最大半轴 %.1f mm，'
                 '弯管内侧可能自交，请减小弯度' % (radius, size))
     return None
+
+
+def _occ_knots_from_array(knots):
+    unique, mults = np.unique(np.asarray(knots, dtype=float), return_counts=True)
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+    k = TColStd_Array1OfReal(1, len(unique))
+    m = TColStd_Array1OfInteger(1, len(unique))
+    for idx, (kv, mv) in enumerate(zip(unique, mults), 1):
+        k.SetValue(idx, float(kv))
+        m.SetValue(idx, int(mv))
+    return k, m
+
+
+def _build_three_face_solid(points, normals, horizontal, dims, *, ring_samples=96, max_sections=220, keep_indices=None):
+    """生成严格 3 面闭合连续实体（1 张周期双三次 B 样条侧壁 + 2 个平面端盖，无分型线）。
+
+    在每站局部正交标架 ``(c_i, u_i=horizontal_i, v_i=n_i×u_i)`` 采样闭合椭圆/圆环，
+    周向做周期三次 B 样条插值、轴向按归一化弧长做 C2 样条插值，构造单个周期侧壁 Face，
+    再用首尾截面精确平面封闭两个端盖并校验面数严格等于 3。
+    """
+    from scipy.interpolate import make_interp_spline
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_MakeWire,
+        BRepBuilderAPI_Sewing,
+    )
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepLib import BRepLib
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    from core.common.solid_geometry import valid_solid
+
+    pts = np.asarray(points, float)
+    nrms = np.asarray(normals, float)
+    horz = np.asarray(horizontal, float)
+    ax = np.asarray(dims, float)
+    n_total = len(pts)
+    if n_total < 2:
+        raise ValueError('至少需要两个截面才能构造 3 面连续实体')
+
+    # 若站点数过多则均匀抽稀，并强制保留首尾与关键过渡站位
+    if max_sections and n_total > int(max_sections):
+        selected = set(int(round(v)) for v in np.linspace(0, n_total - 1, int(max_sections)))
+        selected.add(0)
+        selected.add(n_total - 1)
+        if keep_indices is not None:
+            for idx in keep_indices:
+                if 0 <= int(idx) < n_total:
+                    selected.add(int(idx))
+        idxs = sorted(selected)
+        pts, nrms, horz, ax = pts[idxs], nrms[idxs], horz[idxs], ax[idxs]
+
+    # 归一化弧长作为轴向参数 v
+    chord = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    arc = np.r_[0.0, np.cumsum(chord)]
+    if float(arc[-1]) <= 1e-9:
+        raise ValueError('中心线总长退化，无法构造 3 面连续实体')
+    v_params = arc / float(arc[-1])
+
+    # 在每站采样闭合截面环（shape: N x M x 3）
+    m_ring = max(48, int(ring_samples))
+    theta = np.linspace(0.0, 2.0 * np.pi, m_ring, endpoint=False)
+    cos_t = np.cos(theta)[:, None]
+    sin_t = np.sin(theta)[:, None]
+    rings = np.empty((len(pts), m_ring, 3), dtype=float)
+    nrms_unit = np.empty_like(nrms)
+    for i, (c, n, u, (a, b)) in enumerate(zip(pts, nrms, horz, ax)):
+        n_vec = n / np.linalg.norm(n)
+        u_vec = u - n_vec * float(np.dot(u, n_vec))
+        u_norm = float(np.linalg.norm(u_vec))
+        if u_norm <= 1e-9:
+            alt = np.array([0., 0., 1.]) if abs(float(n_vec[2])) <= 0.9 else np.array([0., 1., 0.])
+            u_vec = alt - n_vec * float(np.dot(alt, n_vec))
+            u_norm = float(np.linalg.norm(u_vec))
+        u_vec /= u_norm
+        v_vec = np.cross(n_vec, u_vec)
+        nrms_unit[i] = n_vec
+        rings[i] = c[None, :] + (float(a) * cos_t) * u_vec[None, :] + (float(b) * sin_t) * v_vec[None, :]
+
+    # 周向周期三次 B 样条插值（u ∈ [0, 1]，OCCT 周期曲面保留 M 个独立控制点）
+    u_per = np.linspace(0.0, 1.0, m_ring + 1)
+    rings_closed = np.concatenate([rings, rings[:, :1, :]], axis=1)
+    # 沿 axis=1 拟合周期三次 B 样条，确保采样点精确落于输入椭圆/圆环上
+    sp_u = make_interp_spline(u_per, rings_closed, k=3, bc_type='periodic', axis=1)
+    # scipy 周期三次样条的 knots 在 [0,1] 上含首尾各 3 个周期延拓节点，
+    # unique 内部节点 [0, ..., 1] 共 M+1 个，对应 OCCT 的 M 个独立周期控制点。
+    # 针对 scipy 内部包装，直接取 sp_u.c[:, :m_ring, :] 之前先校验首尾闭合。
+    u_poles = sp_u.c[:m_ring, :, :]
+
+    # 轴向按归一化弧长做三次（点数不足 4 时降阶）B 样条插值
+    # 注意 scipy make_interp_spline(..., axis=k) 会将样条轴置于返回值 .c 的第 0 维，
+    # 故 sp_u.c 形状为 (m_ring + 3, len(pts), 3)，这里沿 axis=1 对站位插值。
+    deg_v = min(3, len(pts) - 1)
+    sp_v = make_interp_spline(v_params, u_poles, k=deg_v, axis=1)
+    # sp_v.c shape: (nb_v_poles, m_ring, 3) -> swap to (m_ring, nb_v_poles, 3)
+    controls = sp_v.c.swapaxes(0, 1)
+
+    poles = TColgp_Array2OfPnt(1, controls.shape[0], 1, controls.shape[1])
+    for iu in range(controls.shape[0]):
+        for iv in range(controls.shape[1]):
+            px, py, pz = controls[iu, iv]
+            poles.SetValue(iu + 1, iv + 1, gp_Pnt(float(px), float(py), float(pz)))
+
+    u_knots, u_mults = _occ_knots_from_array(u_per)
+    v_knots, v_mults = _occ_knots_from_array(sp_v.t)
+    surface = Geom_BSplineSurface(
+        poles, u_knots, v_knots, u_mults, v_mults, 3, deg_v, True, False
+    )
+    side_face = BRepBuilderAPI_MakeFace(surface, 1e-7).Face()
+
+    # 提取首尾两条闭合端边，按与两端中心点的距离配对并生成精确平面端盖
+    rims = []
+    exp_e = TopExp_Explorer(side_face, TopAbs_EDGE)
+    while exp_e.More():
+        edge = TopoDS.Edge_s(exp_e.Current())
+        if BRep_Tool.IsClosed_s(edge):
+            rims.append(edge)
+        exp_e.Next()
+    if len(rims) != 2:
+        raise ValueError(f'连续侧壁应有 2 条闭合端边，实际检测到 {len(rims)} 条')
+
+    def _edge_center_dist(edge, target):
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        curve = BRepAdaptor_Curve(edge)
+        u0, u1 = curve.FirstParameter(), curve.LastParameter()
+        samples = np.array([curve.Value(u0 + (u1 - u0) * k / 16.0).Coord() for k in range(16)])
+        return float(np.linalg.norm(samples.mean(axis=0) - target))
+
+    if _edge_center_dist(rims[0], pts[0]) <= _edge_center_dist(rims[1], pts[0]):
+        rim_start, rim_end = rims[0], rims[1]
+    else:
+        rim_start, rim_end = rims[1], rims[0]
+
+    cap0_maker = BRepBuilderAPI_MakeFace(
+        gp_Pln(gp_Pnt(*pts[0]), gp_Dir(*(-nrms_unit[0]))),
+        BRepBuilderAPI_MakeWire(rim_start).Wire(),
+        True,
+    )
+    cap1_maker = BRepBuilderAPI_MakeFace(
+        gp_Pln(gp_Pnt(*pts[-1]), gp_Dir(*nrms_unit[-1])),
+        BRepBuilderAPI_MakeWire(rim_end).Wire(),
+        True,
+    )
+    if not cap0_maker.IsDone() or not cap1_maker.IsDone():
+        raise ValueError('连续侧壁未能沿首尾截面平面封闭端盖')
+
+    sewing = BRepBuilderAPI_Sewing(1e-5)
+    sewing.Add(side_face)
+    sewing.Add(cap0_maker.Face())
+    sewing.Add(cap1_maker.Face())
+    sewing.Perform()
+    shell = sewing.SewedShape()
+    if shell.IsNull() or shell.ShapeType() != TopAbs_SHELL or sewing.NbFreeEdges() or sewing.NbMultipleEdges():
+        raise ValueError('连续侧壁与两个端盖未能缝合为闭合壳体')
+    solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shell)).Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    if not BRepCheck_Analyzer(solid).IsValid():
+        raise ValueError('三面连续实体未通过 CAD 拓扑有效性检查')
+
+    face_count = 0
+    exp_f = TopExp_Explorer(solid, TopAbs_FACE)
+    while exp_f.More():
+        face_count += 1
+        exp_f.Next()
+    if face_count != 3:
+        raise ValueError(f'期望生成 3 面连续实体，实际生成 {face_count} 面')
+    return valid_solid(solid)
 
 
 def _build_xoy_mirrored_solid(points, normals, horizontal, dims):
@@ -1158,7 +1575,7 @@ class BellingProcessor(BaseProcessor):
                 grid_x = grid.copy()
                 radii_x = radii.copy()
                 outer_x = outer_diameters.copy()
-            shape = revolve_smooth_cavity_four_face(grid_x, radii_x)
+            shape = revolve_smooth_cavity_three_face(grid_x, radii_x)
             grid, radii, outer_diameters = grid_x, radii_x, outer_x
 
         summary = {
@@ -1210,21 +1627,57 @@ class FlatteningProcessor(BaseProcessor):
         self.flattening_length = 200.
         self.transition_length = 150.
         self.flattening_allowance = 0.
+        # 新增：全管外径周长统一增量（仅新算法压扁/先压扁的压弯生效）。
+        self.perimeter_offset_mm = 2.0
         self.total_length = None
-        # 扁度 K = 水平轴 / 竖直轴（全轴长比）：1.0 为圆，>1 水平更长，<1 竖直更长。
-        # None 时沿用前序实测长短轴（供一体化流水线与历史调用兼容）。
+        # 新语义：K = 固定长轴 A0 / 短轴 B0（>=1）；None 时取自动反解的 K_default。
         self.flattening_ratio = None
-        # 压板方向：'y'（竖直，默认）、'z'（前后）、'x'（左右）
+        # 压板方向由最大截面单截面投影自动锁定（与 major_axis 正交）。
         self.press_axis = 'y'
-        # 是否启用标准坐标系预处理（小径端放原点、初始切向对齐 +X、xOy 对称、双弧镜像 4 面放样）
+        self.major_axis = None
+        self.flattening_info = None
+        self.fixed_major_axis_mm = None
+        self.default_k = None
+        self.k_min = None
+        self.k_max = None
+        self.applied_perimeter_offset_mm = 0.0
+        # 是否启用标准坐标系预处理（小径端放原点、初始切向对齐 +X、xOy 对称、3 面连续闭合实体）
         self.canonical_align = False
+        self.native_three_face = False
         self.native_four_face = False
 
-    def _ordered_perimeter_from_small_end(self):
-        """将周长序列统一排列为「小径端 s=0 → 大径端 s=total」，压扁仍从大径端起算。"""
+    def _perimeter_series_for_model(self):
         rows, s, p = perimeter_series(self.perimeter_data)
         if getattr(self, 'smooth_perimeter', True):
             p = smooth_perimeter_series(s, p)
+        return rows, s, p
+
+    def flattening_defaults(self, perimeter_offset_mm=None):
+        offset = float(self.perimeter_offset_mm if perimeter_offset_mm is None else perimeter_offset_mm)
+        _rows, s, p = self._perimeter_series_for_model()
+        return flattening_defaults_from_sections(self.sections_full, s, p, offset)
+
+    def resolve_flattening_ratio(self, info=None):
+        info = info or self.flattening_defaults()
+        if not info.get('valid'):
+            raise ValueError(info.get('warning') or '最大截面几何校验未通过，禁止生成')
+        if self.flattening_ratio is None:
+            return float(info['default_k']), info
+        try:
+            ratio = float(self.flattening_ratio)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('扁度 K 必须是数值') from exc
+        k_min, k_max = float(info['k_min']), float(info['k_max'])
+        if not np.isfinite(ratio) or ratio < k_min - 1e-4 or ratio > k_max + 1e-4:
+            raise ValueError(
+                f'扁度 K 必须在 {k_min:.3f}–{k_max:.3f} 允许范围内'
+                f'（K_default={float(info["default_k"]):.3f} ± 0.3）'
+            )
+        return ratio, info
+
+    def _ordered_perimeter_from_small_end(self):
+        """将周长序列统一排列为「小径端 s=0 → 大径端 s=total」，压扁仍从大径端起算。"""
+        rows, s, p = self._perimeter_series_for_model()
         total = float(self.total_length or s[-1])
         fl, tl = float(self.flattening_length), float(self.transition_length)
         if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
@@ -1254,20 +1707,41 @@ class FlatteningProcessor(BaseProcessor):
         return grid_small, per, total, fl, tl, small_end
 
     def canonical_section_dimensions(self):
-        """标准坐标系下的压扁截面谱：grid 从原点小径端(0)到大径端(total)，压扁段从大径端起算。"""
+        """标准坐标系下的三段压扁截面谱：固定最大截面长轴，仅调短轴（不保周长）。
+
+        - 压扁段（距大径端 <= fl）：长半轴取 (P'_i, K_default) 的基准 a_i,0，
+          短半轴 b_i=a_i,0/K；
+        - 过渡段（fl < d < fl+tl）：局部 K(u) 与局部目标周长 smoothstep 过渡，
+          调用 ellipse_axes_from_ratio(P_trans(u), K(u)) 得到半轴；
+        - 圆管段（d >= fl+tl）：r_i = P'_i / (2π)。
+        全管统一使用 P'_i = P_qa,i + perimeter_offset_mm。
+        """
         grid, per, total, fl, tl, small_end = self._ordered_perimeter_from_small_end()
-        allowance = float(self.flattening_allowance)
-        if allowance < 0:
-            raise ValueError('压扁余量不能为负')
-        ratio = 1.0 if self.flattening_ratio is None else float(self.flattening_ratio)
-        if not np.isfinite(ratio) or ratio <= 0:
-            raise ValueError('扁度必须是有限正数')
+        info = self.flattening_defaults()
+        ratio, info = self.resolve_flattening_ratio(info)
+        self.resolved_flattening_ratio = ratio
+        offset = float(self.perimeter_offset_mm)
+        default_ratio = float(info['default_k'])
+        self.flattening_info = info
+        self.major_axis = info['major_axis']
+        self.press_axis = info['press_axis']
+        self.fixed_major_axis_mm = float(info['fixed_major_axis_mm'])
+        self.default_k = default_ratio
+        self.k_min = float(info['k_min'])
+        self.k_max = float(info['k_max'])
+        self.applied_perimeter_offset_mm = offset
         dims = []
-        for x_pos, pi in zip(grid, per):
+        for x_pos, perimeter_qa in zip(grid, per):
+            perimeter_adj = float(perimeter_qa) + offset
             dist_from_large = total - float(x_pos)
-            t = 0. if dist_from_large <= fl else (1. if tl == 0 else min(1., (dist_from_large - fl) / tl))
-            k = ratio + (1. - ratio) * smoothstep(t)
-            dims.append(_flattened_axes(pi, k, allowance))
+            dims.append(flattening_section_axes(
+                perimeter_adj,
+                default_ratio=default_ratio,
+                ratio=ratio,
+                dist_from_large=dist_from_large,
+                flattening_length=fl,
+                transition_length=tl,
+            ))
         self._resolved_small_end = small_end
         return grid, np.asarray(dims, float)
 
@@ -1323,8 +1797,13 @@ class FlatteningProcessor(BaseProcessor):
             )
             self.generated_stations, self.generated_axes = grid, dims
             self.generated_centerline = points
-            self.native_four_face = True
-            return self._finish(_build_xoy_mirrored_solid(points, normals, horizontal, dims))
+            self.native_three_face = True
+            self.native_four_face = False
+            keep_idx = [
+                int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length)))),
+                int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length + self.transition_length)))),
+            ]
+            return self._finish(_build_three_face_solid(points, normals, horizontal, dims, keep_indices=keep_idx))
         grid, dims = self.section_dimensions()
         wires = [ellipse_wire([0, 0, z], [0, 0, 1], [1, 0, 0], a, b) for z, (a, b) in zip(grid, dims)]
         self.generated_stations, self.generated_axes = grid, dims
@@ -1389,8 +1868,15 @@ class BendingProcessor(FlatteningProcessor):
             self.generated_stations, self.generated_axes = grid, dims
             self.generated_centerline = points
             self.bend_warning = check_bend_curvature(points, dims)
-            self.native_four_face = True
-            return self._finish(_build_xoy_mirrored_solid(points, normals, horizontal, dims))
+            self.native_three_face = True
+            self.native_four_face = False
+            keep_idx = None
+            if self.flattening_executed:
+                keep_idx = [
+                    int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length)))),
+                    int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length + self.transition_length)))),
+                ]
+            return self._finish(_build_three_face_solid(points, normals, horizontal, dims, keep_indices=keep_idx))
 
         if self.flattening_executed:
             grid, dims = self.section_dimensions()

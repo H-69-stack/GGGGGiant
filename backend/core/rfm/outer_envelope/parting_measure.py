@@ -208,7 +208,7 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
     Hausdorff distance. Seam metrics compare corresponding 3D points at the
     same station, including the endpoints.
     """
-    if axis not in (0, 1, 2) or len(original_wires) != 2 or len(rebuilt_wires) != 2:
+    if axis not in (0, 1, 2) or (original_wires is not None and len(original_wires) != 2) or len(rebuilt_wires) != 2:
         raise ValueError("需要一个有效轴向以及原始、重构各两条分型线。")
     transverse = [coordinate for coordinate in range(3) if coordinate != axis]
     originals = end_planes(original, axis, transverse)
@@ -216,8 +216,12 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
     box = box_of(original)
     cap_error = cap_deviation(originals, rebuilds, box, transverse)
     stations = Stations(axis, *transverse, *originals)
-    source_wires = [WireStations(wire, stations) for wire in original_wires]
-    target_wires = wire_match(source_wires, [WireStations(wire, stations) for wire in rebuilt_wires])
+    # The three-face wall has no imprinted edges. Use its isoclines only
+    # to center the radial probes, independently of the former chord guides.
+    source_wires = [WireStations(wire, stations) for wire in (original_wires or rebuilt_wires)]
+    target_wires = []
+    if original_wires is not None:
+        target_wires = wire_match(source_wires, [WireStations(wire, stations) for wire in rebuilt_wires])
 
     intersectors = [IntCurvesFace_ShapeIntersector(), IntCurvesFace_ShapeIntersector()]
     for intersector, shape in zip(intersectors, (original, rebuilt), strict=True):
@@ -235,7 +239,7 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
     for fraction in locations:
         source_points = [wire.at(fraction) for wire in source_wires]
         rebuilt_points = [wire.at(fraction) for wire in target_wires]
-        for index, (p, q) in enumerate(zip(source_points, rebuilt_points, strict=True)):
+        for index, (p, q) in enumerate(zip(source_points, rebuilt_points)):
             if p is None or q is None:
                 failed_seams += 1
                 continue
@@ -271,7 +275,7 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
                     surface_abs = abs(radial)
                     surface_peak = (fraction, angle * 180 / pi, index + 1, radial)
 
-    for index, (old, new) in enumerate(zip(source_wires, target_wires, strict=True)):
+    for index, (old, new) in enumerate(zip(source_wires, target_wires)):
         for end in (0, 1):
             a, p = old.endpoint(end)
             b, q = new.endpoint(end)
@@ -287,7 +291,7 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
         raise ValueError(f"有 {failed_rays} 条径向测线缺少对应的原件和重构交点，无法可靠核对尺寸。")
     if failed_seams:
         raise ValueError(f"有 {failed_seams} 个分型线截面无法找到唯一对应的测点。")
-    return {
+    metrics = {
         "surface_deviation_mm": surface_abs,
         "surface_min_radial_delta_mm": surface_min,
         "surface_max_radial_delta_mm": surface_max,
@@ -296,6 +300,11 @@ def measure_parting(original, rebuilt, original_wires, rebuilt_wires, axis):
         "surface_failed_ray_count": failed_rays,
         "surface_deviation_location": surface_peak,
         "cap_deviation_mm": cap_error,
+    }
+    if original_wires is None:
+        return metrics
+    return {
+        **metrics,
         "seam_deviation_mm": seam_max,
         "seam_endpoint_deviation_mm": endpoint_max,
         "seam_sample_count": seam_count,

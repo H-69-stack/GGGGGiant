@@ -277,13 +277,15 @@ def test_batch_measure_multi_alg_stl_validation_db_and_cancel_clear(
 
     assert len(tasks) == 4
     by_key = {(t["filename"], t["algorithm"]): t for t in tasks}
-    assert by_key[("partB.stl", "C")]["status"] == "failed"
-    assert "不支持 STL" in by_key[("partB.stl", "C")]["error"]
+    # 新语义：算法 A 为型线法向（仅 STEP），STL 的 A 明确失败，C（中心线法向）正常完成。
+    assert by_key[("partB.stl", "A")]["status"] == "failed"
+    assert "不支持 STL" in by_key[("partB.stl", "A")]["error"]
+    assert by_key[("partB.stl", "C")]["status"] == "done"
 
     for key, expected_name in [
         (("partA.stp", "A"), "partA [A算法]"),
         (("partA.stp", "C"), "partA [C算法]"),
-        (("partB.stl", "A"), "partB [A算法]"),
+        (("partB.stl", "C"), "partB [C算法]"),
     ]:
         row = by_key[key]
         assert row["status"] == "done", row
@@ -294,7 +296,7 @@ def test_batch_measure_multi_alg_stl_validation_db_and_cancel_clear(
     list_res = client.get("/api/pp/tubes?origin=pp", headers=headers)
     assert list_res.status_code == 200
     saved_names = {t["显示名称"] for t in list_res.get_json()["tubes"]}
-    assert {"partA [A算法]", "partA [C算法]", "partB [A算法]"}.issubset(saved_names)
+    assert {"partA [A算法]", "partA [C算法]", "partB [C算法]"}.issubset(saved_names)
 
     load_res = client.post(
         "/api/pp/tubes/load",

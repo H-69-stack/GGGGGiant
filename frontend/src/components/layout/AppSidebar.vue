@@ -22,7 +22,7 @@
           <span>上传分析</span>
         </template>
         <el-menu-item index="/upload/introduction">模块介绍</el-menu-item>
-        <el-menu-item index="/upload/model">模型文件上传</el-menu-item>
+        <el-menu-item index="/upload/model" @click="appStore.requestUploadConfigPanel()">模型文件上传</el-menu-item>
         <el-menu-item index="/upload/batch">批量排队测量</el-menu-item>
       </el-sub-menu>
 

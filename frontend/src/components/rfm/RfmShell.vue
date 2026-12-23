@@ -84,21 +84,34 @@
       element-loading-background="rgba(255,255,255,0.85)"
     >
       <template #header><span>操作参数</span></template>
+      <el-alert
+        v-if="analysisAlarms.length"
+        :title="`测量报警：发现 ${analysisAlarms.length} 条异常，测量结果已标记“需复核”`"
+        type="error"
+        :closable="false"
+        show-icon
+        style="margin-bottom:10px"
+        data-testid="rfm-measurement-alarms"
+      >
+        <div v-for="(alarm, idx) in analysisAlarms" :key="`${alarm.code || 'ALARM'}-${alarm.side || ''}-${idx}`" class="rfm-alarm-line">
+          <strong>{{ alarm.title || '测量异常报警' }}</strong><span>：{{ alarm.reason }}</span>
+        </div>
+      </el-alert>
       <el-alert v-if="analysisWarnings" :title="analysisWarnings" type="warning" :closable="false" style="margin-bottom:12px" />
       <div v-if="props.operation === 'flattening' || props.operation === 'bending'" class="entity-route-row">
-        <span class="entity-route-label">4 面实体输出</span>
-        <el-tag type="success" size="small">原生光滑 4 面（双弧 xOy 两侧镜像分型）</el-tag>
-        <span class="entity-route-hint">已预处理至标准坐标系（小径端原点、大径端 +X、关于 xOy 面对称），直接输出 4 面闭合实体。</span>
+        <span class="entity-route-label">3 面实体输出</span>
+        <el-tag type="success" size="small">原生光滑 3 面（无分型线）</el-tag>
+        <span class="entity-route-hint">已预处理至标准坐标系（小径端原点、大径端 +X、关于 xOy 面对称），直接输出 3 面连续闭合实体（2 端面 + 1 完整侧壁）。</span>
       </div>
       <div v-else-if="props.operation === 'shaping'" class="entity-route-row">
         <span class="entity-route-label">成型算法</span>
-        <el-tag type="success" size="small">外壁实体分型 + 3 面整面芯轴（对齐坐标）</el-tag>
-        <span class="entity-route-hint">一次同步输出外径型腔实体与 3 面周期连续侧壁芯轴，共享对齐坐标系并执行拓扑与体积自检。</span>
+        <el-tag type="success" size="small">3 面连续外径型腔 + 3 面整面芯轴（无分型线）</el-tag>
+        <span class="entity-route-hint">一次同步输出 3 面连续外径型腔实体与 3 面周期连续侧壁芯轴，共享对齐坐标系并执行拓扑、轮廓与等斜度自检。</span>
       </div>
       <div v-else-if="props.operation === 'belling'" class="entity-route-row">
         <span class="entity-route-label">原生实体输出</span>
-        <el-tag type="success" size="small">3 面精确回转芯轴 + 4 面双半回转型腔（对齐坐标）</el-tag>
-        <span class="entity-route-hint">已统一对齐至标准 X 轴坐标系（小径端原点 O、大径端 +X、关于 xOy 对称），原生直出 3 面芯轴与 4 面型腔。</span>
+        <el-tag type="success" size="small">3 面精确回转芯轴 + 3 面光滑回转型腔（无分型线）</el-tag>
+        <span class="entity-route-hint">已统一对齐至标准 X 轴坐标系（小径端原点 O、大径端 +X、关于 xOy 对称），原生直出 3 面芯轴与 3 面型腔。</span>
       </div>
       <div v-else class="entity-route-row">
         <span class="entity-route-label">实体化路线</span>
@@ -107,13 +120,18 @@
         </el-select>
         <span class="entity-route-hint">{{ routeHint }}</span>
       </div>
-      <slot :config="config" />
+      <slot
+        :config="config"
+        :flattening-defaults="flatteningDefaults"
+        :generate-blocked="generateBlocked"
+        :block-reason="blockReason"
+      />
       <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
-        <el-button type="primary" @click="handleGenerate" :loading="generating">
+        <el-button type="primary" @click="handleGenerate" :loading="generating" :disabled="generateBlocked">
           {{ props.operation === 'belling' ? '生成芯轴与型腔' : props.operation === 'shaping' ? '生成外径型腔与芯轴' : '生成模型' }}
         </el-button>
-        <el-button v-if="sessionReady" @click="regenerate" :loading="generating">
+        <el-button v-if="sessionReady" @click="regenerate" :loading="generating" :disabled="generateBlocked">
           重新生成
         </el-button>
       </div>
@@ -128,9 +146,9 @@
         type="success"
         :closable="false"
         style="margin-bottom:10px"
-        :title="entityInfo.route === 'native'
-          ? `已生成原生光滑实体：${entityInfo.faces} 面 / ${entityInfo.solids} 实体 / 分型边 ${entityInfo.parting_edges} 条 / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³`
-          : `已实体化：路线 ${entityInfo.route}；${entityInfo.faces} 面 / ${entityInfo.solids} 实体 / 分型边 ${entityInfo.parting_edges} 条 / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³（原 ${fmtVolume(entityInfo.volume_before)} mm³）`"
+        :title="entityInfo.route === 'native' || entityInfo.route === 'outer_envelope'
+          ? `已生成原生光滑实体：${entityInfo.faces} 面 / ${entityInfo.solids} 实体${entityInfo.parting_edges > 0 ? ` / 分型边 ${entityInfo.parting_edges} 条` : ''} / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³`
+          : `已实体化：路线 ${entityInfo.route}；${entityInfo.faces} 面 / ${entityInfo.solids} 实体${entityInfo.parting_edges > 0 ? ` / 分型边 ${entityInfo.parting_edges} 条` : ''} / ${entityInfo.valid ? '实体有效' : '实体无效'}；体积 ${fmtVolume(entityInfo.volume_after)} mm³（原 ${fmtVolume(entityInfo.volume_before)} mm³）`"
         :description="entityDetail(entityInfo)"
       />
       <el-alert
@@ -144,7 +162,9 @@
       <p v-if="resultInfo.section_summary">
         截面/模型来源：{{ resultInfo.section_summary.source }}
         <template v-if="resultInfo.section_summary.stations">；原始站位：{{ resultInfo.section_summary.stations }} 个</template>
-        <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(2) }}</template>
+        <template v-if="resultInfo.section_summary.perimeter_offset_mm !== null && resultInfo.section_summary.perimeter_offset_mm !== undefined">；外径周长增量 ΔP：{{ Number(resultInfo.section_summary.perimeter_offset_mm).toFixed(2) }} mm</template>
+        <template v-if="resultInfo.section_summary.major_axis">；自动锁定长轴：{{ String(resultInfo.section_summary.major_axis).toUpperCase() }} 向，固定长轴 A0：{{ Number(resultInfo.section_summary.fixed_major_axis_mm).toFixed(2) }} mm</template>
+        <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(3) }}<template v-if="resultInfo.section_summary.default_k !== null && resultInfo.section_summary.default_k !== undefined">（默认 K_default：{{ Number(resultInfo.section_summary.default_k).toFixed(3) }}）</template></template>
         <template v-if="resultInfo.section_summary.press_axis">；压板方向：{{ String(resultInfo.section_summary.press_axis).toUpperCase() }}</template>
         <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template>。
       </p>
@@ -238,7 +258,7 @@
         </p>
         <el-tag v-if="entityCavityInfo?.applied && activePreviewTab === 'cavity'" type="success" size="small" style="margin-bottom:6px">
           <template v-if="entityCavityInfo.route === 'native'">
-            型腔已生成（原生 4 面双半回转）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体 / 分型边 {{ entityCavityInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
+            型腔已生成（3 面光滑回转体）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体{{ entityCavityInfo.parting_edges > 0 ? ` / 分型边 ${entityCavityInfo.parting_edges} 条` : '' }} / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
           </template>
           <template v-else>
             型腔已实体化（{{ entityCavityInfo.route }}）：{{ entityCavityInfo.faces }} 面 / {{ entityCavityInfo.solids }} 实体 / 分型边 {{ entityCavityInfo.parting_edges }} 条 / 体积 {{ fmtVolume(entityCavityInfo.volume_after) }} mm³
@@ -280,7 +300,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, reactive, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, ref, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRfmStore } from '@/stores/rfm'
 import { rfmApi } from '@/api/rfm'
@@ -309,6 +329,12 @@ const mandrelPreviewUrl = ref('')
 const mandrelPreviewKey = ref(0)
 const resultInfo = ref({ vertices: 0, faces: 0 })
 const analysisWarnings = ref('')
+const analysisAlarms = ref([])
+const flatteningDefaults = ref({ valid: true, warning: '', qa_warning: '' })
+const flatteningDefaultsLoading = ref(false)
+const flatteningDefaultsError = ref('')
+let flatteningDefaultsTimer = null
+let flatteningDefaultsSeq = 0
 const previewKey = ref(0)
 const outerPreviewKey = ref(0)
 const cavityPreviewKey = ref(0)
@@ -327,11 +353,27 @@ const config = reactive(
       mold_auto_size: true,
       mold_margin: 15,
       parting_mode: 'ab',
-      parting_topology: 'four',
+      parting_topology: 'three',
       parting_angle: 45.0,
     }
     : { mold_enabled: false, mold_auto_size: true, mold_margin: 15 }
 )
+const showFlatteningPanel = computed(() => (
+  props.operation === 'flattening'
+  || (props.operation === 'bending' && Boolean(config.flattening_executed))
+))
+const generateBlocked = computed(() => (
+  showFlatteningPanel.value
+  && (flatteningDefaults.value?.valid === false || Boolean(flatteningDefaultsError.value))
+))
+const blockReason = computed(() => {
+  if (!showFlatteningPanel.value) return ''
+  if (flatteningDefaultsError.value) return flatteningDefaultsError.value
+  if (flatteningDefaults.value?.valid === false) {
+    return flatteningDefaults.value.warning || '最大截面几何校验未通过，禁止生成'
+  }
+  return ''
+})
 const v1Task = ref(null)
 let v1Timer = null
 const cutaway = ref(true)
@@ -397,6 +439,13 @@ const shapingMeasureRows = computed(() => {
   if (pm.surface_deviation_mm !== undefined) {
     rows.push({ label: '拟合外壁最大径向偏差', value: `${Number(pm.surface_deviation_mm).toFixed(4)} mm` })
   }
+  if (Array.isArray(pm.end_outline_deviations_mm) && pm.end_outline_deviations_mm.length) {
+    const maxRim = Math.max(...pm.end_outline_deviations_mm.map((v) => Number(v) || 0))
+    rows.push({ label: '端面外轮廓最大偏差', value: `${maxRim.toFixed(5)} mm` })
+  }
+  if (pm.isocline_max_angle_deg !== undefined) {
+    rows.push({ label: 'Y 向 0° 等斜度偏差', value: `${Number(pm.isocline_max_angle_deg).toExponential(2)}°` })
+  }
   if (pm.seam_deviation_mm !== undefined) {
     rows.push({ label: '分型边最大偏差', value: `${Number(pm.seam_deviation_mm).toFixed(4)} mm` })
   }
@@ -428,7 +477,7 @@ function entityDetail(info) {
   const bits = []
   if (info.caliber) bits.push(`口径 ${info.caliber}`)
   if (info.source_part) bits.push(`源件 ${info.source_part}`)
-  if (info.direction) bits.push(`分型方向 ${Array.isArray(info.direction) ? info.direction.map(v => Number(v).toFixed(2)).join(', ') : info.direction}`)
+  if (info.direction) bits.push(`类型 ${Array.isArray(info.direction) ? info.direction.map(v => Number(v).toFixed(2)).join(', ') : info.direction}`)
   if (info.sections_used) bits.push(`参与重建 ${info.sections_used}/${info.sections_total ?? '?'} 个截面`)
   if (info.fallback) bits.push(`回退原因：${info.fallback}`)
   if (info.problems && info.problems.length) bits.push(`提示：${info.problems.join('；')}`)
@@ -460,11 +509,19 @@ watch(
     entityRoute.value = defaultEntityRoute()
     generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
+    analysisAlarms.value = []
+    flatteningDefaults.value = { valid: true, warning: '', qa_warning: '' }
+    flatteningDefaultsError.value = ''
+    if (flatteningDefaultsTimer) {
+      clearTimeout(flatteningDefaultsTimer)
+      flatteningDefaultsTimer = null
+    }
+    flatteningDefaultsSeq += 1
     for (const key of Object.keys(config)) delete config[key]
     Object.assign(config, { mold_enabled: false, mold_auto_size: true, mold_margin: 15 })
     if (props.operation === 'shaping') {
       config.parting_mode = 'ab'
-      config.parting_topology = 'four'
+      config.parting_topology = 'three'
       config.parting_angle = 45.0
     } else if (props.operation === 'belling') {
       config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
@@ -483,6 +540,7 @@ watch(
       config.num_sections = 200
       config.flattening_ratio = 1.0
       config.press_axis = 'y'
+      config.perimeter_offset_mm = 2.0
       config.canonical_align = true
     } else if (props.operation === 'bending') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
@@ -494,19 +552,44 @@ watch(
       config.flattening_allowance = 0
       config.flattening_ratio = 1.0
       config.press_axis = 'y'
+      config.perimeter_offset_mm = 2.0
       config.canonical_align = true
       const previous = rfmStore.processConfigs.flattening
       if (previous) {
-        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'total_length', 'num_sections']) {
+        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'perimeter_offset_mm', 'total_length', 'num_sections']) {
           if (previous[key] !== undefined) config[key] = previous[key]
         }
-        config.flattening_executed = true
       }
     }
     Object.assign(config, rfmStore.processConfigs[props.operation] || {})
+    if (props.operation === 'bending') {
+      // 每次进入或切换设计都从关闭开始；已保存配置只恢复其他压弯/压扁参数。
+      config.flattening_executed = false
+    }
+    if (props.operation === 'flattening' || props.operation === 'bending') {
+      if (config.perimeter_offset_mm === undefined || config.perimeter_offset_mm === null) config.perimeter_offset_mm = 2.0
+      if (config.flattening_allowance === undefined || config.flattening_allowance === null) config.flattening_allowance = 0
+    }
   },
   { immediate: true }
 )
+
+watch(
+  [
+    () => config.perimeter_offset_mm,
+    () => config.flattening_executed,
+    () => rfmStore.designRecord?.id,
+  ],
+  () => scheduleFlatteningDefaults(),
+  { immediate: true }
+)
+
+onActivated(() => {
+  // 压弯页被 keep-alive 缓存后再次进入，也必须重新从“先执行压扁工序”关闭开始。
+  if (props.operation === 'bending') {
+    config.flattening_executed = false
+  }
+})
 
 function stopV1Polling() {
   if (v1Timer) {
@@ -617,7 +700,70 @@ function onRouteChange() {
   stopV1Polling()
 }
 
-onBeforeUnmount(stopV1Polling)
+async function refreshFlatteningDefaults() {
+  if (!showFlatteningPanel.value) return
+  const designId = rfmStore.designRecord?.id
+  if (designId === undefined || designId === null || designId === '') return
+  const seq = ++flatteningDefaultsSeq
+  flatteningDefaultsLoading.value = true
+  try {
+    const res = await rfmApi.flatteningDefaults(
+      designId,
+      config.perimeter_offset_mm ?? 2.0,
+    )
+    if (seq !== flatteningDefaultsSeq) return
+    const data = res.data || {}
+    if (!data.success) throw new Error(data.message || '压扁参数预计算失败')
+    const previous = flatteningDefaults.value || {}
+    const oldDefaultK = Number(previous.default_k)
+    const currentK = Number(config.flattening_ratio)
+    if (data.valid && Number.isFinite(Number(data.default_k))) {
+      const kMin = Number(data.k_min)
+      const kMax = Number(data.k_max)
+      const followsDefault = !Number.isFinite(oldDefaultK)
+        || !Number.isFinite(currentK)
+        || Math.abs(currentK - oldDefaultK) <= 1e-6
+        || currentK < kMin - 1e-4
+        || currentK > kMax + 1e-4
+      if (followsDefault) config.flattening_ratio = Number(data.default_k)
+    }
+    if (data.press_axis && data.press_axis !== config.press_axis) {
+      config.press_axis = data.press_axis
+    }
+    flatteningDefaults.value = data
+    flatteningDefaultsError.value = ''
+  } catch (e) {
+    if (seq !== flatteningDefaultsSeq) return
+    const message = e?.response?.data?.message || e?.message || '压扁参数预计算失败'
+    flatteningDefaultsError.value = message
+    flatteningDefaults.value = {
+      ...(flatteningDefaults.value || {}),
+      valid: false,
+      warning: message,
+    }
+  } finally {
+    if (seq === flatteningDefaultsSeq) flatteningDefaultsLoading.value = false
+  }
+}
+
+function scheduleFlatteningDefaults(immediate = false) {
+  if (!showFlatteningPanel.value) return
+  if (flatteningDefaultsTimer) clearTimeout(flatteningDefaultsTimer)
+  flatteningDefaultsTimer = null
+  if (immediate) {
+    refreshFlatteningDefaults()
+    return
+  }
+  flatteningDefaultsTimer = setTimeout(() => {
+    flatteningDefaultsTimer = null
+    refreshFlatteningDefaults()
+  }, 300)
+}
+
+onBeforeUnmount(() => {
+  stopV1Polling()
+  if (flatteningDefaultsTimer) clearTimeout(flatteningDefaultsTimer)
+})
 
 async function onShapingStepPick(uploadFile) {
   const raw = uploadFile?.raw
@@ -631,7 +777,7 @@ async function onShapingStepPick(uploadFile) {
     shapingSessionId.value = res.data.session_id
     if (!config.parting_mode) {
       config.parting_mode = 'ab'
-      config.parting_topology = 'four'
+      config.parting_topology = 'three'
       config.parting_angle = 45.0
     }
     sessionReady.value = false
@@ -682,7 +828,15 @@ async function handleGenerate() {
       if (!userPickedRoute.value && initRes.data.default_entity_route) {
         entityRoute.value = initRes.data.default_entity_route
       }
-      analysisWarnings.value = (initRes.data.analysis_quality?.warnings || []).join('；')
+      analysisAlarms.value = Array.isArray(initRes.data.analysis_quality?.alarms)
+        ? initRes.data.analysis_quality.alarms.filter((item) => item && typeof item === 'object')
+        : []
+      const alarmTexts = new Set(
+        analysisAlarms.value.map((alarm) => `【${alarm.title || '测量报警'}】${alarm.reason || ''}`),
+      )
+      analysisWarnings.value = (initRes.data.analysis_quality?.warnings || [])
+        .filter((text) => !alarmTexts.has(text))
+        .join('；')
       if (props.operation === 'shaping' && initRes.data.source_step_error && !shapingUploadId.value) {
         shapingSourceError.value = initRes.data.source_step_error
         ElMessage.error(initRes.data.source_step_error)
@@ -697,6 +851,16 @@ async function handleGenerate() {
     const effectiveConfig = { ...baseConfig, ...config }
     if (!effectiveConfig.total_length && baseConfig.total_length) {
       effectiveConfig.total_length = baseConfig.total_length
+    }
+    if (showFlatteningPanel.value) {
+      await refreshFlatteningDefaults()
+      if (generateBlocked.value) {
+        ElMessage.error(blockReason.value || '最大截面几何校验未通过，禁止生成')
+        return
+      }
+      effectiveConfig.perimeter_offset_mm = config.perimeter_offset_mm
+      effectiveConfig.flattening_ratio = config.flattening_ratio
+      effectiveConfig.press_axis = config.press_axis
     }
     const processRes = await rfmApi.process(sid, effectiveConfig)
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
@@ -906,4 +1070,5 @@ async function handleDownloadCavity() {
 .v1-status-text { font-size: 12px; color: #606266; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .section-card { max-width: 1000px; }
 .viewer-wrap { margin-bottom: 12px; }
+.rfm-alarm-line { font-size: 12px; line-height: 1.65; color: #7a1a12; margin-top: 3px; word-break: break-word; }
 </style>

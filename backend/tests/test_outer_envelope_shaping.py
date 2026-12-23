@@ -34,7 +34,46 @@ def app_client():
 
 
 @pytest.mark.parametrize("part_name", ["H0A3Z2-DT", "24TK_2052-2", "24TK_1324-1"])
-def test_outer_cavity_ab_four_aligned_on_representative_parts(part_name: str):
+def test_outer_cavity_ab_three_aligned_on_representative_parts(part_name: str):
+    from core.rfm.outer_envelope import build_outer_cavity
+
+    stp = PARTS_DIR / f"{part_name}.stp"
+    if not stp.is_file():
+        pytest.skip(f"缺少测试 STEP：{stp}")
+
+    res = build_outer_cavity(
+        stp,
+        parting="ab",
+        parting_topology="three",
+        coordinates="aligned",
+        include_preview=True,
+    )
+    assert res.output_faces == 3
+    assert res.parting_edges == 0
+    assert res.parting_wires == 0
+    assert res.coordinates == "aligned"
+    assert abs(res.bbox[0]) < 1.0, f"{part_name} 小端未对齐至原点附近: bbox={res.bbox}"
+    assert res.bbox[3] > 200.0, f"{part_name} 大端未朝向 +X: bbox={res.bbox}"
+    assert res.output_volume_mm3 > res.source_volume_mm3
+
+    pm = res.parting_measurements
+    assert pm["surface_deviation_mm"] < 0.5
+    assert pm["cap_deviation_mm"] < 0.01
+    assert pm["isocline_max_angle_deg"] < 1e-5
+    assert len(pm["end_outline_deviations_mm"]) == 2
+
+    if part_name == "24TK_1324-1":
+        assert len(res.trim_cuts) >= 1, "24TK_1324-1 应自动触发非平面管口切平"
+
+    pv = res.preview_data
+    assert pv is not None
+    assert [p["kind"] for p in pv["parts"]] == ["shell", "caps"]
+    assert pv["lines"] == []
+    assert all(len(p["v"]) > 30 and len(p["t"]) > 30 for p in pv["parts"])
+
+
+@pytest.mark.parametrize("part_name", ["H0A3Z2-DT", "24TK_2052-2"])
+def test_outer_cavity_ab_four_aligned_legacy_compat(part_name: str):
     from core.rfm.outer_envelope import build_outer_cavity
 
     stp = PARTS_DIR / f"{part_name}.stp"
@@ -51,24 +90,8 @@ def test_outer_cavity_ab_four_aligned_on_representative_parts(part_name: str):
     assert res.output_faces == 4
     assert res.parting_edges == 2
     assert res.parting_wires == 2
-    assert res.coordinates == "aligned"
-    assert abs(res.bbox[0]) < 1.0, f"{part_name} 小端未对齐至原点附近: bbox={res.bbox}"
-    assert res.bbox[3] > 200.0, f"{part_name} 大端未朝向 +X: bbox={res.bbox}"
-    assert res.output_volume_mm3 > res.source_volume_mm3
-
-    pm = res.parting_measurements
-    assert pm["surface_deviation_mm"] < 0.5
-    assert pm["cap_deviation_mm"] < 0.01
-    assert pm["parting_mirror_sample_max_mm"] < 0.05
-
-    if part_name == "24TK_1324-1":
-        assert len(res.trim_cuts) >= 1, "24TK_1324-1 应自动触发非平面管口切平"
-
-    pv = res.preview_data
-    assert pv is not None
-    assert [p["kind"] for p in pv["parts"]] == ["wall_a", "wall_b", "caps"]
-    assert len(pv["lines"]) == 2
-    assert all(len(p["v"]) > 30 and len(p["t"]) > 30 for p in pv["parts"])
+    assert [p["kind"] for p in res.preview_data["parts"]] == ["wall_a", "wall_b", "caps"]
+    assert len(res.preview_data["lines"]) == 2
 
 
 def test_outer_cavity_modes_cd_exact_and_none_aligned():
@@ -118,7 +141,7 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
             "operation": "shaping",
             "config": {
                 "parting_mode": "ab",
-                "parting_topology": "four",
+                "parting_topology": "three",
                 "parting_angle": 45.0,
                 "mold_enabled": False,
             },
@@ -135,7 +158,7 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
             "session_id": sid,
             "config": {
                 "parting_mode": "ab",
-                "parting_topology": "four",
+                "parting_topology": "three",
                 "parting_angle": 45.0,
                 "mold_enabled": False,
             },
@@ -151,19 +174,22 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
     assert gen_res.status_code == 200, gen_res.get_data(as_text=True)
     gen_body = gen_res.get_json()
     assert gen_body["entity"]["route"] == "outer_envelope"
-    assert gen_body["entity"]["faces"] == 4
+    assert gen_body["entity"]["faces"] == 3
+    assert gen_body["entity"]["parting_edges"] == 0
     assert gen_body["entity"]["coordinates"] == "aligned"
+    assert gen_body["download_name"] == "24TK_2052-2_成型_外径形腔.step"
     assert gen_body["envelope_preview"] is not None
+    assert gen_body["envelope_preview"]["lines"] == []
 
     pv_res = client.get(f"/api/rfm/shaping-preview/{sid}", headers=headers)
     assert pv_res.status_code == 200
-    assert len(pv_res.get_json()["preview"]["parts"]) == 3
+    assert [p["kind"] for p in pv_res.get_json()["preview"]["parts"]] == ["shell", "caps"]
 
     dl_res = client.get(f"/api/rfm/download/{sid}", headers=headers)
     assert dl_res.status_code == 200
     valid_solid(read_step_buffer(dl_res.data))
 
-    # 2. 开启反切模具对新生成的外壁实体做反切
+    # 2. 开启反切模具对新生成的 3 面外壁实体做反切
     client.post(
         "/api/rfm/process",
         headers=headers,
@@ -171,7 +197,7 @@ def test_rfm_shaping_upload_generate_mold_and_error_handling(app_client):
             "session_id": sid,
             "config": {
                 "parting_mode": "ab",
-                "parting_topology": "four",
+                "parting_topology": "three",
                 "mold_enabled": True,
                 "mold_auto_size": True,
                 "mold_margin": 12,

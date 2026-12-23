@@ -2,7 +2,7 @@
 
 把 Giant 既有的两段上游能力收进流水线，并**去掉反切模具**：
 
-* :func:`measure`        STP → 截面测量（``core.pp.tube.analyze_tube``，算法 A，
+* :func:`measure`        STP → 截面测量（``core.pp.tube.analyze_tube``，算法 A（型线法向），
   ``sparse_step_mm=25.0``，端部口径 ``{"shape_extrapolation": "c1"|"v1"}``）。结果带缓存。
 * :func:`export_models`  截面 → :data:`core.entity.contracts.MODELS` 的 5 类模型 STEP。
 
@@ -345,12 +345,18 @@ def _cache_matches_options(
     if isinstance(seg_meta, dict) and seg_meta.get("enabled") is not None:
         if bool(seg_meta.get("enabled")) != bool(trim_large_straight):
             return False
-    if alg == "C":
+    if alg == "A":
         from ..pp.tube.profile_engine import normalize_profile_reference
         expected_mode = normalize_profile_reference(profile_reference)
         cached_mode = str((analysis.get("profile_lines") or {}).get("reference_mode") or "shorter").strip().lower()
         if cached_mode != expected_mode:
             return False
+        if not isinstance(analysis.get("profile_lines"), dict):
+            # 旧缓存的 A 为中心线法向；新算法 A 为型线法向，不能误复用。
+            return False
+    elif isinstance(analysis.get("profile_lines"), dict):
+        # 旧缓存的 C 为型线法向；新算法 C 为中心线法向，不能误复用。
+        return False
     return True
 
 
@@ -384,7 +390,7 @@ def measure(
     force
         True 时忽略缓存重测。
     algorithm
-        ``"A"`` / ``"B"``，透传 ``analyze_tube``。
+        ``"A"``（型线法向，默认）/ ``"B"``（纯垂直 X）/ ``"C"``（中心线法向），透传 ``analyze_tube``。
 
     返回
     ----

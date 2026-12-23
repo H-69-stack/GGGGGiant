@@ -627,12 +627,12 @@ def upload():
     save_path = os.path.join(PP_UPLOADS_DIR, secure_filename(file.filename))
     file.save(save_path)
 
-    # Algorithm selection (A=PCA-guided, B=fixed +X slice along [1,0,0], C=shorter xOy profile normal)
+    # Algorithm selection (A=xOy profile normal, B=fixed +X slice, C=PCA centerline normal)
     algorithm = (request.form.get('algorithm') or 'A').upper()
     if algorithm not in ('A', 'B', 'C'):
         algorithm = 'A'
-    if is_stl and algorithm == 'C':
-        return jsonify({'success': False, 'message': '算法 C（型线法向截面）仅支持 STEP 文件，不支持 STL'}), 400
+    if is_stl and algorithm == 'A':
+        return jsonify({'success': False, 'message': '算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL'}), 400
     try:
         from core.pp.tube.profile_engine import normalize_profile_reference
         profile_reference = normalize_profile_reference(request.form.get('profile_reference'))
@@ -808,6 +808,10 @@ def _public_batch_task(task: dict) -> dict:
         'centerline_length': task.get('centerline_length'),
         'sections_count': task.get('sections_count'),
         'recommended_segments': task.get('recommended_segments'),
+        'alarm_count': task.get('alarm_count', 0),
+        'alarm_titles': task.get('alarm_titles', []),
+        'alarm_reasons': task.get('alarm_reasons', []),
+        'requires_review': task.get('requires_review', False),
         'created_at': task.get('created_at'),
         'finished_at': task.get('finished_at'),
     }
@@ -909,6 +913,8 @@ def _run_batch_task(task_id: str) -> None:
         )
         length = round(float(session_results.get('centerline_length') or 0.0), 1)
         sections_count = len(session_results.get('sections_full') or [])
+        quality = session_results.get('analysis_quality') or {}
+        alarms = [a for a in (quality.get('alarms') or []) if isinstance(a, dict)]
         with _batch_lock:
             cur = _batch_tasks.get(task_id)
             if cur:
@@ -921,6 +927,10 @@ def _run_batch_task(task_id: str) -> None:
                 cur['centerline_length'] = length
                 cur['sections_count'] = sections_count
                 cur['recommended_segments'] = rec_segments
+                cur['alarm_count'] = len(alarms)
+                cur['alarm_titles'] = [str(a.get('title') or '') for a in alarms]
+                cur['alarm_reasons'] = [str(a.get('reason') or '') for a in alarms]
+                cur['requires_review'] = bool(quality.get('requires_review')) or bool(alarms)
                 cur['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
     except Exception as exc:
         logger.error("Batch measure task %s failed: %s", task_id, exc, exc_info=True)
@@ -1043,9 +1053,9 @@ def batch_measure_submit():
                 fail_reason = '当前环境未安装 cadquery/OCP，无法分析 STEP 文件'
             elif alg not in ('A', 'B', 'C'):
                 fail_reason = f'不支持的测量算法：{alg}'
-            elif is_stl and alg == 'C':
-                fail_reason = '算法 C（型线法向截面）仅支持 STEP 文件，不支持 STL'
-            elif profile_ref_err and alg == 'C':
+            elif is_stl and alg == 'A':
+                fail_reason = '算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL'
+            elif profile_ref_err and alg == 'A':
                 fail_reason = profile_ref_err
 
             record = {

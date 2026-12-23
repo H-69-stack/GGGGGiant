@@ -1,4 +1,4 @@
-"""STL tube analysis engine — implements algorithms A and B in one place.
+"""STL tube analysis engine — implements algorithms B and C in one place.
 
 Algorithm A PCA-rotates the mesh so the long axis aligns with +Z before the
 first slicing pass (then inverse-rotates back), followed by normal sections.
@@ -853,12 +853,17 @@ def _analyze_stl_fixed_x(mesh, *, sparse_step_mm, progress_callback):
 def analyze_stl_tube(
     file_path: str,
     *,
-    algorithm: str = "A",
+    algorithm: str = "C",
     sparse_step_mm: float = 25.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> dict:
     if trimesh is None:
         return {"error": "trimesh 未安装，无法分析 STL"}
+    algorithm = str(algorithm or "C").strip().upper()
+    if algorithm == "A":
+        return {"error": "算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL"}
+    if algorithm not in ("B", "C"):
+        return {"error": f"未知算法: {algorithm}"}
 
     t0 = time.monotonic()
     logger.info("analyze_stl_tube 开始: file=%s algorithm=%s", file_path, algorithm)
@@ -875,7 +880,7 @@ def analyze_stl_tube(
             _progress(progress_callback, 100, "算法 B：固定 X 实测完成")
             return out
 
-        if algorithm.upper() == "A":
+        if algorithm.upper() == "C":
             _progress(progress_callback, 6, "PCA 主轴对齐...")
             vertices = mesh.vertices
             center = vertices.mean(axis=0)
@@ -887,11 +892,7 @@ def analyze_stl_tube(
             inverse_translation = center
             slice_axis = "z"
         else:
-            _progress(progress_callback, 6, "B 算法：沿 +X 轴（法向 [1,0,0]）直接切片...")
-            work_mesh = mesh
-            inverse_rotation = None
-            inverse_translation = None
-            slice_axis = "x"
+            raise ValueError(f"未知算法: {algorithm}")
 
         bounds = work_mesh.bounds
         axis_idx = 0 if slice_axis == "x" else 2

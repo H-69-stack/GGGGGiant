@@ -398,15 +398,22 @@ def test_bending_api_bend_percent_validation_and_download_name(tmp_path, monkeyp
 
     length = 60.65
     angle = np.linspace(0.0, length / 120.0, 13)
+    section_perimeter = float(ellipse_perimeter(15.0, 10.0))
+    theta = np.arange(96) * 2 * np.pi / 96
+    radius = section_perimeter / (2.0 * np.pi)
+    outer = np.column_stack((radius * np.cos(theta), radius * np.sin(theta))).tolist()
     secs = []
     for i, a in enumerate(angle):
         s_val = float(a * 120.0)
         secs.append({
             'position': [float(120.0 * (1.0 - np.cos(a))), 0.0, float(120.0 * np.sin(a))],
             'cumulative_length': s_val,
-            'perimeter': float(ellipse_perimeter(15.0, 10.0)),
+            'perimeter': section_perimeter,
             'wall_thickness': 2.0,
             'measurement_status': 'measured',
+            'basis_u': [0.0, 0.0, 1.0],
+            'basis_v': [0.0, 1.0, 0.0],
+            'outer_2d': outer,
         })
     result = {'sections_full': secs, 'wall_thickness_data': rows(length=length), 'analysis_quality': {}}
     design = {'id': 9, 'source_file_name': 'TEST_TUBE.stp', 'params': {'LL': length, 'L1': 20.0}}
@@ -533,44 +540,82 @@ def test_canonicalize_centerline_xoy_places_small_end_at_origin_and_arch_positiv
     assert float(np.mean(aligned[:, 1])) > 0.0
 
 
-def test_canonical_flattening_k_ratio_from_large_end_native_4face_and_xoy_mirrored_parting(tmp_path):
+def _tapered_sections(data, *, positions=None):
+    """为工艺 tapered rows 构造带 outer_2d/basis 的规范截面（圆截面）。"""
+    sections = []
+    theta = np.arange(96) * 2 * np.pi / 96
+    for index, row in enumerate(data):
+        s_val = float(row['中心线长度(mm)'])
+        perimeter = float(row['外径周长(mm)'])
+        radius = perimeter / (2 * np.pi)
+        outer = np.column_stack((radius * np.cos(theta), radius * np.sin(theta))).tolist()
+        if positions is not None:
+            position = np.asarray(positions[index], float).tolist()
+        else:
+            # 规范坐标：小径端 x=0，大径端 x=200；rows 的 s=0 在大径端。
+            position = [200.0 - s_val, 0.0, 0.0]
+        sections.append({
+            'position': position,
+            'normal': [1.0, 0.0, 0.0],
+            'basis_u': [0.0, 1.0, 0.0],
+            'basis_v': [0.0, 0.0, 1.0],
+            'outer_2d': outer,
+            'cumulative_length': s_val,
+            'perimeter': perimeter,
+            'wall_thickness': 2.0,
+            'measurement_status': 'measured',
+        })
+    return sections
+
+
+def test_canonical_flattening_auto_long_axis_native_4face_and_xoy_mirrored_parting(tmp_path):
     from core.entity import checks as entity_checks
 
     data = _tapered_rows(200.0, 50.0, 30.0, 41)
-    for ratio, press_axis in ((1.6, 'y'), (0.65, 'y'), (1.5, 'z')):
-        proc = FlatteningProcessor()
-        proc.set_session_data(None, data)
-        proc.canonical_align = True
-        proc.flattening_ratio = ratio
-        proc.press_axis = press_axis
-        proc.flattening_length = 60.0
-        proc.transition_length = 40.0
-        proc.generate_model()
+    sections = _tapered_sections(data)
+    proc = FlatteningProcessor()
+    proc.set_session_data(None, data)
+    proc.set_sections(sections)
+    proc.canonical_align = True
+    proc.flattening_length = 60.0
+    proc.transition_length = 40.0
+    proc.num_sections = 200
+    proc.generate_model()
 
-        assert proc.native_four_face is True
-        valid_solid(proc.shape)
-        rec = entity_checks.inspect_shape(proc.shape)
-        assert rec.faces == 4
-        assert rec.solids == 1
-        assert rec.free_edges == 0
-        assert rec.parting_edges == 2
-        assert rec.valid is True
+    assert proc.native_three_face is True
+    valid_solid(proc.shape)
+    rec = entity_checks.inspect_shape(proc.shape)
+    assert rec.faces == 3
+    assert rec.solids == 1
+    assert rec.free_edges == 0
+    assert rec.parting_edges == 0
+    assert rec.valid is True
 
-        # 小径端在 x=0（圆，直径 30mm），大径端在 x=200（按 K 压扁，周长 50*pi）
-        assert proc.generated_centerline[0] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
-        assert proc.generated_centerline[-1] == pytest.approx([200.0, 0.0, 0.0], abs=1e-9)
-        assert proc.generated_axes[0] == pytest.approx([15.0, 15.0], rel=1e-6)
-        assert proc.generated_axes[-1, 0] / proc.generated_axes[-1, 1] == pytest.approx(ratio, rel=1e-5)
-        assert ellipse_perimeter(*proc.generated_axes[-1]) == pytest.approx(50.0 * np.pi, rel=1e-5)
+    # 圆形最大截面 ΔY=ΔZ=50 -> 自动锁定长轴 Y，压板方向 Z，A0=54。
+    info = proc.flattening_info
+    assert info['valid'] is True
+    assert proc.major_axis == 'y' and proc.press_axis == 'z'
+    assert info['fixed_major_axis_mm'] == pytest.approx(54.0, abs=1e-6)
+    k_default = proc.resolved_flattening_ratio
+    assert k_default == pytest.approx(info['default_k'])
 
-        # 两条分型线严格在 xOy 平面两侧（±Z）互为镜像
-        _assert_parting_edges_mirrored_across_xoy(proc.shape)
+    # 小径端在 x=0（增容后圆截面），大径端在 x=200（固定长轴 A0=54）。
+    assert proc.generated_centerline[0] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+    assert proc.generated_centerline[-1] == pytest.approx([200.0, 0.0, 0.0], abs=1e-9)
+    small_radius = (30.0 * np.pi + 2.0) / (2.0 * np.pi)
+    assert proc.generated_axes[0] == pytest.approx([small_radius, small_radius], rel=1e-6)
+    major_half, minor_half = proc.generated_axes[-1]
+    assert 2.0 * major_half == pytest.approx(54.0, rel=1e-6)
+    assert 2.0 * minor_half == pytest.approx(54.0 / k_default, rel=1e-6)
+    assert ellipse_perimeter(major_half, minor_half) == pytest.approx(50.0 * np.pi + 2.0, rel=1e-6)
 
-        # STEP 往返有效且体积守恒
-        step_file = tmp_path / f'flat_{ratio}_{press_axis}.step'
-        step_file.write_bytes(proc.get_step_bytes())
-        reread = valid_solid(read_shape(step_file))
-        assert volume(reread) == pytest.approx(volume(proc.shape), rel=1e-4)
+    # 3 面连续实体无分型边（STEP 往返保持 3 面闭合有效）
+    step_file = tmp_path / 'flat_auto.step'
+    step_file.write_bytes(proc.get_step_bytes())
+    reread = valid_solid(read_shape(step_file))
+    assert volume(reread) == pytest.approx(volume(proc.shape), rel=1e-4)
+    rr_rec = entity_checks.inspect_shape(reread)
+    assert rr_rec.faces == 3 and rr_rec.solids == 1 and rr_rec.free_edges == 0 and rr_rec.parting_edges == 0
 
 
 def test_canonical_bending_with_flattening_k_and_bend_percent_0_to_120_xoy_mirrored():
@@ -583,13 +628,13 @@ def test_canonical_bending_with_flattening_k_and_bend_percent_0_to_120_xoy_mirro
     raw = np.column_stack((r * np.sin(theta), r * (1.0 - np.cos(theta)), np.zeros_like(theta)))
     rot = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
     cl_world = raw @ rot.T + np.array([50.0, 20.0, -30.0])
+    sections = _tapered_sections(data, positions=cl_world)
 
     # 先跑标准压扁（0% 基准参照）
     flat = FlatteningProcessor()
     flat.set_session_data(None, data)
+    flat.set_sections(sections)
     flat.canonical_align = True
-    flat.flattening_ratio = 1.5
-    flat.press_axis = 'y'
     flat.flattening_length = 60.0
     flat.transition_length = 40.0
     flat.generate_model()
@@ -598,30 +643,27 @@ def test_canonical_bending_with_flattening_k_and_bend_percent_0_to_120_xoy_mirro
     for pct in (0, 50, 100, 120):
         bend = BendingProcessor()
         bend.set_session_data(cl_world, data)
+        bend.set_sections(sections)
         bend.canonical_align = True
         bend.flattening_executed = True
-        bend.flattening_ratio = 1.5
-        bend.press_axis = 'y'
         bend.flattening_length = 60.0
         bend.transition_length = 40.0
         bend.bend_percent = pct
         bend.generate_model()
 
-        assert bend.native_four_face is True
+        assert bend.native_three_face is True
         valid_solid(bend.shape)
         rec = entity_checks.inspect_shape(bend.shape)
-        assert rec.faces == 4
+        assert rec.faces == 3
         assert rec.solids == 1
         assert rec.free_edges == 0
-        assert rec.parting_edges == 2
+        assert rec.parting_edges == 0
         assert rec.valid is True
 
         # 小径端始终在原点、大径端朝 +X、整条中心线留在 xOy 平面（z ≈ 0）
         assert bend.generated_centerline[0] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
         assert bend.generated_centerline[-1, 0] > 150.0
         assert np.max(np.abs(bend.generated_centerline[:, 2])) < 1e-6
-        # 两条分型线始终位于 xOy 平面两侧（±Z）且互为镜像
-        _assert_parting_edges_mirrored_across_xoy(bend.shape)
         peak_y.append(float(np.max(bend.generated_centerline[:, 1])))
 
         if pct == 0:
@@ -646,39 +688,71 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     client = app.test_client()
 
     data = _tapered_rows(200.0, 50.0, 30.0, 41)
-    secs = [{'position': [0.0, 0.0, r['中心线长度(mm)']], 'cumulative_length': r['中心线长度(mm)'],
-             'perimeter': r['外径周长(mm)'], 'wall_thickness': 2.0, 'measurement_status': 'measured'}
-            for r in data]
+    theta = np.arange(96) * 2 * np.pi / 96
+    secs = []
+    for r in data:
+        perimeter = float(r['外径周长(mm)'])
+        radius = perimeter / (2 * np.pi)
+        outer = np.column_stack((radius * np.cos(theta), radius * np.sin(theta))).tolist()
+        secs.append({
+            'position': [0.0, 0.0, float(r['中心线长度(mm)'])],
+            'normal': [0.0, 0.0, 1.0],
+            'basis_u': [1.0, 0.0, 0.0],
+            'basis_v': [0.0, 1.0, 0.0],
+            'outer_2d': outer,
+            'cumulative_length': float(r['中心线长度(mm)']),
+            'perimeter': perimeter,
+            'wall_thickness': 2.0,
+            'measurement_status': 'measured',
+        })
     result = {'sections_full': secs, 'wall_thickness_data': data, 'analysis_quality': {}}
     design = {'id': 11, 'source_file_name': 'FLAT_TEST.stp', 'params': {'LL': 200.0, 'L1': 60.0}}
 
     with app.test_request_context():
         init_json = api._init(result, 'flattening', design).get_json()
     assert init_json['success']
-    assert init_json['config']['flattening_ratio'] == 1.0
-    assert init_json['config']['press_axis'] == 'y'
+    defaults = init_json['flattening_defaults']
+    assert defaults['valid'] is True
+    assert defaults['major_axis'] == 'y'
+    assert defaults['press_axis'] == 'z'
+    assert defaults['fixed_major_axis_mm'] == pytest.approx(54.0, abs=1e-6)
+    assert init_json['config']['flattening_ratio'] == pytest.approx(defaults['default_k'])
+    assert init_json['config']['press_axis'] == 'z'
+    assert init_json['config']['perimeter_offset_mm'] == pytest.approx(2.0)
+    assert init_json['config']['flattening_allowance'] == pytest.approx(0.0)
     assert init_json['config']['canonical_align'] is True
+    assert init_json['qa_applied'] is False
+    assert '尚未完成形线 QA 确认' in init_json['qa_warning']
     sid = init_json['session_id']
 
-    # 参数校验：非法扁度和压板方向返回 400
+    # 参数校验：非法/超出 K_default±0.3 的扁度、非法压板方向返回 400
     assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'flattening_ratio': 0.05}}).status_code == 400
     assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'flattening_ratio': 12.0}}).status_code == 400
+    assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {
+        'flattening_ratio': defaults['default_k'] + 0.31,
+    }}).status_code == 400
     assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'press_axis': 'w'}}).status_code == 400
+    assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'perimeter_offset_mm': 0.99}}).status_code == 400
+    assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'perimeter_offset_mm': 8.01}}).status_code == 400
 
-    # 正常配置并生成：原生 4 面实体，不依赖 pipe
+    # 正常配置并生成：原生 3 面连续实体（无分型线），不依赖 pipe
+    chosen_k = defaults['default_k'] + 0.1
     assert client.post('/api/rfm/process', json={
         'session_id': sid,
-        'config': {'flattening_ratio': 1.5, 'press_axis': 'y', 'flattening_length': 60.0, 'transition_length': 40.0},
+        'config': {'flattening_ratio': chosen_k, 'press_axis': 'y', 'flattening_length': 60.0, 'transition_length': 40.0},
     }).status_code == 200
     gen = client.post('/api/rfm/generate', json={'session_id': sid})
     assert gen.status_code == 200, gen.json
     assert gen.json['entity']['applied'] is True
     assert gen.json['entity']['route'] == 'native'
-    assert gen.json['entity']['faces'] == 4
+    assert gen.json['entity']['faces'] == 3
     assert gen.json['entity']['solids'] == 1
-    assert gen.json['entity']['parting_edges'] == 2
+    assert gen.json['entity']['parting_edges'] == 0
     assert gen.json['entity']['valid'] is True
-    assert gen.json['section_summary']['flattening_ratio'] == pytest.approx(1.5)
-    assert gen.json['section_summary']['press_axis'] == 'y'
-
-
+    summary = gen.json['section_summary']
+    assert summary['flattening_ratio'] == pytest.approx(chosen_k)
+    assert summary['press_axis'] == 'z'
+    assert summary['major_axis'] == 'y'
+    assert summary['fixed_major_axis_mm'] == pytest.approx(54.0)
+    assert summary['default_k'] == pytest.approx(defaults['default_k'])
+    assert summary['perimeter_offset_mm'] == pytest.approx(2.0)

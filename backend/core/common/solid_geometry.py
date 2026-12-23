@@ -500,6 +500,14 @@ def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None, fi
     return shape
 
 
+def revolve_smooth_cavity_three_face(x_vals, r_vals):
+    """原生 OCC 单一低节点 C2 母线绕 +X 完整回转 2π，直出严格 3 面闭合扩口腔体实体。
+
+    1 张连续回转侧壁 + 2 个平面端盖，0 分型边，与扩口芯轴共享同一套 X 轴标准坐标系。
+    """
+    return revolve_smooth_mandrel(x_vals, r_vals, axis='x')
+
+
 def revolve_smooth_cavity_four_face(x_vals, r_vals):
     """原生 OCC 双半回转 + 独立 NURBS 侧面生成标准 X 轴 4 面扩口腔体实体。
 

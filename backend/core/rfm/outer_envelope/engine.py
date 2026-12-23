@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 PARTING_MODES = ("ab", "cd", "none")
-PARTING_TOPOLOGIES = ("four", "exact")
+PARTING_TOPOLOGIES = ("three", "four", "exact")
 COORDINATE_MODES = ("aligned", "unchanged", "original")
 
 
@@ -560,7 +560,20 @@ def build_preview_payload(
     faces = [TopoDS.Face_s(face) for face in subshapes(solid, TopAbs_FACE)]
     parts: list[dict[str, Any]] = []
     four_faces = parting_mode != "none" and parting_topology == "four"
-    if four_faces:
+    three_faces = parting_mode != "none" and parting_topology == "three"
+    if three_faces:
+        caps, walls = [], []
+        for face in faces:
+            if BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane:
+                caps.append(face)
+            else:
+                walls.append(face)
+        if len(walls) == 1 and len(caps) == 2:
+            parts.append(_mesh_faces_json(walls, "shell"))
+            parts.append(_mesh_faces_json(caps, "caps"))
+        else:
+            parts.append(_mesh_faces_json(faces, "shell"))
+    elif four_faces:
         caps, walls = [], []
         for face in faces:
             if BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane:
@@ -659,22 +672,27 @@ def build_outer_cavity(
     *,
     parting: str = "ab",
     angle: float = 45.0,
-    parting_topology: str = "four",
+    parting_topology: str = "three",
     coordinates: str = "aligned",
     progress: Optional[Callable[[str], None]] = None,
     include_preview: bool = True,
 ) -> OuterCavityResult:
-    """从原始 STEP 管件直接提取外壁并重建外径型腔实体（默认统一对齐坐标）。"""
+    """从原始 STEP 管件直接提取外壁并重建外径型腔实体（默认 3 面连续实体 + 对齐坐标）。"""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
 
     parting = str(parting or "ab").strip().lower()
-    parting_topology = str(parting_topology or "four").strip().lower()
+    parting_topology = str(parting_topology or "three").strip().lower()
     coordinates = str(coordinates or "aligned").strip().lower()
     if parting not in PARTING_MODES:
         raise EnvelopeError("分型模式仅支持 ab（1–2 最长竖直线段）、cd（C–D 斜对角）或 none（仅外壁实体）。")
-    if parting_topology not in PARTING_TOPOLOGIES:
-        raise EnvelopeError("输出结构仅支持 four（四面实体）或 exact（保留原曲面）。")
+    isocline = parting != "none" and parting_topology == "three"
+    if isocline:
+        if parting != "ab" or coordinates not in {"aligned", "unchanged"}:
+            raise EnvelopeError("三面连续型腔仅适用于 1–2 方向及对齐坐标。")
+        coordinates = "aligned"
+    elif parting != "none" and parting_topology not in {"four", "exact"}:
+        raise EnvelopeError("输出结构仅支持 three（三面实体）、four（四面实体）或 exact（保留原曲面）。")
     if coordinates not in COORDINATE_MODES:
         raise EnvelopeError("坐标输出仅支持 aligned / unchanged / original。")
     if parting == "cd" and (not isfinite(float(angle)) or not 0 < abs(float(angle)) < 90):
@@ -704,11 +722,17 @@ def build_outer_cavity(
     envelope = output
     wires: list[Any] = []
     measurements: dict[str, Any] = {}
-    rebuilt = parting != "none" and parting_topology == "four"
+    rebuilt = parting != "none" and parting_topology in {"three", "four"}
     axis = 0
     source_wires: list[Any] = []
 
-    if parting != "none":
+    if isocline:
+        from .four_face_parting import check_end_outlines
+        from .isocline_cavity import build_cavity, trace_isoclines
+
+        axis = 0
+        output = build_cavity(envelope, lambda text: _emit(progress, text))
+    elif parting != "none":
         axis = 0 if motion is not None else pick_axis(output)
         if parting == "ab":
             from .tube_symmetry import symmetry_chord_parting
@@ -738,8 +762,9 @@ def build_outer_cavity(
             output, wires = imprint_parting(envelope, sheet, wires, axis)
 
     output_count = len(list(subshapes(output, TopAbs_FACE)))
-    if rebuilt and output_count != 4:
-        raise EnvelopeError(f"未生成要求的四面实体，当前检测到 {output_count} 个面。")
+    expected_faces = 3 if isocline else 4
+    if rebuilt and output_count != expected_faces:
+        raise EnvelopeError(f"未生成要求的 {expected_faces} 面实体，当前检测到 {output_count} 个面。")
 
     _emit(progress, "正在导出并回读核对 STEP 拓扑与体积…")
     data = write_step(output)
@@ -747,7 +772,13 @@ def build_outer_cavity(
     reloaded = checked_solid(assembled)
     if len(list(subshapes(reloaded, TopAbs_FACE))) != output_count:
         raise EnvelopeError("重新读入输出 STEP 时，检测到曲面数发生变化。")
-    if wires:
+    if isocline:
+        if free_edge_count(assembled, reloaded):
+            raise EnvelopeError("三面型腔中含有游离边。")
+        _emit(progress, "正在从回读的 STEP 侧壁追踪 Y 向 0° 等斜度线…")
+        wires, iso_metrics = trace_isoclines(reloaded)
+        measurements.update(iso_metrics)
+    elif wires:
         if free_edge_count(assembled, reloaded):
             raise EnvelopeError("重新读入的 STEP 含有游离边。")
         if rebuilt:
@@ -758,7 +789,7 @@ def build_outer_cavity(
             from .surface_parting import recover_parting
 
             wires = recover_parting(reloaded, wires, axis)
-    edge_count = sum(len(list(subshapes(wire, TopAbs_EDGE))) for wire in wires)
+    edge_count = 0 if isocline else sum(len(list(subshapes(wire, TopAbs_EDGE))) for wire in wires)
     if rebuilt:
         volume = solid_volume(output)
     roundtrip_volume = solid_volume(reloaded)
@@ -793,7 +824,7 @@ def build_outer_cavity(
                     recover_parting(checked_in_aligned, wires, axis)
         elif cuts or (not rebuilt and any(opening.inner_wire is not None for opening in openings)):
             original_frame_body = transformed(reloaded, inverse)
-        if parting == "ab" and wires:
+        if parting == "ab" and wires and not isocline:
             from .tube_alignment import mirror_gap
 
             measurements["parting_mirror_sample_max_mm"] = round(float(mirror_gap(wires)), 6)
@@ -807,8 +838,13 @@ def build_outer_cavity(
     if rebuilt:
         from .parting_measure import measure_parting
 
-        _emit(progress, "正在核对四面实体的端面、外壁和分型边偏差…")
-        measurements.update(measure_parting(envelope, reloaded, source_wires, wires, axis))
+        if isocline:
+            _emit(progress, "正在核对三面实体的端面轮廓与外壁截面偏差…")
+            measurements["end_outline_deviations_mm"] = check_end_outlines(envelope, reloaded, axis)
+            measurements.update(measure_parting(envelope, reloaded, None, wires, axis))
+        else:
+            _emit(progress, "正在核对四面实体的端面、外壁和分型边偏差…")
+            measurements.update(measure_parting(envelope, reloaded, source_wires, wires, axis))
 
     if cuts or any(opening.inner_wire is not None for opening in openings):
         _emit(progress, "正在核对原外壁实体和管件的包含关系…" if rebuilt else "正在核对封口和管件的包含关系…")
@@ -821,11 +857,13 @@ def build_outer_cavity(
     final_total_edges = len(list(subshapes(final_shape, TopAbs_EDGE)))
     final_bbox = [round(float(v), 3) for v in bounds(final_shape)]
 
+    # 3 面连续实体对外不暴露分型线：STEP 零分型边、预览纯净无分型线
+    public_wires = [] if isocline else wires
     preview_data = None
     if include_preview:
         preview_data = build_preview_payload(
             reloaded,
-            wires,
+            public_wires,
             parting_mode=parting,
             parting_topology=parting_topology if parting != "none" else None,
             angle=float(angle) if parting == "cd" else None,
@@ -834,7 +872,7 @@ def build_outer_cavity(
     return OuterCavityResult(
         shape=final_shape,
         step_bytes=final_data,
-        wires=wires,
+        wires=public_wires,
         parting_mode=parting,
         parting_topology=parting_topology if parting != "none" else None,
         parting_angle_deg=float(angle) if parting == "cd" else None,
@@ -846,7 +884,7 @@ def build_outer_cavity(
         output_faces=output_count,
         output_edges=final_total_edges,
         parting_edges=edge_count,
-        parting_wires=len(wires),
+        parting_wires=0 if isocline else len(public_wires),
         source_volume_mm3=source_volume,
         tube_volume_mm3=tube_volume,
         output_volume_mm3=roundtrip_volume,

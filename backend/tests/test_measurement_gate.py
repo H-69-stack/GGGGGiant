@@ -4,7 +4,7 @@ import unittest
 from api.rfm import check_measurement_quality, measurement_review_summary
 
 
-def results(count, normal=None, wall=None, rejected=None, acknowledged=False, sections=None):
+def results(count, normal=None, wall=None, rejected=None, acknowledged=False, sections=None, qa_status=None):
     quality = {'review_station_count': count}
     if normal is not None:
         quality['max_normal_deviation_deg'] = normal
@@ -12,10 +12,13 @@ def results(count, normal=None, wall=None, rejected=None, acknowledged=False, se
         quality['rejected_sections'] = rejected
     if acknowledged:
         quality['review_acknowledged'] = True
-    return {
+    payload = {
         'analysis_quality': quality,
         'sections_full': sections or [],
     }
+    if qa_status:
+        payload['qa'] = {'status': qa_status}
+    return payload
 
 
 def flagged(normal, wall_min=1.4, wall=1.5, residual=0.03):
@@ -52,10 +55,39 @@ class MeasurementGateTests(unittest.TestCase):
             results(1, 2.16, acknowledged=True, sections=flagged(2.16)))
         self.assertTrue(info['acknowledged'])
 
-    def test_rejected_sections_still_block_after_acknowledgement(self):
+    def test_single_endpoint_rejected_auto_passes(self):
+        secs = [{'measurement_status': 'measured'} for _ in range(30)]
+        info = check_measurement_quality(
+            results(0, rejected=[{'index': 0, 'reason': 'custom_plane_no_valid_two_loop_section'}], sections=secs))
+        self.assertTrue(info.get('endpoint_rejected_only'))
+        self.assertTrue(info.get('auto_passed'))
+
+    def test_interior_rejected_blocks_until_acknowledged_or_qa_pass(self):
+        secs = [{'measurement_status': 'measured'} for _ in range(30)]
+        mid_rej = [{'index': 15, 'reason': 'open_contour'}]
         with self.assertRaises(ValueError):
-            check_measurement_quality(
-                results(0, rejected=[{'reason': 'open_contour'}], acknowledged=True))
+            check_measurement_quality(results(0, rejected=mid_rej, sections=secs))
+
+        info_ack = check_measurement_quality(results(0, rejected=mid_rej, acknowledged=True, sections=secs))
+        self.assertTrue(info_ack['acknowledged'])
+
+        info_qa = check_measurement_quality(results(0, rejected=mid_rej, qa_status='QA_PASS', sections=secs))
+        self.assertTrue(info_qa.get('qa_passed_override'))
+
+    def test_many_rejected_sections_still_block_after_acknowledgement(self):
+        secs = [{'measurement_status': 'measured'} for _ in range(30)]
+        many = [{'index': i, 'reason': 'open_contour'} for i in range(5)]
+        with self.assertRaises(ValueError):
+            check_measurement_quality(results(0, rejected=many, acknowledged=True, sections=secs))
+        with self.assertRaises(ValueError):
+            check_measurement_quality(results(0, rejected=many, qa_status='QA_PASS', sections=secs))
+
+    def test_rejected_without_index_allows_operator_acknowledgement(self):
+        with self.assertRaises(ValueError):
+            check_measurement_quality(results(0, rejected=[{'reason': 'open_contour'}]))
+        info = check_measurement_quality(
+            results(0, rejected=[{'reason': 'open_contour'}], acknowledged=True))
+        self.assertTrue(info['acknowledged'])
 
     def test_thin_wall_never_auto_passes(self):
         with self.assertRaises(ValueError):

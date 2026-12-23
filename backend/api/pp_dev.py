@@ -251,7 +251,7 @@ def dev_load_fixture():
             "message": "只允许加载 tests/fixtures/stp 下的 .stp/.step 文件名。",
         }), 400
     algorithm = (body.get("algorithm") or "A").upper()
-    if algorithm not in ("A", "B"):
+    if algorithm not in ("A", "B", "C"):
         algorithm = "A"
     try:
         sparse = float(body.get("sparse_step_mm") or 25.0)

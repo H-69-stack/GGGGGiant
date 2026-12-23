@@ -62,16 +62,16 @@
       <div v-if="pendingFiles.length" class="bulk-toolbar">
         <div class="bulk-group">
           <span class="bulk-label">一键批量勾选算法：</span>
-          <el-button size="small" @click="toggleBulkAlg('A', true)">全选 A</el-button>
+          <el-button size="small" @click="toggleBulkAlg('A', true)">全选 A (STEP)</el-button>
           <el-button size="small" @click="toggleBulkAlg('B', true)">全选 B</el-button>
-          <el-button size="small" @click="toggleBulkAlg('C', true)">全选 C (STEP)</el-button>
-          <el-button size="small" @click="setAllAlgOnlyA">仅勾 A（默认）</el-button>
+          <el-button size="small" @click="toggleBulkAlg('C', true)">全选 C</el-button>
+          <el-button size="small" @click="setAllAlgOnlyA">恢复默认（STEP→A / STL→C）</el-button>
         </div>
         <div class="bulk-group">
           <span class="bulk-label">一键直管段分离：</span>
           <el-button size="small" @click="setAllTrimStraight(true)">全部开启</el-button>
           <el-button size="small" @click="setAllTrimStraight(false)">全部关闭</el-button>
-          <span class="bulk-label" style="margin-left: 8px">C 算法参考线：</span>
+          <span class="bulk-label" style="margin-left: 8px">A 算法参考线：</span>
           <el-select
             v-model="bulkProfileRef"
             size="small"
@@ -109,17 +109,17 @@
         <el-table-column label="测量算法（可多选）" min-width="290">
           <template #default="{ row }">
             <el-checkbox-group v-model="row.algorithms" size="small">
-              <el-checkbox value="A">A：中心线法向</el-checkbox>
+              <el-checkbox value="A" :disabled="row.isStl">A：型线法向</el-checkbox>
               <el-checkbox value="B">B：+X向切片</el-checkbox>
-              <el-checkbox value="C" :disabled="row.isStl">C：型线法向</el-checkbox>
+              <el-checkbox value="C">C：中心线法向</el-checkbox>
             </el-checkbox-group>
           </template>
         </el-table-column>
 
-        <el-table-column label="C 算法基准型线" width="155">
+        <el-table-column label="A 算法基准型线" width="155">
           <template #default="{ row }">
             <el-select
-              v-if="row.algorithms.includes('C')"
+              v-if="row.algorithms.includes('A')"
               v-model="row.profileReference"
               size="small"
               style="width: 132px"
@@ -172,6 +172,9 @@
             <el-tag v-if="statusCounts.running" size="small" type="warning">测量中 {{ statusCounts.running }}</el-tag>
             <el-tag v-if="statusCounts.queued" size="small" type="info">排队中 {{ statusCounts.queued }}</el-tag>
             <el-tag v-if="statusCounts.done" size="small" type="success">已入库 {{ statusCounts.done }}</el-tag>
+            <el-tag v-if="alarmTaskCount" size="small" type="danger" effect="dark" data-testid="batch-alarm-count">
+              含报警需复核 {{ alarmTaskCount }}
+            </el-tag>
             <el-tag v-if="statusCounts.failed" size="small" type="danger">失败 {{ statusCounts.failed }}</el-tag>
           </div>
           <div class="card-head-actions">
@@ -243,6 +246,19 @@
               {{ row.display_name }} · L {{ Number(row.centerline_length || 0).toFixed(1) }} mm ·
               {{ row.sections_count || 0 }} 截面
               <template v-if="row.recommended_segments"> · 推荐 {{ row.recommended_segments }} 段壁厚</template>
+              <span
+                v-if="row.alarm_count"
+                class="batch-alarm-chip"
+                role="alert"
+                :data-testid="`batch-alarm-${row.task_id}`"
+              >报警 {{ row.alarm_count }} 条 · 需复核</span>
+              <template v-if="row.alarm_count">
+                <span
+                  v-for="(reason, idx) in (row.alarm_reasons || [])"
+                  :key="idx"
+                  class="batch-alarm-reason"
+                >{{ row.alarm_titles?.[idx] ? `【${row.alarm_titles[idx]}】` : '' }}{{ reason }}</span>
+              </template>
             </span>
             <span v-else class="muted-text">{{ row.message || '—' }}</span>
           </template>
@@ -318,6 +334,10 @@ const statusCounts = computed(() => {
   return counts
 })
 
+const alarmTaskCount = computed(() =>
+  tasks.value.filter((t) => t.status === 'done' && Number(t.alarm_count || 0) > 0).length,
+)
+
 function fmtSize(bytes) {
   const n = Number(bytes || 0)
   if (n < 1024) return `${n} B`
@@ -336,16 +356,20 @@ function onPickFile(uploadFile) {
   }
   const dup = pendingFiles.value.some((p) => p.name === name && p.size === raw.size)
   if (dup) return
+  const isStl = ext === 'stl'
   pendingFiles.value.push({
     key: `${name}_${raw.size}_${Date.now()}_${Math.random()}`,
     raw,
     name,
     size: raw.size,
-    isStl: ext === 'stl',
-    algorithms: ['A'],
+    isStl,
+    algorithms: isStl ? ['C'] : ['A'],
     profileReference: bulkProfileRef.value || 'shorter',
     trimLargeStraight: true,
   })
+  if (isStl) {
+    ElMessage.info('STL 不支持算法 A（型线法向），已自动切换为算法 C（中心线法向）')
+  }
 }
 
 function removePending(index) {
@@ -358,7 +382,7 @@ function clearPending() {
 
 function toggleBulkAlg(alg, checked) {
   for (const item of pendingFiles.value) {
-    if (alg === 'C' && item.isStl) continue
+    if (alg === 'A' && item.isStl) continue
     const set = new Set(item.algorithms || [])
     if (checked) set.add(alg)
     else set.delete(alg)
@@ -368,7 +392,7 @@ function toggleBulkAlg(alg, checked) {
 
 function setAllAlgOnlyA() {
   for (const item of pendingFiles.value) {
-    item.algorithms = ['A']
+    item.algorithms = item.isStl ? ['C'] : ['A']
   }
 }
 
@@ -651,5 +675,30 @@ onUnmounted(() => {
 .done-summary {
   color: #303133;
   font-size: 12px;
+}
+.batch-alarm-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid #d92d20;
+  background: #d92d20;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.batch-alarm-reason {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-left: 3px solid #d92d20;
+  background: #fff4f2;
+  color: #912018;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: normal;
+  word-break: break-word;
 }
 </style>

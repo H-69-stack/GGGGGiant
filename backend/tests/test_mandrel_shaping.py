@@ -232,3 +232,36 @@ def test_entity_pipeline_mandrel_route_and_checks(tmp_path):
     rec = checks.inspect_step(res.step)
     checks.merge_check(res, rec)
     assert checks.hard_issues(res) == []
+
+
+def test_build_mandrel_2052_2_no_surface_fold_and_low_error():
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_BSplineSurface
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopoDS import TopoDS
+    from core.rfm.mandrel import build_mandrel_solid
+    from core.rfm.mandrel.continuous_wall import _check_surface_regularity
+    from core.rfm.mandrel.engine import subshapes
+
+    stp = PARTS_DIR / "24TK_2052-2.stp"
+    if not stp.is_file():
+        pytest.skip(f"缺少测试 STEP：{stp}")
+
+    res = build_mandrel_solid(stp, coordinates="aligned", include_preview=False)
+    assert res.faces == 3
+    assert res.side_faces == 1
+    assert res.volume_mm3 > 0
+    assert res.fit_max_mm is not None and res.fit_max_mm < 0.02
+    assert res.fit_unmatched_rays <= 2
+
+    bspline = None
+    for shape in subshapes(res.shape, TopAbs_FACE):
+        surf = BRepAdaptor_Surface(TopoDS.Face_s(shape))
+        if surf.GetType() == GeomAbs_BSplineSurface:
+            bspline = surf.BSpline()
+            break
+    assert bspline is not None
+    reg = _check_surface_regularity(bspline)
+    assert reg["ok"] is True, reg
+    assert reg["min_dot_v"] > 0.5, reg
+    assert reg["min_dot_u"] > 0.5, reg

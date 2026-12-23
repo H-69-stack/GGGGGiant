@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from collections import Counter
 from typing import Callable, Optional
@@ -12,12 +11,19 @@ import numpy as np
 from .brep_engine import _run_sections, section_record
 from .brep_sections import read_shape, section_shape
 from .canonical import shape_bounding_box
-from .end_treatment import planar_end_faces
 from .geometry import sparse_indices_by_arc_length
+from .measurement_alarms import inspect_b_end_faces
 from .section_pool import section_pool
 from .station_plan import station_step_mm
 
 logger = logging.getLogger(__name__)
+
+# On an abnormal end face B may proceed with reference-only fixed-X data
+# even if the first/last stations are empty, but it still must cover most of
+# the X span.  Genuinely unsuitable geometry (e.g. a strongly bent elbow, which
+# covers well under 90%) stays a hard rejection.
+B_END_FACE_DEGRADED_MIN_COVERAGE = 0.90
+B_END_RETRY_INSETS_MM = (0.25, 0.5, 0.8)
 
 
 def _progress(callback, pct, message):
@@ -170,7 +176,70 @@ def _fixed_x_grid(bounds, step_mm):
     return np.r_[xs, float(bounds[0]) + 0.1]
 
 
-def validate_fixed_x_coverage(xs, valid_mask):
+def _recover_failed_end_stations(shape, xs, results, bbox, step_mm):
+    """Retry failed first/last fixed-X stations slightly inward.
+
+    Algorithm B places the two outer stations only 0.1 mm inside the X bounds.
+    When an end chamfer or slight tilt causes ``section_shape`` to miss a valid
+    two-loop section right on the rim, stepping inward within the first grid
+    interval recovers a clean measured station without skipping past its
+    neighbor.
+    """
+    xs_out = np.array(xs, dtype=float, copy=True)
+    results_out = list(results)
+    recoveries = []
+    if len(xs_out) < 3 or len(results_out) != len(xs_out):
+        return xs_out, results_out, recoveries
+    del step_mm  # bounds check uses actual neighboring station positions
+    x_min = float(bbox[0])
+    x_max = float(bbox[3])
+    normal = np.array([-1.0, 0.0, 0.0])
+    min_gap = 0.05
+    endpoints = (
+        (0, "large"),
+        (len(xs_out) - 1, "small"),
+    )
+    for idx, side in endpoints:
+        if results_out[idx].get("valid", True):
+            continue
+        orig_x = float(xs_out[idx])
+        for inset in B_END_RETRY_INSETS_MM:
+            if side == "large":
+                x_try = x_max - float(inset)
+                if not (x_try > float(xs_out[1]) + min_gap):
+                    continue
+            else:
+                x_try = x_min + float(inset)
+                if not (x_try < float(xs_out[-2]) - min_gap):
+                    continue
+            sec = section_shape(
+                shape,
+                np.array([x_try, 0.0, 0.0]),
+                normal,
+                details=True,
+                deflection=0.0005,
+            )
+            if sec.get("valid"):
+                sec = dict(sec)
+                sec["measurement_source"] = "local_ocp_end_inset_recovery"
+                sec["plane_offset_mm"] = float(abs(x_try - orig_x))
+                xs_out[idx] = float(x_try)
+                results_out[idx] = sec
+                recoveries.append({
+                    "index": int(idx),
+                    "original_x": orig_x,
+                    "recovered_x": float(x_try),
+                    "inset_mm": float(inset),
+                })
+                logger.info(
+                    "算法 B 端站 index=%d 在 x=%.4f 切面失败，已向内退避至 x=%.4f (inset=%.2f mm) 恢复成功",
+                    idx, orig_x, x_try, float(inset),
+                )
+                break
+    return xs_out, results_out, recoveries
+
+
+def validate_fixed_x_coverage(xs, valid_mask, *, allow_end_face_degraded=False):
     valid = np.asarray(valid_mask, dtype=bool)
     count = int(np.count_nonzero(valid))
     coverage = count / max(1, len(valid))
@@ -182,13 +251,22 @@ def validate_fixed_x_coverage(xs, valid_mask):
         missing_small = abs(float(positions[-1]) - float(xs[-1]))
     if count < 6:
         raise ValueError(f"算法 B 有效双闭环实测截面不足 6 站，请改用算法 A 或 C")
-    if missing_large > 2.0 or missing_small > 2.0:
+    # When B is deliberately kept running on an abnormal end face (reference
+    # data + red alarm), end-of-range empty slices are expected and must not
+    # turn the run back into a hard failure.  The true coverage/end-missing
+    # numbers are still recorded in the payload.
+    if not allow_end_face_degraded and (missing_large > 2.0 or missing_small > 2.0):
         raise ValueError(
             f"算法 B 在 X 跨度单端缺测超过 2.0 mm（大径端 {missing_large:.2f}，"
             f"小径端 {missing_small:.2f}），请改用算法 A 或 C"
         )
-    if coverage < 0.95:
+    if not allow_end_face_degraded and coverage < 0.95:
         raise ValueError(f"算法 B 全长有效双闭环覆盖率仅 {coverage:.2%}（要求至少 95%），请改用算法 A 或 C")
+    if allow_end_face_degraded and coverage < B_END_FACE_DEGRADED_MIN_COVERAGE:
+        raise ValueError(
+            f"算法 B 全长有效双闭环覆盖率仅 {coverage:.2%}（端面异常时参考测量也要求至少 "
+            f"{B_END_FACE_DEGRADED_MIN_COVERAGE:.0%}），几何形态不适合固定X测量，请改用算法 A 或 C"
+        )
     return coverage, missing_large, missing_small
 
 
@@ -269,17 +347,18 @@ def analyze_fixed_x_tube(
 ) -> dict:
     started = time.monotonic()
     shape = read_shape(file_path)
-    end_planes = planar_end_faces(shape, np.array([1.0, 0.0, 0.0]))
-    if end_planes is None or len(end_planes) != 2:
-        raise ValueError("算法 B 要求 STEP 两端均有环形平面端面，请改用算法 A 或 C")
+    # End-face suitability is no longer a hard precondition: a non-standard
+    # or tilted end is measured with fixed-X stations as reference data and
+    # reported as a red alarm after the measurement completes.  The diagnostic
+    # stores the per-end geometry; the public payload gets structured alarms in
+    # the final post-measurement audit (attach_measurement_alarms).
+    end_face_diagnostics = inspect_b_end_faces(shape, np.array([1.0, 0.0, 0.0]))
+    end_face_has_issue = bool(end_face_diagnostics.get("issues"))
     angles = [
-        math.degrees(math.acos(min(1.0, abs(float(np.asarray(plane["normal"])[0])))))
-        for plane in end_planes
+        float(info["angle_to_axis_deg"])
+        for info in (end_face_diagnostics.get("ends") or {}).values()
+        if info.get("angle_to_axis_deg") is not None
     ]
-    if max(angles) > 2.0:
-        raise ValueError(
-            f"算法 B 端面法向与 X 轴夹角为 {max(angles):.2f}°（允许不超过 2.0°），请改用算法 A 或 C"
-        )
     bbox = shape_bounding_box(shape)
     step_mm = float(station_step_mm())
     xs = _fixed_x_grid(bbox, step_mm)
@@ -298,8 +377,20 @@ def analyze_fixed_x_tube(
                          if resolved_backend == "local_gpu" else "custom_plane_batch")
     else:
         backend_label = "local_ocp_fixed_x"
+    xs, results, end_inset_recoveries = _recover_failed_end_stations(
+        shape, xs, results, bbox, step_mm
+    )
+    if end_inset_recoveries:
+        recovered_set = set(recovered)
+        for item in end_inset_recoveries:
+            idx = int(item["index"])
+            if idx not in recovered_set:
+                recovered.append(idx)
+                recovered_set.add(idx)
     valid_mask = np.array([bool(sec.get("valid", True)) for sec in results], dtype=bool)
-    coverage, missing_large, missing_small = validate_fixed_x_coverage(xs, valid_mask)
+    coverage, missing_large, missing_small = validate_fixed_x_coverage(
+        xs, valid_mask, allow_end_face_degraded=end_face_has_issue
+    )
 
     rows = []
     rejected = []
@@ -334,9 +425,15 @@ def analyze_fixed_x_tube(
         "recovered_stations": recovered,
         "gpu_fallback_reason": fallback_reason,
         "end_face_normal_deviation_deg": angles,
+        "end_face_diagnostics": end_face_diagnostics,
+        "end_face_coverage_gate_relaxed": bool(
+            end_face_has_issue and (missing_large > 2.0 or missing_small > 2.0 or coverage < 0.95)
+        ),
         "end_missing_mm": [missing_large, missing_small],
         "elapsed_seconds": time.monotonic() - started,
     }
+    if end_inset_recoveries:
+        quality_extra["end_inset_recoveries"] = end_inset_recoveries
     if backend_label == "local_gpu_custom_planes":
         try:
             from .local_gpu_engine import probe_local_gpu

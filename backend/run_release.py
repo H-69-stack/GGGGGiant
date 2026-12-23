@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import threading
 import webbrowser
@@ -139,6 +140,15 @@ from config import ensure_directories  # noqa: E402
 DEFAULT_PORT = 5890
 
 
+def _is_port_in_use(port: int) -> bool:
+    """Detect an existing listener via TCP connect (safe on Windows SO_REUSEADDR)."""
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def _open_browser_once(port: int) -> None:
     if os.environ.get('GTAPP_OPEN_BROWSER', '1') != '1':
         return
@@ -151,6 +161,11 @@ def _open_browser_once(port: int) -> None:
 
 if __name__ == '__main__':
     port = int(os.environ.get('APP_PORT', str(DEFAULT_PORT)))
+    if _is_port_in_use(port):
+        print(f'检测到端口 {port} 已有运行中的服务实例，跳过重复启动（不会覆盖 giant_tube.pid）。')
+        if os.environ.get('GTAPP_OPEN_BROWSER', '1') == '1':
+            _open_browser_once(port)
+        sys.exit(0)
     pid_file = INSTALL_ROOT / 'giant_tube.pid'
     try:
         pid_file.write_text(str(os.getpid()), encoding='utf-8')

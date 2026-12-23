@@ -89,7 +89,7 @@ def run(spec: ModelSpec, ctx: Optional[PipelineContext] = None) -> RouteResult:
         "cd": f"C-D 斜对角({parting_angle:g}°)",
         "none": "仅外壁实体",
     }.get(res.parting_mode, res.parting_mode)
-    topo_text = {"four": "四面实体", "exact": "保留原曲面"}.get(str(res.parting_topology), "")
+    topo_text = {"three": "三面实体", "four": "四面实体", "exact": "保留原曲面"}.get(str(res.parting_topology), "")
     label = f"{mode_text} · {topo_text}（对齐坐标）" if topo_text else f"{mode_text}（对齐坐标）"
 
     meta: dict[str, Any] = res.metadata_dict()
