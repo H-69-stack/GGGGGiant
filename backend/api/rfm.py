@@ -102,6 +102,7 @@ def _download_name(sess, kind='', preview=False):
     ext = '.stl' if preview else '.step'
     bend_suffix = ''
     profile_suffix = ''
+    iso_suffix = ''
     if op == 'bending':
         cfg = sess.get('config') or {}
         if str(cfg.get('bending_reference_mode') or 'centerline').strip().lower() == 'profile' and not sess.get('mold_info'):
@@ -112,6 +113,8 @@ def _download_name(sess, kind='', preview=False):
                 profile_suffix = '_型线基准_下'
             else:
                 profile_suffix = '_型线基准'
+        if sess.get('bending_isocline_fixed') and not sess.get('mold_info'):
+            iso_suffix = '_等斜度修正'
         bp = cfg.get('bend_percent')
         if bp is not None:
             bp_int = int(round(float(bp)))
@@ -130,7 +133,7 @@ def _download_name(sess, kind='', preview=False):
     entity = sess.get((kind + '_' if kind else '') + 'entity') or {}
     route = entity.get('route') if isinstance(entity, dict) else None
     suffix = f'__{route}' if entity.get('applied') and route in ('c1', 'pipe') else ''
-    return f'{part}_{label}_{model}{profile_suffix}{bend_suffix}{suffix}{ext}'
+    return f'{part}_{label}_{model}{profile_suffix}{iso_suffix}{bend_suffix}{suffix}{ext}'
 
 def _write_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
@@ -593,7 +596,7 @@ def _config(config):
             if side not in ('auto', 'upper', 'lower'):
                 raise ValueError('基准型线选择仅支持 auto / upper / lower')
             result[key] = side
-        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight', 'trim_non_monotonic_bend'):
+        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight', 'trim_non_monotonic_bend', 'smooth_large_end_isocline'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
             result[key] = value
@@ -1197,6 +1200,7 @@ def _init(results, operation, design=None, source=None):
         config['trim_non_monotonic_bend'] = True
         config['bending_reference_mode'] = 'centerline'
         config['bending_profile_side'] = 'auto'
+        config['smooth_large_end_isocline'] = False
     src_file_path = design.get('source_file_path') or ((source or {}).get('source_file_path') if isinstance(source, dict) else '') or ''
     src_file_name = design.get('source_file_name') or ((source or {}).get('source_file_name') if isinstance(source, dict) else '') or design.get('display_name') or ''
     canon_meta = results.get('canonical_preprocessing') or (results.get('analysis_quality') or {}).get('canonical_preprocessing') or {}
@@ -1862,6 +1866,7 @@ def _generate(kind):
     bend_warning = getattr(proc, 'bend_warning', None)
     mono_report = getattr(proc, 'bend_monotonic_report', None) if op == 'bending' else None
     cl_warning = getattr(proc, 'centerline_warning', None) if op == 'bending' else None
+    iso_report = getattr(proc, 'isocline_fix_report', None) if op == 'bending' else None
     extra_warnings = []
     if bend_warning:
         extra_warnings.append(bend_warning)
@@ -1869,6 +1874,8 @@ def _generate(kind):
         extra_warnings.append(cl_warning)
     if isinstance(mono_report, dict) and mono_report.get('message'):
         extra_warnings.append(mono_report['message'])
+    if isinstance(iso_report, dict) and iso_report.get('warning'):
+        extra_warnings.append(iso_report['warning'])
     if extra_warnings:
         quality = dict(quality)
         quality['warnings'] = list(quality.get('warnings') or []) + extra_warnings
@@ -1992,6 +1999,7 @@ def _generate(kind):
             sess['bending_resolved_profile_side'] = pinfo['resolved_side']
         else:
             sess.pop('bending_resolved_profile_side', None)
+        sess['bending_isocline_fixed'] = bool(isinstance(iso_report, dict) and iso_report.get('applied'))
     _save_sess(sid, sess)
     out_dir = os.path.join(DATA_DIR, 'rfm_'+op)
     os.makedirs(out_dir, exist_ok=True)
@@ -2042,6 +2050,8 @@ def _generate(kind):
         bend_report = {
             'reference_mode': getattr(proc, 'bending_reference_mode', 'centerline'),
             'profile_info': getattr(proc, 'profile_bend_info', None),
+            'smooth_large_end_isocline': bool(getattr(proc, 'smooth_large_end_isocline', False)),
+            'isocline_fix': iso_report,
             'centerline_source': getattr(proc, 'centerline_source', 'sections'),
             'centerline_warning': getattr(proc, 'centerline_warning', None),
             'monotonic': getattr(proc, 'bend_monotonic_report', None),

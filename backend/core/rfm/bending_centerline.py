@@ -731,3 +731,246 @@ def offset_sections_from_profile_curve(
         'origin_shift_y_mm': round(float(-shift[1]), 3),
     }
     return centers, normals, offset_info
+
+
+def _compute_y_isocline_angles(
+    grid: np.ndarray,
+    spine_pts: np.ndarray,
+    radii: np.ndarray,
+    *,
+    mode: str,
+    side: str = 'lower',
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """解析估算 UG Y 向 0° 等斜度曲线（n_surf · e_y = 0）与中心线的解缠切向角（单位：度）。"""
+    g = np.asarray(grid, dtype=float)
+    sp = np.asarray(spine_pts, dtype=float)
+    r = np.asarray(radii, dtype=float)
+    tx = np.gradient(sp[:, 0], g)
+    ty = np.gradient(sp[:, 1], g)
+    tn = np.maximum(np.hypot(tx, ty), 1e-12)
+    t_vec = np.column_stack([tx / tn, ty / tn, np.zeros(len(g), dtype=float)])
+    n_up = np.column_stack([-t_vec[:, 1], t_vec[:, 0], np.zeros(len(g), dtype=float)])
+    theta_s = np.unwrap(np.arctan2(t_vec[:, 1], t_vec[:, 0]))
+    kappa_s = np.gradient(theta_s, g)
+    dr = np.gradient(r, g)
+    tan_t = np.tan(np.clip(theta_s, -1.35, 1.35))
+
+    if mode == 'profile':
+        sigma = 1.0 if side == 'lower' else -1.0
+        centers = sp + (sigma * r)[:, None] * n_up
+        c = np.clip(dr * tan_t / np.maximum(1.0 - sigma * dr * tan_t, 0.2), -0.95, 0.95)
+        for _ in range(4):
+            f = (1.0 - kappa_s * r * (sigma + c)) * c - dr * (1.0 + sigma * c) * tan_t
+            df = (1.0 - kappa_s * r * (sigma + 2.0 * c)) - sigma * dr * tan_t
+            c = np.clip(c - f / np.where(np.abs(df) > 1e-6, df, 1.0), -0.95, 0.95)
+    else:
+        centers = sp.copy()
+        c = np.clip(dr * tan_t, -0.95, 0.95)
+        for _ in range(4):
+            f = (1.0 - kappa_s * r * c) * c - dr * tan_t
+            df = 1.0 - 2.0 * kappa_s * r * c
+            c = np.clip(c - f / np.where(np.abs(df) > 1e-6, df, 1.0), -0.95, 0.95)
+
+    p_iso = centers + (r * c)[:, None] * n_up
+    dx_iso = np.gradient(p_iso[:, 0], g)
+    dy_iso = np.gradient(p_iso[:, 1], g)
+    th_iso = np.degrees(np.unwrap(np.arctan2(dy_iso, dx_iso)))
+    dx_c = np.gradient(centers[:, 0], g)
+    dy_c = np.gradient(centers[:, 1], g)
+    th_c = np.degrees(np.unwrap(np.arctan2(dy_c, dx_c)))
+    return th_iso, th_c, p_iso
+
+
+def smooth_large_end_isocline_perimeter(
+    grid: np.ndarray,
+    spine_pts: np.ndarray,
+    perimeters: np.ndarray,
+    *,
+    mode: str = 'profile',
+    side: str = 'lower',
+    perimeter_offset_mm: float = 0.0,
+    drop_tol_deg: float = 1.0,
+    decay_tau_mm: float = 15.0,
+    warn_delta_p_mm: float = 10.0,
+    warn_span_pct: float = 25.0,
+) -> tuple[np.ndarray, dict]:
+    """大端 Y 向 0° 等斜度曲线及中心线的 C² 缓衰减保凸/保凹平滑自动修正。
+
+    保留锚点 s0 之前全部站位的周长绝对不变；仅当尾部 [65%, 100%] 检测到方向回折超过
+    ``drop_tol_deg`` 时，从拐点前光滑锚点做指数衰减 C² 延顺（允许略扩或略缩周长）。
+    """
+    g = np.asarray(grid, dtype=float)
+    sp = np.asarray(spine_pts, dtype=float)
+    p_in = np.asarray(perimeters, dtype=float)
+    total_len = float(g[-1] - g[0]) if len(g) >= 2 else 0.0
+    if len(g) < 10 or total_len < 10.0:
+        return p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': 0.0,
+            'after_max_drop_deg': 0.0,
+            'warning': '',
+            'reason': '站位数或管长不足，跳过修正',
+        }
+
+    offset = float(perimeter_offset_mm or 0.0)
+    n_u = max(20, min(2500, int(round(total_len)) + 1))
+    s_u = np.linspace(float(g[0]), float(g[-1]), n_u)
+    sp_u = np.column_stack([np.interp(s_u, g, sp[:, k]) for k in range(3)])
+    r_raw_u = np.interp(s_u, g, (p_in + offset) / (2.0 * np.pi))
+
+    win = min(7, n_u if n_u % 2 == 1 else n_u - 1)
+    r_det = savgol_filter(r_raw_u, window_length=win, polyorder=2) if win >= 5 else r_raw_u.copy()
+    th_iso, th_c, _ = _compute_y_isocline_angles(s_u, sp_u, r_det, mode=mode, side=side)
+    th_iso_rel = th_iso - float(th_iso[0])
+    th_c_rel = th_c - float(th_c[0])
+
+    # 主导凹凸方向取前 92% 管长内的最大偏角符号（+1 凸：导数递增；-1 凹：导数递减）
+    end_ref = max(5, int(0.92 * n_u))
+    peak_ref = int(np.argmax(np.abs(th_iso_rel[:end_ref])))
+    conv_sign = 1.0 if float(th_iso_rel[peak_ref]) >= 0.0 else -1.0
+    signed_iso = conv_sign * th_iso_rel
+    signed_c = conv_sign * th_c_rel
+
+    tail_start = max(5, int(0.65 * n_u))
+    drops_iso = np.maximum.accumulate(signed_iso) - signed_iso
+    drops_c = np.maximum.accumulate(signed_c) - signed_c
+    before_drop_iso = float(np.max(drops_iso[tail_start:]))
+    before_drop_c = float(np.max(drops_c[tail_start:])) if mode == 'profile' else 0.0
+    before_max_drop = max(before_drop_iso, before_drop_c)
+
+    if before_max_drop <= float(drop_tol_deg):
+        return p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': round(before_max_drop, 2),
+            'after_max_drop_deg': round(before_max_drop, 2),
+            'warning': '',
+            'reason': '大端等斜度曲线已光滑单调，无需修正',
+        }
+
+    # 定位尾部首次超阈值回落点及其前方的光滑峰点
+    bad_thresh = 0.8 * float(drop_tol_deg)
+    combined_drops = np.maximum(drops_iso, drops_c) if mode == 'profile' else drops_iso
+    bad_tail = np.where(combined_drops[tail_start:] > bad_thresh)[0]
+    first_bad = int(bad_tail[0]) + tail_start if len(bad_tail) else (n_u - 1)
+    idx_peak = int(np.argmax(signed_iso[:first_bad + 1])) if before_drop_iso >= before_drop_c else int(np.argmax(signed_c[:first_bad + 1]))
+    base_idx_fix = max(5, idx_peak - 3)
+
+    tau = max(1.0, float(decay_tau_mm))
+    r_floor = max(1.0, 0.3 * float(np.min(r_raw_u)))
+    best = None
+
+    for attempt in range(3):
+        idx_fix = max(5, base_idx_fix - attempt * 3)
+        if idx_fix >= n_u - 1:
+            continue
+        s0 = float(s_u[idx_fix])
+        r0 = float(r_raw_u[idx_fix])
+        win_lo = max(0, idx_fix - 12)
+        ds_fit = s_u[win_lo:idx_fix + 1] - s0
+        y_fit = r_raw_u[win_lo:idx_fix + 1] - r0
+        if len(ds_fit) < 3:
+            continue
+        mat = np.column_stack([ds_fit, 0.5 * ds_fit ** 2])
+        sol, _, _, _ = np.linalg.lstsq(mat, y_fit, rcond=None)
+        v0 = float(sol[0])
+        a0_raw = float(np.clip(sol[1], -0.005, 0.005))
+
+        candidates = []
+        for a_cand in (a0_raw, max(0.0, a0_raw), min(0.0, a0_raw), 0.0):
+            if not any(abs(a_cand - prev) < 1e-9 for prev in candidates):
+                candidates.append(a_cand)
+
+        ds = s_u[idx_fix:] - s0
+        for a_cand in candidates:
+            r_cand = r_raw_u.copy()
+            r_cand[idx_fix:] = r0 + v0 * ds + a_cand * tau * (ds - tau * (1.0 - np.exp(-ds / tau)))
+            if float(np.min(r_cand)) <= r_floor or not np.all(np.isfinite(r_cand)):
+                continue
+            th_iso_a, th_c_a, _ = _compute_y_isocline_angles(s_u, sp_u, r_cand, mode=mode, side=side)
+            s_iso_a = conv_sign * (th_iso_a - float(th_iso_a[0]))
+            s_c_a = conv_sign * (th_c_a - float(th_c_a[0]))
+            d_iso_a = float(np.max((np.maximum.accumulate(s_iso_a) - s_iso_a)[tail_start:]))
+            d_c_a = float(np.max((np.maximum.accumulate(s_c_a) - s_c_a)[tail_start:])) if mode == 'profile' else 0.0
+            after_drop = max(d_iso_a, d_c_a)
+            # 优先选择回折角 <= 1.0° 且最接近原始拟合曲率 a0_raw、且锚点最靠后的最小侵入解
+            score = (
+                0 if after_drop <= float(drop_tol_deg) else 1,
+                round(after_drop, 2) if after_drop > float(drop_tol_deg) else 0.0,
+                abs(a_cand - a0_raw),
+                attempt,
+            )
+            if best is None or score < best[0]:
+                best = (score, idx_fix, s0, v0, a_cand, after_drop, r_cand)
+
+        if best is not None and best[5] <= 1.2:
+            break
+
+    if best is None:
+        return p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': round(before_max_drop, 2),
+            'after_max_drop_deg': round(before_max_drop, 2),
+            'warning': '',
+            'reason': '未能找到合法的保凸/保凹延顺解，保留原周长',
+        }
+
+    _score, idx_fix, s0, v0, a_used, after_drop, r_new_u = best
+    # 若修正后回折角未明显改善，保持原样避免无效改动
+    if after_drop >= before_max_drop - 0.1:
+        return p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': round(before_max_drop, 2),
+            'after_max_drop_deg': round(before_max_drop, 2),
+            'warning': '',
+            'reason': '延顺修正未进一步改善尾部单调性，保留原周长',
+        }
+
+    delta_r_u = r_new_u - r_raw_u
+    delta_r_grid = np.interp(g, s_u, delta_r_u)
+    delta_r_grid[g < s0 - 1e-9] = 0.0
+    p_new = p_in + 2.0 * np.pi * delta_r_grid
+    # 安全防线：周长必须严格为正
+    p_new = np.maximum(p_new, np.maximum(1.0, 0.3 * float(np.min(p_in))))
+
+    s_end = float(g[-1])
+    fix_span = max(0.0, s_end - s0)
+    fix_ratio_pct = (100.0 * fix_span / total_len) if total_len > 1e-9 else 0.0
+    max_dr_idx = int(np.argmax(np.abs(delta_r_grid)))
+    max_delta_r = float(delta_r_grid[max_dr_idx])
+    end_delta_r = float(delta_r_grid[-1])
+    max_delta_p = float(2.0 * np.pi * max_delta_r)
+    end_delta_p = float(2.0 * np.pi * end_delta_r)
+    direction_label = '扩大' if end_delta_p >= 0.0 else '缩小'
+    convexity = 'convex' if conv_sign > 0 else 'concave'
+    convexity_label = '凸函数（导数单调递增）' if conv_sign > 0 else '凹函数（导数单调递减）'
+
+    warn_parts = []
+    if abs(max_delta_p) > float(warn_delta_p_mm):
+        warn_parts.append(f'最大周长改变量 {max_delta_p:+.2f} mm 超过提示阈值 ±{float(warn_delta_p_mm):.1f} mm')
+    if fix_ratio_pct > float(warn_span_pct):
+        warn_parts.append(f'修正区间占比 {fix_ratio_pct:.1f}% 超过提示阈值 {float(warn_span_pct):.1f}%')
+    warning = (
+        f'大端等斜度平滑修正幅度偏大（{"，".join(warn_parts)}），请人工复核大径端口径变化是否满足工艺要求。'
+        if warn_parts else ''
+    )
+
+    info = {
+        'applied': True,
+        'convexity': convexity,
+        'convexity_label': convexity_label,
+        'fix_start_mm': round(s0, 3),
+        'fix_end_mm': round(s_end, 3),
+        'fix_span_mm': round(fix_span, 3),
+        'fix_ratio_pct': round(fix_ratio_pct, 2),
+        'anchor_slope_dr_ds': round(v0, 5),
+        'anchor_accel_d2r_ds2': round(a_used, 6),
+        'max_delta_r_mm': round(max_delta_r, 3),
+        'end_delta_r_mm': round(end_delta_r, 3),
+        'max_delta_p_mm': round(max_delta_p, 3),
+        'end_delta_p_mm': round(end_delta_p, 3),
+        'direction_label': direction_label,
+        'before_max_drop_deg': round(before_max_drop, 2),
+        'after_max_drop_deg': round(after_drop, 2),
+        'warning': warning,
+    }
+    return p_new, info

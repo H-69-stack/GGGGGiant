@@ -151,6 +151,24 @@
         :description="resultInfo.bend_report.monotonic.message"
       />
       <el-alert
+        v-if="props.operation === 'bending' && resultInfo.bend_report?.isocline_fix?.warning"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom:10px"
+        title="大端等斜度平滑修正超幅预警"
+        :description="resultInfo.bend_report.isocline_fix.warning"
+      />
+      <el-alert
+        v-if="props.operation === 'bending' && resultInfo.bend_report?.isocline_fix?.applied"
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom:10px"
+        :title="`大端等斜度平滑修正已生效（${resultInfo.bend_report.isocline_fix.convexity_label || ''}）`"
+        :description="`修正区间 ${Number(resultInfo.bend_report.isocline_fix.fix_start_mm).toFixed(1)}～${Number(resultInfo.bend_report.isocline_fix.fix_end_mm).toFixed(1)} mm（占管长 ${Number(resultInfo.bend_report.isocline_fix.fix_ratio_pct).toFixed(1)}%）；大端周长${resultInfo.bend_report.isocline_fix.direction_label}，最大半径改动 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_r_mm)} mm（周长 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_p_mm)} mm）；Y 向等斜度最大回折角 ${Number(resultInfo.bend_report.isocline_fix.before_max_drop_deg).toFixed(2)}° → ${Number(resultInfo.bend_report.isocline_fix.after_max_drop_deg).toFixed(2)}°。`"
+      />
+      <el-alert
         v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_warning"
         type="warning"
         :closable="false"
@@ -490,6 +508,12 @@ function fmtVolume(value) {
   return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 3 })
 }
 
+function signedFmt(value, digits = 2) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '—'
+  return `${num >= 0 ? '+' : ''}${num.toFixed(digits)}`
+}
+
 function monotonicAlertTitle(bendReport) {
   const isProfile = bendReport?.reference_mode === 'profile'
   const prefix = isProfile ? '基准型线非单向弯曲' : '中心线非单向弯曲'
@@ -590,6 +614,7 @@ watch(
       config.bending_profile_side = 'auto'
       config.exclude_large_end_straight = true
       config.trim_non_monotonic_bend = true
+      config.smooth_large_end_isocline = false
       config.bend_percent = 100
       config.num_sections = 152
       config.flattening_executed = false
@@ -613,6 +638,9 @@ watch(
       config.flattening_executed = false
       if (!config.bending_reference_mode) config.bending_reference_mode = 'centerline'
       if (!config.bending_profile_side) config.bending_profile_side = 'auto'
+      if (config.smooth_large_end_isocline === undefined || config.smooth_large_end_isocline === null) {
+        config.smooth_large_end_isocline = false
+      }
       if (config.trim_non_monotonic_bend === undefined || config.trim_non_monotonic_bend === null) {
         config.trim_non_monotonic_bend = config.bending_reference_mode !== 'profile'
       }

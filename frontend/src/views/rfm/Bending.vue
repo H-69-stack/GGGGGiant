@@ -97,6 +97,13 @@
               </span>
             </el-form-item>
 
+            <el-form-item label="大端等斜度平滑修正">
+              <el-switch v-model="config.smooth_large_end_isocline" />
+              <span class="form-hint">
+                开启后自动检测大端 Y 向等斜度曲线及中心线的方向回折拐点，通过 C² 缓衰减延顺微调尾部周长（允许略扩或略缩），使等斜度曲线全程光滑单调（凸/凹函数，消除大端拐勾）；触发修正时导出文件名附加「_等斜度修正」。
+              </span>
+            </el-form-item>
+
             <el-form-item v-if="config.flattening_executed" label="截面数量（轴向）">
               <el-input-number v-model="config.num_sections" :min="20" :max="500" :step="10" :precision="0" />
             </el-form-item>

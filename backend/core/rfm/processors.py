@@ -1933,6 +1933,8 @@ class BendingProcessor(FlatteningProcessor):
         self.profile_source = None
         self.profile_bend_info = None
         self.generated_profile_curve = None
+        self.smooth_large_end_isocline = False
+        self.isocline_fix_report = None
 
     def _resolve_canonical_centerline(self, sections_eff, small_end, ls_mm):
         """解析规范 xOy 系中心线（小径端原点、初始切向 +X、拱起朝 +Y），已按 ls_mm 剔除大端直管段。"""
@@ -2040,6 +2042,31 @@ class BendingProcessor(FlatteningProcessor):
             grid = _thin_stations(_stations(np.r_[grid, max(0.0, total_p_len - fl - tl), max(0.0, total_p_len - fl), total_p_len]))
             s_perim_target = (grid / total_p_len) * (perim_eff_len * keep_ratio)
             p_mapped = np.interp(s_perim_target, s_small, p_small)
+            keep_idx = [
+                int(np.argmin(np.abs((total_p_len - grid) - fl))),
+                int(np.argmin(np.abs((total_p_len - grid) - (fl + tl)))),
+            ]
+
+        p_grid = np.column_stack([np.interp(grid, arc_p, p_ref_final[:, i]) for i in range(3)])
+        p_grid[:, 2] = 0.0
+        p_scaled = scale_centerline_curvature(p_grid, self.bend_percent, zero_axis='x')
+        p_scaled[:, 2] = 0.0
+
+        if bool(getattr(self, 'smooth_large_end_isocline', False)):
+            from core.rfm.bending_centerline import smooth_large_end_isocline_perimeter
+            p_mapped, iso_report = smooth_large_end_isocline_perimeter(
+                grid,
+                p_scaled,
+                p_mapped,
+                mode='profile',
+                side=prep_meta['resolved_side'],
+                perimeter_offset_mm=(float(self.perimeter_offset_mm) if self.flattening_executed else 0.0),
+            )
+            self.isocline_fix_report = iso_report
+        else:
+            self.isocline_fix_report = None
+
+        if self.flattening_executed:
             dims = np.asarray([
                 flattening_section_axes(
                     float(p_qa) + offset,
@@ -2051,17 +2078,8 @@ class BendingProcessor(FlatteningProcessor):
                 )
                 for x_pos, p_qa in zip(grid, p_mapped)
             ], float)
-            keep_idx = [
-                int(np.argmin(np.abs((total_p_len - grid) - fl))),
-                int(np.argmin(np.abs((total_p_len - grid) - (fl + tl)))),
-            ]
         else:
             dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
-
-        p_grid = np.column_stack([np.interp(grid, arc_p, p_ref_final[:, i]) for i in range(3)])
-        p_grid[:, 2] = 0.0
-        p_scaled = scale_centerline_curvature(p_grid, self.bend_percent, zero_axis='x')
-        p_scaled[:, 2] = 0.0
 
         tx = np.gradient(p_scaled[:, 0], grid)
         ty = np.gradient(p_scaled[:, 1], grid)
@@ -2159,6 +2177,29 @@ class BendingProcessor(FlatteningProcessor):
                 grid = _thin_stations(_stations(np.r_[grid, max(0.0, total_cl_len - fl - tl), max(0.0, total_cl_len - fl), total_cl_len]))
                 s_perim_target = (grid / total_cl_len) * (perim_eff_len * keep_ratio)
                 p_mapped = np.interp(s_perim_target, s_small, p_small)
+                keep_idx = [
+                    int(np.argmin(np.abs((total_cl_len - grid) - fl))),
+                    int(np.argmin(np.abs((total_cl_len - grid) - (fl + tl)))),
+                ]
+
+            points = np.column_stack([np.interp(grid, arc_final, cl_final[:, i]) for i in range(3)])
+            points = scale_centerline_curvature(points, self.bend_percent, zero_axis='x')
+
+            if bool(getattr(self, 'smooth_large_end_isocline', False)):
+                from core.rfm.bending_centerline import smooth_large_end_isocline_perimeter
+                p_mapped, iso_report = smooth_large_end_isocline_perimeter(
+                    grid,
+                    points,
+                    p_mapped,
+                    mode='centerline',
+                    side='lower',
+                    perimeter_offset_mm=(float(self.perimeter_offset_mm) if self.flattening_executed else 0.0),
+                )
+                self.isocline_fix_report = iso_report
+            else:
+                self.isocline_fix_report = None
+
+            if self.flattening_executed:
                 dims = np.asarray([
                     flattening_section_axes(
                         float(p_qa) + offset,
@@ -2170,15 +2211,9 @@ class BendingProcessor(FlatteningProcessor):
                     )
                     for x_pos, p_qa in zip(grid, p_mapped)
                 ], float)
-                keep_idx = [
-                    int(np.argmin(np.abs((total_cl_len - grid) - fl))),
-                    int(np.argmin(np.abs((total_cl_len - grid) - (fl + tl)))),
-                ]
             else:
                 dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
 
-            points = np.column_stack([np.interp(grid, arc_final, cl_final[:, i]) for i in range(3)])
-            points = scale_centerline_curvature(points, self.bend_percent, zero_axis='x')
             frames = transport_frames(points)
             normals = np.asarray([frame[0] for frame in frames], float)
             horizontal, _vertical = press_frame(
