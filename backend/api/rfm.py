@@ -573,7 +573,7 @@ def _config(config):
             if axis not in ('x', 'y', 'z'):
                 raise ValueError('压板方向必须是 x / y / z')
             result[key] = axis
-        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight'):
+        elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight', 'trim_non_monotonic_bend'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
             result[key] = value
@@ -599,7 +599,50 @@ def _config(config):
     return result
 
 
-def _build_processor_from_sess(sess):
+def _resolve_bending_centerline_for_sess(sess):
+    """按优先级解析压弯中心线（仅算法 A/B/未知启用真中心线补提，算法 C 直接复用清洗后的截面形心）。
+
+    返回 ``(true_centerline_or_none, source_key, warning_or_none)``。
+    """
+    if sess.get('operation') != 'bending':
+        return None, 'sections', None
+    alg = str(sess.get('algorithm') or '').upper()
+    if alg == 'C':
+        return None, 'algorithm_c_sections', None
+
+    cached = sess.get('extracted_true_centerline')
+    if cached and len(cached) >= 4:
+        return cached, 'step_extracted_cached', None
+
+    canon = sess.get('canonical_preprocessing') or {}
+    coarse = canon.get('coarse_centerline')
+    if coarse and len(coarse) >= 4:
+        return coarse, 'canonical_coarse', None
+
+    # 尝试从本地源 STEP 补提一次真中心线并缓存到会话
+    try:
+        step_path = _resolve_shaping_step(sess)
+    except ValueError:
+        step_path = None
+    if step_path:
+        try:
+            from core.rfm.bending_centerline import extract_step_true_centerline
+            cl = extract_step_true_centerline(step_path)
+            cl_list = cl.tolist()
+            sess['extracted_true_centerline'] = cl_list
+            return cl_list, 'step_extracted', None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('压弯从源 STEP 补提真中心线失败，将回退至截面形心清洗：%s', exc)
+            return None, 'section_centroid_fallback', (
+                f'从源 STEP 提取真中心线失败（{exc}），压弯中心线已自动回退为清洗光顺后的测量截面形心'
+            )
+
+    return None, 'section_centroid_fallback', (
+        '未找到源 STEP 文件（或源件为 STL），压弯中心线已自动回退为清洗光顺后的测量截面形心'
+    )
+
+
+def _build_processor_from_sess(sess, *, resolve_centerline=False):
     proc = get_processor(sess['operation'])
     proc.set_session_data(sess.get('centerline') or None, sess.get('perimeter_data', []))
     proc.set_sections(sess.get('sections_full', []))
@@ -611,6 +654,11 @@ def _build_processor_from_sess(sess):
     if sess['operation'] in ('flattening', 'bending'):
         # QA 已确认的形线关闭二次平滑，避免破坏直管段与最终确认形状。
         proc.smooth_perimeter = not bool(sess.get('qa_applied'))
+    if resolve_centerline and sess['operation'] == 'bending':
+        true_cl, cl_source, cl_warning = _resolve_bending_centerline_for_sess(sess)
+        proc.true_centerline = true_cl
+        proc.centerline_source = cl_source
+        proc.centerline_warning = cl_warning
     return proc
 
 
@@ -1034,13 +1082,21 @@ def _init(results, operation, design=None, source=None):
         config['exclude_large_end_straight'] = True
     flattening_defaults = None
     if operation in ('flattening', 'bending'):
-        config['flattening_length'] = min(float(params.get('L1') or 200), length)
-        config['transition_length'] = min(150., max(0., length-config['flattening_length']))
-        config['total_length'] = length
+        config['exclude_large_end_straight'] = True
+        flattening_defaults = flattening_defaults_for_rows(
+            sections,
+            rows,
+            2.0,
+            smooth_perimeter=not qa_applied,
+            exclude_large_end_straight=True,
+            end_straight_segments=results.get('end_straight_segments'),
+        )
+        eff_length = float(flattening_defaults.get('effective_length_mm') or length)
+        config['flattening_length'] = min(float(params.get('L1') or 200), eff_length)
+        config['transition_length'] = min(150., max(0., eff_length - config['flattening_length']))
+        config['total_length'] = eff_length
         config['flattening_allowance'] = 0.0
         config['perimeter_offset_mm'] = 2.0
-        flattening_defaults = flattening_defaults_for_rows(
-            sections, rows, 2.0, smooth_perimeter=not qa_applied)
         config['flattening_ratio'] = (
             float(flattening_defaults['default_k'])
             if flattening_defaults.get('valid') and flattening_defaults.get('default_k') is not None
@@ -1050,11 +1106,16 @@ def _init(results, operation, design=None, source=None):
         config['canonical_align'] = True
     if operation == 'bending':
         config['bend_percent'] = 100
+        config['trim_non_monotonic_bend'] = True
     src_file_path = design.get('source_file_path') or ((source or {}).get('source_file_path') if isinstance(source, dict) else '') or ''
     src_file_name = design.get('source_file_name') or ((source or {}).get('source_file_name') if isinstance(source, dict) else '') or design.get('display_name') or ''
+    canon_meta = results.get('canonical_preprocessing') or (results.get('analysis_quality') or {}).get('canonical_preprocessing') or {}
+    alg_name = str(results.get('algorithm') or '').upper()
     sid = 'rfm_'+uuid.uuid4().hex
     sess = {'operation': operation, 'config': config, 'source': source,
             'design_id': design.get('id'), 'design_params': params,
+            'algorithm': alg_name,
+            'canonical_preprocessing': canon_meta,
             'pp_method': design.get('pp_method', ''), 'vehicle_spec': design.get('vehicle_spec', ''),
             'tube_number': design.get('tube_number', ''), 'centerline': centerline,
             'source_file_path': src_file_path,
@@ -1194,9 +1255,17 @@ def flattening_defaults():
     qa_source_info = {}
     if sid:
         sess = _require(str(sid))
-        default_offset = float((sess.get('config') or {}).get('perimeter_offset_mm', 2.0))
+        cfg = sess.get('config') or {}
+        default_offset = float(cfg.get('perimeter_offset_mm', 2.0))
         offset = _normalise_perimeter_offset(data.get('perimeter_offset_mm'), default_offset)
+        exclude_straight = data.get('exclude_large_end_straight')
+        if exclude_straight is None:
+            exclude_straight = bool(cfg.get('exclude_large_end_straight', True))
+        else:
+            if not isinstance(exclude_straight, bool):
+                raise ValueError('exclude_large_end_straight 必须是布尔值')
         proc = _build_processor_from_sess(sess)
+        proc.exclude_large_end_straight = exclude_straight
         info = proc.flattening_defaults(offset)
         qa_source_info = sess.get('qa_source_info') or {}
         qa_applied = bool(sess.get('qa_applied', qa_source_info.get('applied')))
@@ -1215,9 +1284,20 @@ def flattening_defaults():
         qa_applied = bool(qa_source_info.get('applied'))
         qa_warning = str(qa_source_info.get('warning') or '')
         offset = _normalise_perimeter_offset(data.get('perimeter_offset_mm'), 2.0)
+        exclude_straight = data.get('exclude_large_end_straight')
+        if exclude_straight is None:
+            exclude_straight = True
+        elif not isinstance(exclude_straight, bool):
+            raise ValueError('exclude_large_end_straight 必须是布尔值')
         sections = _sections_for_rfm(results)
         info = flattening_defaults_for_rows(
-            sections, rows, offset, smooth_perimeter=not qa_applied)
+            sections,
+            rows,
+            offset,
+            smooth_perimeter=not qa_applied,
+            exclude_large_end_straight=exclude_straight,
+            end_straight_segments=results.get('end_straight_segments'),
+        )
     else:
         raise ValueError('必须提供 design_id 或 session_id')
     return jsonify(
@@ -1666,7 +1746,7 @@ def _generate(kind):
     validated = _validate_flattening_session(sess)
     if validated is not None:
         sess['flattening_defaults'] = validated
-    proc = _build_processor_from_sess(sess)
+    proc = _build_processor_from_sess(sess, resolve_centerline=(op == 'bending'))
     if kind in ('cavity', 'mandrel') and op != 'belling':
         raise ValueError('此工序不支持所选模型')
     prefix = kind+'_' if kind else ''
@@ -1689,9 +1769,18 @@ def _generate(kind):
     if quality['status'] == 'reject':
         raise ValueError(quality['warnings'][0] if quality['warnings'] else '生成曲面未通过几何自检')
     bend_warning = getattr(proc, 'bend_warning', None)
+    mono_report = getattr(proc, 'bend_monotonic_report', None) if op == 'bending' else None
+    cl_warning = getattr(proc, 'centerline_warning', None) if op == 'bending' else None
+    extra_warnings = []
     if bend_warning:
+        extra_warnings.append(bend_warning)
+    if cl_warning:
+        extra_warnings.append(cl_warning)
+    if isinstance(mono_report, dict) and mono_report.get('message'):
+        extra_warnings.append(mono_report['message'])
+    if extra_warnings:
         quality = dict(quality)
-        quality['warnings'] = list(quality.get('warnings') or []) + [bend_warning]
+        quality['warnings'] = list(quality.get('warnings') or []) + extra_warnings
         if quality.get('status') == 'ok':
             quality['status'] = 'warn'
     mold_info = None
@@ -1839,7 +1928,24 @@ def _generate(kind):
         'default_k': getattr(proc, 'default_k', None) if op in ('flattening', 'bending') else None,
         'full_axes_min_mm': (2*proc.generated_axes.min(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
         'full_axes_max_mm': (2*proc.generated_axes.max(axis=0)).tolist() if hasattr(proc, 'generated_axes') else None,
+        'large_end_straight_mm': float(getattr(proc, 'large_end_straight_mm', 0.0)) if op in ('flattening', 'bending') else None,
+        'exclude_large_end_straight': bool(getattr(proc, 'exclude_large_end_straight', True)) if op in ('flattening', 'bending') else None,
+        'model_length_mm': (
+            float(getattr(proc, 'effective_model_length_mm', None) or getattr(proc, 'effective_length_mm', None) or 0.0)
+            if op in ('flattening', 'bending') else None
+        ),
     }
+    bend_report = None
+    if op == 'bending':
+        bend_report = {
+            'centerline_source': getattr(proc, 'centerline_source', 'sections'),
+            'centerline_warning': getattr(proc, 'centerline_warning', None),
+            'monotonic': getattr(proc, 'bend_monotonic_report', None),
+            'large_end_straight_mm': float(getattr(proc, 'large_end_straight_mm', 0.0)),
+            'exclude_large_end_straight': bool(getattr(proc, 'exclude_large_end_straight', True)),
+            'trim_non_monotonic_bend': bool(getattr(proc, 'trim_non_monotonic_bend', True)),
+            'clean_info': getattr(proc, 'centerline_clean_info', None),
+        }
     return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),
                    mold_info=mold_info, entity=entity_info,
                    download_name=_download_name(sess, kind),
@@ -1847,6 +1953,7 @@ def _generate(kind):
                    model_kind='mold' if mold_info else ('mandrel' if op == 'belling' and not kind else (kind or op)),
                    quality=quality,
                    belling_profile=(getattr(proc, 'mandrel_profile', None) or getattr(proc, 'cavity_profile', None)) if op == 'belling' else None,
+                   bend_report=bend_report,
                    section_summary=section_summary,
                    qa_applied=bool(sess.get('qa_applied')),
                    qa_warning=str(sess.get('qa_warning') or ''),

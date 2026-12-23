@@ -142,6 +142,24 @@
       <template #header><span>生成结果<span v-if="rfmStore.tubeNumber"> · {{ rfmStore.tubeNumber }}</span><span v-if="sourcePart"> · 源件 {{ sourcePart }}</span></span></template>
       <el-alert v-if="configChanged" title="参数已修改，请重新生成后再保存或下载" type="warning" :closable="false" />
       <el-alert
+        v-if="props.operation === 'bending' && resultInfo.bend_report?.monotonic && !resultInfo.bend_report.monotonic.is_monotonic"
+        :type="resultInfo.bend_report.monotonic.truncated ? 'error' : 'warning'"
+        :closable="false"
+        show-icon
+        style="margin-bottom:10px"
+        :title="resultInfo.bend_report.monotonic.truncated ? '非单向弯曲报警（已自动截断后段）' : '非单向弯曲提示（已按手动设置保留全长）'"
+        :description="resultInfo.bend_report.monotonic.message"
+      />
+      <el-alert
+        v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_warning"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom:10px"
+        title="压弯中心线回退提示"
+        :description="resultInfo.bend_report.centerline_warning"
+      />
+      <el-alert
         v-if="props.operation !== 'belling' && entityInfo && entityInfo.applied"
         type="success"
         :closable="false"
@@ -166,7 +184,7 @@
         <template v-if="resultInfo.section_summary.major_axis">；自动锁定长轴：{{ String(resultInfo.section_summary.major_axis).toUpperCase() }} 向，固定长轴 A0：{{ Number(resultInfo.section_summary.fixed_major_axis_mm).toFixed(2) }} mm</template>
         <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(3) }}<template v-if="resultInfo.section_summary.default_k !== null && resultInfo.section_summary.default_k !== undefined">（默认 K_default：{{ Number(resultInfo.section_summary.default_k).toFixed(3) }}）</template></template>
         <template v-if="resultInfo.section_summary.press_axis">；压板方向：{{ String(resultInfo.section_summary.press_axis).toUpperCase() }}</template>
-        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template>。
+        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template><template v-if="resultInfo.section_summary.large_end_straight_mm > 0 && resultInfo.section_summary.exclude_large_end_straight">；已剔除大端直管段：{{ Number(resultInfo.section_summary.large_end_straight_mm).toFixed(2) }} mm</template><template v-if="resultInfo.section_summary.model_length_mm > 0">；最终模型总长：{{ Number(resultInfo.section_summary.model_length_mm).toFixed(2) }} mm</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_source">；中心线来源：{{ centerlineSourceLabel(resultInfo.bend_report.centerline_source) }}</template>。
       </p>
       <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
       <p v-if="resultInfo.quality">曲面自检：侧面接缝最大 {{ resultInfo.quality.max_lateral_seam_deg.toFixed(2) }}°、最小面面积 {{ resultInfo.quality.min_face_area_mm2.toFixed(2) }} mm²（{{ resultInfo.quality.status === 'ok' ? '通过' : '有提示' }}）。</p>
@@ -472,6 +490,17 @@ function fmtVolume(value) {
   return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 3 })
 }
 
+function centerlineSourceLabel(source) {
+  const map = {
+    algorithm_c_sections: '算法 C 实测中心线（已清洗）',
+    canonical_coarse: '导入预处理真中心线',
+    step_extracted: '源 STEP 真中心线',
+    step_extracted_cached: '源 STEP 真中心线（缓存）',
+    section_centroid_fallback: '截面形心清洗回退',
+  }
+  return map[source] || source || '截面形心'
+}
+
 function entityDetail(info) {
   if (!info) return ''
   const bits = []
@@ -533,6 +562,7 @@ watch(
       config.wall_thickness_source = hasDataWall ? 'data' : 'constant'
     } else if (props.operation === 'flattening') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
+      config.exclude_large_end_straight = true
       config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)
       config.flattening_allowance = 0
       config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : undefined
@@ -544,6 +574,8 @@ watch(
       config.canonical_align = true
     } else if (props.operation === 'bending') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
+      config.exclude_large_end_straight = true
+      config.trim_non_monotonic_bend = true
       config.bend_percent = 100
       config.num_sections = 152
       config.flattening_executed = false
@@ -556,7 +588,7 @@ watch(
       config.canonical_align = true
       const previous = rfmStore.processConfigs.flattening
       if (previous) {
-        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'perimeter_offset_mm', 'total_length', 'num_sections']) {
+        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'perimeter_offset_mm', 'total_length', 'num_sections', 'exclude_large_end_straight']) {
           if (previous[key] !== undefined) config[key] = previous[key]
         }
       }
@@ -565,8 +597,14 @@ watch(
     if (props.operation === 'bending') {
       // 每次进入或切换设计都从关闭开始；已保存配置只恢复其他压弯/压扁参数。
       config.flattening_executed = false
+      if (config.trim_non_monotonic_bend === undefined || config.trim_non_monotonic_bend === null) {
+        config.trim_non_monotonic_bend = true
+      }
     }
     if (props.operation === 'flattening' || props.operation === 'bending') {
+      if (config.exclude_large_end_straight === undefined || config.exclude_large_end_straight === null) {
+        config.exclude_large_end_straight = true
+      }
       if (config.perimeter_offset_mm === undefined || config.perimeter_offset_mm === null) config.perimeter_offset_mm = 2.0
       if (config.flattening_allowance === undefined || config.flattening_allowance === null) config.flattening_allowance = 0
     }
@@ -578,6 +616,7 @@ watch(
   [
     () => config.perimeter_offset_mm,
     () => config.flattening_executed,
+    () => config.exclude_large_end_straight,
     () => rfmStore.designRecord?.id,
   ],
   () => scheduleFlatteningDefaults(),
@@ -710,13 +749,27 @@ async function refreshFlatteningDefaults() {
     const res = await rfmApi.flatteningDefaults(
       designId,
       config.perimeter_offset_mm ?? 2.0,
+      '',
+      config.exclude_large_end_straight !== false,
     )
     if (seq !== flatteningDefaultsSeq) return
     const data = res.data || {}
     if (!data.success) throw new Error(data.message || '压扁参数预计算失败')
     const previous = flatteningDefaults.value || {}
     const oldDefaultK = Number(previous.default_k)
+    const oldEffectiveLen = Number(previous.effective_length_mm)
     const currentK = Number(config.flattening_ratio)
+    if (props.operation === 'flattening' && Number.isFinite(Number(data.effective_length_mm))) {
+      const curTotal = Number(config.total_length)
+      const prevSrc = Number(data.source_length_mm)
+      const shouldSyncTotal = !Number.isFinite(curTotal)
+        || curTotal <= 0
+        || (Number.isFinite(oldEffectiveLen) && Math.abs(curTotal - oldEffectiveLen) <= 0.1)
+        || (Number.isFinite(prevSrc) && Math.abs(curTotal - prevSrc) <= 0.1)
+      if (shouldSyncTotal) {
+        config.total_length = Number(data.effective_length_mm)
+      }
+    }
     if (data.valid && Number.isFinite(Number(data.default_k))) {
       const kMin = Number(data.k_min)
       const kMax = Number(data.k_max)
@@ -890,6 +943,7 @@ async function handleGenerate() {
       mold_info: genRes.data.mold_info,
       section_summary: genRes.data.section_summary,
       quality: genRes.data.quality,
+      bend_report: genRes.data.bend_report || null,
     }
     rfmSessionId.value = sid
     // Surface-check findings share the existing warning strip. A rejected part

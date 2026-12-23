@@ -41,6 +41,23 @@
               </p>
             </el-form-item>
 
+            <el-form-item label="剔除大径端直管段">
+              <el-switch v-model="config.exclude_large_end_straight" />
+              <span class="form-hint">
+                开启后自动剔除大端直管段并扣减有效总长
+                <template v-if="flatteningDefaults?.large_end_straight_mm > 0">
+                  （当前识别大端直管段 {{ fmt(flatteningDefaults.large_end_straight_mm) }} mm）
+                </template>
+              </span>
+            </el-form-item>
+
+            <el-form-item label="自动截断后段反弯">
+              <el-switch v-model="config.trim_non_monotonic_bend" />
+              <span class="form-hint">
+                要求从小径端起保持单向弯曲（允许前直后弯）；检测到后段反弯/折返时自动物理截去后段并报警，关闭可人工保留全长。
+              </span>
+            </el-form-item>
+
             <el-form-item v-if="config.flattening_executed" label="截面数量（轴向）">
               <el-input-number v-model="config.num_sections" :min="20" :max="500" :step="10" :precision="0" />
             </el-form-item>

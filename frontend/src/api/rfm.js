@@ -17,12 +17,15 @@ export const rfmApi = {
   },
 
   /** 预计算压扁/先压扁的压弯默认长轴、默认 K 与等效圆报警 */
-  flatteningDefaults(designId, perimeterOffsetMm, sessionId = '') {
+  flatteningDefaults(designId, perimeterOffsetMm, sessionId = '', excludeLargeEndStraight = true) {
     const body = {}
     if (sessionId) body.session_id = sessionId
     else if (designId !== undefined && designId !== null && designId !== '') body.design_id = designId
     if (perimeterOffsetMm !== undefined && perimeterOffsetMm !== null && perimeterOffsetMm !== '') {
       body.perimeter_offset_mm = Number(perimeterOffsetMm)
+    }
+    if (excludeLargeEndStraight !== undefined && excludeLargeEndStraight !== null) {
+      body.exclude_large_end_straight = Boolean(excludeLargeEndStraight)
     }
     return api.post('/api/rfm/flattening-defaults', body)
   },

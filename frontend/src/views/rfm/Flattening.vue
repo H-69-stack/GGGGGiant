@@ -20,6 +20,15 @@
             class="flatten-alert"
           />
           <el-form :model="config" label-width="170px">
+            <el-form-item label="剔除大径端直管段">
+              <el-switch v-model="config.exclude_large_end_straight" />
+              <span class="form-hint">
+                开启后自动剔除大端直管段并扣减有效总长
+                <template v-if="flatteningDefaults?.large_end_straight_mm > 0">
+                  （当前识别大端直管段 {{ fmt(flatteningDefaults.large_end_straight_mm) }} mm，有效总长 {{ fmt(flatteningDefaults.effective_length_mm) }} mm）
+                </template>
+              </span>
+            </el-form-item>
             <el-form-item label="压扁段长度 (mm)">
               <el-input-number v-model="config.flattening_length" :min="1" :max="10000" :step="5" :precision="1" />
               <span class="form-hint">从大径端（+X 端）向小径端方向计算</span>

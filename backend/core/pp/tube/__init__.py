@@ -242,6 +242,7 @@ def _attach_canonical_meta(result, canon: Optional[dict]):
         "chord_length_mm": canon.get("chord_length_mm"),
         "max_lateral_mm": canon.get("max_lateral_mm"),
         "is_bent": canon.get("is_bent"),
+        "coarse_centerline": canon.get("coarse_centerline"),
         "method": canon.get("method"),
         "convention": canon.get("convention"),
     }

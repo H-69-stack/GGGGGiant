@@ -248,6 +248,32 @@ def _trim_large_end_rows(rows, ls_mm):
     return trimmed
 
 
+def _trim_large_end_sections(sections, ls_mm, raw_s0=0.0):
+    """按大径端直管段长度 ls_mm 同步裁剪 sections_full，并将站位归零。"""
+    if not sections:
+        return []
+    ls = float(ls_mm or 0.0)
+    if ls <= 1e-9:
+        return list(sections)
+    cut = float(raw_s0) + ls
+    trimmed = []
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        if bool(sec.get('end_straight_segment')) or sec.get('station_source') == 'end_straight_segment':
+            continue
+        try:
+            sv = float(sec.get('cumulative_length', 0.0))
+        except (TypeError, ValueError):
+            continue
+        if sv <= cut + 1e-6:
+            continue
+        item = dict(sec)
+        item['cumulative_length'] = sv - cut
+        trimmed.append(item)
+    return trimmed if len(trimmed) >= 2 else list(sections)
+
+
 def ellipse_perimeter(a, b):
     major, minor = max(a, b), min(a, b)
     return 4*major*ellipe(1-(minor/major)**2)
@@ -678,13 +704,39 @@ def flattening_defaults_for_rows(
     perimeter_offset_mm=2.0,
     *,
     smooth_perimeter=True,
+    exclude_large_end_straight=True,
+    end_straight_segments=None,
 ):
-    """Extract (s, P) from process rows, optionally smooth, then compute defaults."""
-    _rows, s, p = perimeter_series(perimeter_data)
+    """Extract (s, P) from process rows, optionally trim straight end & smooth, then compute defaults."""
+    raw_rows, raw_s, _raw_p = perimeter_series(perimeter_data)
+    raw_total = float(raw_s[-1])
+    ls_mm = 0.0
+    ls_source = 'none'
+    if exclude_large_end_straight:
+        ls_mm, ls_source = detect_large_end_straight(
+            raw_rows,
+            sections=sections_full,
+            end_straight_segments=end_straight_segments,
+        )
+    if ls_mm > 1e-9:
+        rows = _trim_large_end_rows(raw_rows, ls_mm)
+        sections_eff = _trim_large_end_sections(sections_full, ls_mm, float(raw_s[0]))
+    else:
+        rows = raw_rows
+        sections_eff = sections_full
+    _rows, s, p = perimeter_series(rows)
     if smooth_perimeter:
         p = smooth_perimeter_series(s, p)
-    return flattening_defaults_from_sections(
-        sections_full, s, p, perimeter_offset_mm=perimeter_offset_mm)
+    result = flattening_defaults_from_sections(
+        sections_eff, s, p, perimeter_offset_mm=perimeter_offset_mm)
+    result.update({
+        'large_end_straight_mm': float(ls_mm),
+        'large_end_straight_source': ls_source,
+        'exclude_large_end_straight': bool(exclude_large_end_straight),
+        'effective_length_mm': float(s[-1]),
+        'source_length_mm': float(raw_total),
+    })
+    return result
 
 
 def flattening_section_axes(
@@ -1645,17 +1697,54 @@ class FlatteningProcessor(BaseProcessor):
         self.canonical_align = False
         self.native_three_face = False
         self.native_four_face = False
+        # 大径端直管段剔除开关（与扩口统一，默认开启）
+        self.exclude_large_end_straight = True
+        self.end_straight_segments = None
+        self.large_end_straight_mm = 0.0
+        self.large_end_straight_source = 'none'
+        self.effective_length_mm = None
 
-    def _perimeter_series_for_model(self):
-        rows, s, p = perimeter_series(self.perimeter_data)
+    def _effective_data(self):
+        raw_rows, raw_s, _raw_p = perimeter_series(self.perimeter_data)
+        raw_total = float(raw_s[-1])
+        ls_mm = 0.0
+        ls_source = 'none'
+        if getattr(self, 'exclude_large_end_straight', True):
+            ls_mm, ls_source = detect_large_end_straight(
+                raw_rows,
+                sections=self.sections_full,
+                end_straight_segments=getattr(self, 'end_straight_segments', None),
+            )
+        if ls_mm > 1e-9:
+            rows = _trim_large_end_rows(raw_rows, ls_mm)
+            sections_eff = _trim_large_end_sections(self.sections_full, ls_mm, float(raw_s[0]))
+        else:
+            rows = raw_rows
+            sections_eff = list(self.sections_full or [])
+        rows, s, p = perimeter_series(rows)
         if getattr(self, 'smooth_perimeter', True):
             p = smooth_perimeter_series(s, p)
+        self.large_end_straight_mm = float(ls_mm)
+        self.large_end_straight_source = ls_source
+        self.effective_length_mm = float(s[-1])
+        return rows, s, p, sections_eff, float(ls_mm), ls_source, raw_total
+
+    def _perimeter_series_for_model(self):
+        rows, s, p, _sections_eff, _ls_mm, _ls_source, _raw_total = self._effective_data()
         return rows, s, p
 
     def flattening_defaults(self, perimeter_offset_mm=None):
         offset = float(self.perimeter_offset_mm if perimeter_offset_mm is None else perimeter_offset_mm)
-        _rows, s, p = self._perimeter_series_for_model()
-        return flattening_defaults_from_sections(self.sections_full, s, p, offset)
+        _rows, s, p, sections_eff, ls_mm, ls_source, raw_total = self._effective_data()
+        result = flattening_defaults_from_sections(sections_eff, s, p, offset)
+        result.update({
+            'large_end_straight_mm': float(ls_mm),
+            'large_end_straight_source': ls_source,
+            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', True)),
+            'effective_length_mm': float(s[-1]),
+            'source_length_mm': float(raw_total),
+        })
+        return result
 
     def resolve_flattening_ratio(self, info=None):
         info = info or self.flattening_defaults()
@@ -1677,11 +1766,25 @@ class FlatteningProcessor(BaseProcessor):
 
     def _ordered_perimeter_from_small_end(self):
         """将周长序列统一排列为「小径端 s=0 → 大径端 s=total」，压扁仍从大径端起算。"""
-        rows, s, p = self._perimeter_series_for_model()
-        total = float(self.total_length or s[-1])
+        _rows, s, p, _sections_eff, ls_mm, _ls_source, raw_total = self._effective_data()
+        eff_total = float(s[-1])
+        if self.total_length is None:
+            total = eff_total
+        else:
+            total = float(self.total_length)
+            # 前端可能仍持有未剔除大端直管段前的总长；开启剔除时自动钳位至有效总长
+            if ls_mm > 1e-9 and eff_total < total <= raw_total + 1e-3:
+                total = eff_total
         fl, tl = float(self.flattening_length), float(self.transition_length)
-        if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
+        if min(total, fl) <= 0 or tl < 0 or total > eff_total + 1e-6:
             raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
+        if fl > total + 1e-6:
+            raise ValueError(f'压扁段长度 ({fl:.1f} mm) 超出剔除直管段后的有效总长 ({total:.1f} mm)')
+        if fl + tl > total + 1e-6:
+            if ls_mm > 1e-9 and fl + tl <= raw_total + 1e-3:
+                tl = max(0.0, total - fl)
+            else:
+                raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
         small_end = identify_small_end_side(s, p)
         if small_end == 'end':
             # 常规数据：s=0 为大径端、s[-1] 为小径端；保留大径端起的 [0, total] 再反转成小径端起
@@ -1817,8 +1920,144 @@ class BendingProcessor(FlatteningProcessor):
         self.flattening_executed = False
         self.bend_percent = 100
         self.bend_warning = None
+        self.trim_non_monotonic_bend = True
+        self.true_centerline = None
+        self.centerline_source = 'sections'
+        self.centerline_warning = None
+        self.bend_monotonic_report = None
+        self.effective_model_length_mm = None
+        self.centerline_clean_info = None
+
+    def _resolve_canonical_centerline(self, sections_eff, small_end, ls_mm):
+        """解析规范 xOy 系中心线（小径端原点、初始切向 +X、拱起朝 +Y），已按 ls_mm 剔除大端直管段。"""
+        from core.rfm.bending_centerline import (
+            clean_section_centerline,
+            trim_centerline_large_end,
+        )
+
+        true_cl = self.true_centerline
+        if true_cl is not None:
+            arr = np.asarray(true_cl, dtype=float)
+            if arr.ndim == 2 and arr.shape[1] == 3 and len(arr) >= 4 and np.all(np.isfinite(arr)):
+                cl_aligned = canonicalize_centerline_xoy(arr, small_end='start')
+                if ls_mm > 1e-9:
+                    cl_aligned = trim_centerline_large_end(cl_aligned, ls_mm)
+                self.centerline_clean_info = None
+                return cl_aligned
+
+        if sections_eff and len(sections_eff) >= 2:
+            cl_aligned, _arc_small, clean_info = clean_section_centerline(
+                sections_eff, small_end=small_end,
+            )
+            self.centerline_clean_info = clean_info
+            return cl_aligned
+
+        cl = self.centerline
+        if cl is None or len(cl) < 2 or not np.all(np.isfinite(cl)):
+            raise ValueError('压弯缺少有效中心线，请重新读取管件')
+        cl_aligned = canonicalize_centerline_xoy(cl, small_end=small_end)
+        if ls_mm > 1e-9:
+            cl_aligned = trim_centerline_large_end(cl_aligned, ls_mm)
+        self.centerline_clean_info = None
+        return cl_aligned
 
     def generate_model(self):
+        from core.rfm.bending_centerline import check_and_trim_monotonic_bend
+
+        if self.canonical_align:
+            _rows, s, p, sections_eff, ls_mm, _ls_source, _raw_total = self._effective_data()
+            small_end = identify_small_end_side(s, p)
+            cl_aligned = self._resolve_canonical_centerline(sections_eff, small_end, ls_mm)
+
+            cl_final, mono_report = check_and_trim_monotonic_bend(
+                cl_aligned,
+                trim_enabled=bool(getattr(self, 'trim_non_monotonic_bend', True)),
+            )
+            self.bend_monotonic_report = mono_report
+            arc_final = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(cl_final, axis=0), axis=1))]
+            total_cl_len = float(arc_final[-1])
+            if total_cl_len <= 1e-6:
+                raise ValueError('压弯有效中心线长度不足，无法生成模型')
+            self.effective_model_length_mm = total_cl_len
+
+            # 统一将有效周长按小径端 s=0 → 大径端 s=L_perim_eff 排列
+            if small_end == 'end':
+                s_small = np.sort(s[-1] - s)
+                p_small = p[::-1]
+            else:
+                s_small = s.copy()
+                p_small = p.copy()
+            perim_eff_len = float(s_small[-1])
+
+            step = min(5.0, total_cl_len / max(2, int(self.num_sections) - 1))
+            grid = _thin_stations(_stations(np.r_[arc_final, _grid(total_cl_len, step), total_cl_len]))
+
+            # 按归一化站位映射 QA 周长，避免算法 A 单侧外壁弧长与真中心线弧长微差触发误报错；
+            # 若发生非单向弯曲物理截断，则按保留比例只截取前段周长。
+            orig_cl_len = float(mono_report.get('original_length_mm') or total_cl_len)
+            keep_ratio = (total_cl_len / orig_cl_len) if (mono_report.get('truncated') and orig_cl_len > 1e-6) else 1.0
+            s_perim_target = (grid / total_cl_len) * (perim_eff_len * keep_ratio)
+            p_mapped = np.interp(s_perim_target, s_small, p_small)
+
+            keep_idx = None
+            if self.flattening_executed:
+                info = self.flattening_defaults()
+                ratio, info = self.resolve_flattening_ratio(info)
+                self.resolved_flattening_ratio = ratio
+                offset = float(self.perimeter_offset_mm)
+                default_ratio = float(info['default_k'])
+                self.flattening_info = info
+                self.major_axis = info['major_axis']
+                self.press_axis = info['press_axis']
+                self.fixed_major_axis_mm = float(info['fixed_major_axis_mm'])
+                self.default_k = default_ratio
+                self.k_min = float(info['k_min'])
+                self.k_max = float(info['k_max'])
+                self.applied_perimeter_offset_mm = offset
+                fl = float(self.flattening_length)
+                tl = float(self.transition_length)
+                if fl > total_cl_len + 1e-6:
+                    raise ValueError(
+                        f'压扁段长度 ({fl:.1f} mm) 超出当前压弯有效长度 ({total_cl_len:.1f} mm)，请减小压扁段长度'
+                    )
+                if fl + tl > total_cl_len + 1e-6:
+                    tl = max(0.0, total_cl_len - fl)
+                # 重新插入关键过渡站位，确保压扁/过渡边界清晰
+                grid = _thin_stations(_stations(np.r_[grid, max(0.0, total_cl_len - fl - tl), max(0.0, total_cl_len - fl), total_cl_len]))
+                s_perim_target = (grid / total_cl_len) * (perim_eff_len * keep_ratio)
+                p_mapped = np.interp(s_perim_target, s_small, p_small)
+                dims = np.asarray([
+                    flattening_section_axes(
+                        float(p_qa) + offset,
+                        default_ratio=default_ratio,
+                        ratio=ratio,
+                        dist_from_large=total_cl_len - float(x_pos),
+                        flattening_length=fl,
+                        transition_length=tl,
+                    )
+                    for x_pos, p_qa in zip(grid, p_mapped)
+                ], float)
+                keep_idx = [
+                    int(np.argmin(np.abs((total_cl_len - grid) - fl))),
+                    int(np.argmin(np.abs((total_cl_len - grid) - (fl + tl)))),
+                ]
+            else:
+                dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
+
+            points = np.column_stack([np.interp(grid, arc_final, cl_final[:, i]) for i in range(3)])
+            points = scale_centerline_curvature(points, self.bend_percent, zero_axis='x')
+            frames = transport_frames(points)
+            normals = np.asarray([frame[0] for frame in frames], float)
+            horizontal, _vertical = press_frame(
+                normals, press_vector(self.press_axis), np.array([0., 0., 1.]),
+            )
+            self.generated_stations, self.generated_axes = grid, dims
+            self.generated_centerline = points
+            self.bend_warning = check_bend_curvature(points, dims)
+            self.native_three_face = True
+            self.native_four_face = False
+            return self._finish(_build_three_face_solid(points, normals, horizontal, dims, keep_indices=keep_idx))
+
         rows, s, p = perimeter_series(self.perimeter_data)
         if getattr(self, 'smooth_perimeter', True):
             p = smooth_perimeter_series(s, p)
@@ -1836,48 +2075,6 @@ class BendingProcessor(FlatteningProcessor):
             raise ValueError('中心线存在重复点')
         if arc[-1] > s[-1]+max(.05, s[-1]*.001):
             raise ValueError('中心线长度超出工艺截面数据范围')
-
-        if self.canonical_align:
-            small_end = identify_small_end_side(s, p)
-            # 中心线预处理：小径端放原点、初始切向对齐 +X、关于 xOy 面对称且拱起朝 +Y
-            cl_aligned = canonicalize_centerline_xoy(cl, small_end=small_end)
-            if small_end == 'end':
-                arc_small = np.sort(arc[-1] - arc)
-                s_small = np.sort(s[-1] - s)
-                p_small = p[::-1]
-            else:
-                arc_small = arc.copy()
-                s_small = s.copy()
-                p_small = p.copy()
-
-            if self.flattening_executed:
-                grid, dims = self.canonical_section_dimensions()
-                if abs(grid[-1] - arc_small[-1]) > max(.05, arc_small[-1] * .001):
-                    raise ValueError('压弯前的压扁模型总长与中心线不一致')
-            else:
-                grid = _thin_stations(_stations(np.r_[arc_small, s_small[s_small < arc_small[-1]], arc_small[-1]]))
-                dims = np.repeat((np.interp(grid, s_small, p_small) / (2 * np.pi))[:, None], 2, axis=1)
-
-            points = np.column_stack([np.interp(grid, arc_small, cl_aligned[:, i]) for i in range(3)])
-            points = scale_centerline_curvature(points, self.bend_percent, zero_axis='x')
-            frames = transport_frames(points)
-            normals = np.asarray([frame[0] for frame in frames], float)
-            horizontal, _vertical = press_frame(
-                normals, press_vector(self.press_axis), np.array([0., 0., 1.]),
-            )
-            self.generated_stations, self.generated_axes = grid, dims
-            self.generated_centerline = points
-            self.bend_warning = check_bend_curvature(points, dims)
-            self.native_three_face = True
-            self.native_four_face = False
-            keep_idx = None
-            if self.flattening_executed:
-                keep_idx = [
-                    int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length)))),
-                    int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length + self.transition_length)))),
-                ]
-            return self._finish(_build_three_face_solid(points, normals, horizontal, dims, keep_indices=keep_idx))
-
         if self.flattening_executed:
             grid, dims = self.section_dimensions()
             if abs(grid[-1]-arc[-1]) > max(.05, arc[-1]*.001):

@@ -451,6 +451,10 @@ def canonicalize_step_file(
         write_step_shape(aligned_shape, dst)
         bbox = shape_bounding_box(aligned_shape)
 
+    canon_centers = apply_rigid_transform_points(centers, tf["R"], tf["t"])
+    if tf["small_end_side"] == "end":
+        canon_centers = canon_centers[::-1].copy()
+
     return {
         "applied": True,
         "already_canonical": bool(tf["already_canonical"]),
@@ -465,6 +469,7 @@ def canonicalize_step_file(
         "max_lateral_mm": round(float(tf["max_lateral_mm"]), 4),
         "is_bent": bool(tf["is_bent"]),
         "bounding_box": bbox,
+        "coarse_centerline": canon_centers.tolist(),
         "method": "coarse_sections_xoy",
         "convention": "small_end_yoz_origin_inward_normal_pos_x_bend_xoy_pos_y",
     }
@@ -579,6 +584,10 @@ def canonicalize_stl_file(
         float(bounds[0][0]), float(bounds[0][1]), float(bounds[0][2]),
         float(bounds[1][0]), float(bounds[1][1]), float(bounds[1][2]),
     ]
+    canon_centers = apply_rigid_transform_points(centers, tf["R"], tf["t"])
+    if tf["small_end_side"] == "end":
+        canon_centers = canon_centers[::-1].copy()
+
     return {
         "applied": True,
         "already_canonical": bool(tf["already_canonical"]),
@@ -593,6 +602,7 @@ def canonicalize_stl_file(
         "max_lateral_mm": round(float(tf["max_lateral_mm"]), 4),
         "is_bent": bool(tf["is_bent"]),
         "bounding_box": bbox,
+        "coarse_centerline": canon_centers.tolist(),
         "method": "coarse_sections_xoy",
         "convention": "small_end_yoz_origin_inward_normal_pos_x_bend_xoy_pos_y",
     }
