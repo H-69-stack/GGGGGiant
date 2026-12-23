@@ -1927,6 +1927,12 @@ class BendingProcessor(FlatteningProcessor):
         self.bend_monotonic_report = None
         self.effective_model_length_mm = None
         self.centerline_clean_info = None
+        self.bending_reference_mode = 'centerline'
+        self.bending_profile_side = 'auto'
+        self.profile_lines = None
+        self.profile_source = None
+        self.profile_bend_info = None
+        self.generated_profile_curve = None
 
     def _resolve_canonical_centerline(self, sections_eff, small_end, ls_mm):
         """解析规范 xOy 系中心线（小径端原点、初始切向 +X、拱起朝 +Y），已按 ls_mm 剔除大端直管段。"""
@@ -1961,10 +1967,137 @@ class BendingProcessor(FlatteningProcessor):
         self.centerline_clean_info = None
         return cl_aligned
 
+    def _generate_profile_based_model(self):
+        from core.rfm.bending_centerline import (
+            check_and_trim_monotonic_bend,
+            offset_sections_from_profile_curve,
+            prepare_profile_reference_curve,
+        )
+
+        _rows, s, p, _sections_eff, ls_mm, _ls_source, _raw_total = self._effective_data()
+        small_end = identify_small_end_side(s, p)
+        if small_end == 'end':
+            s_small = np.sort(s[-1] - s)
+            p_small = p[::-1]
+        else:
+            s_small = s.copy()
+            p_small = p.copy()
+        perim_eff_len = float(s_small[-1])
+
+        p_ref_aligned, prep_meta = prepare_profile_reference_curve(
+            self.profile_lines,
+            side=getattr(self, 'bending_profile_side', 'auto'),
+            exclude_large_end_straight=bool(getattr(self, 'exclude_large_end_straight', True)),
+            ls_mm=ls_mm,
+            end_straight_segments=getattr(self, 'end_straight_segments', None),
+            sections_full=self.sections_full,
+        )
+
+        p_ref_final, mono_report = check_and_trim_monotonic_bend(
+            p_ref_aligned,
+            trim_enabled=bool(getattr(self, 'trim_non_monotonic_bend', False)),
+            curve_label=f"基准型线（{prep_meta['side_label']}）",
+        )
+        self.bend_monotonic_report = mono_report
+        arc_p = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(p_ref_final, axis=0), axis=1))]
+        total_p_len = float(arc_p[-1])
+        if total_p_len <= 1e-6:
+            raise ValueError('基准型线有效长度不足，无法生成压弯模型')
+        self.effective_model_length_mm = total_p_len
+
+        step = min(5.0, total_p_len / max(2, int(self.num_sections) - 1))
+        grid = _thin_stations(_stations(np.r_[arc_p, _grid(total_p_len, step), total_p_len]))
+
+        orig_p_len = float(mono_report.get('original_length_mm') or total_p_len)
+        keep_ratio = (total_p_len / orig_p_len) if (mono_report.get('truncated') and orig_p_len > 1e-6) else 1.0
+        # 若关闭剔除直管段且对算法 A 主体型线做了外延，有效周长仍来自未裁除前全长或主体，按比例严格映射
+        s_perim_target = (grid / total_p_len) * (perim_eff_len * keep_ratio)
+        p_mapped = np.interp(s_perim_target, s_small, p_small)
+
+        keep_idx = None
+        if self.flattening_executed:
+            info = self.flattening_defaults()
+            ratio, info = self.resolve_flattening_ratio(info)
+            self.resolved_flattening_ratio = ratio
+            offset = float(self.perimeter_offset_mm)
+            default_ratio = float(info['default_k'])
+            self.flattening_info = info
+            self.major_axis = info['major_axis']
+            self.press_axis = info['press_axis']
+            self.fixed_major_axis_mm = float(info['fixed_major_axis_mm'])
+            self.default_k = default_ratio
+            self.k_min = float(info['k_min'])
+            self.k_max = float(info['k_max'])
+            self.applied_perimeter_offset_mm = offset
+            fl = float(self.flattening_length)
+            tl = float(self.transition_length)
+            if fl > total_p_len + 1e-6:
+                raise ValueError(
+                    f'压扁段长度 ({fl:.1f} mm) 超出当前压弯有效长度 ({total_p_len:.1f} mm)，请减小压扁段长度'
+                )
+            if fl + tl > total_p_len + 1e-6:
+                tl = max(0.0, total_p_len - fl)
+            grid = _thin_stations(_stations(np.r_[grid, max(0.0, total_p_len - fl - tl), max(0.0, total_p_len - fl), total_p_len]))
+            s_perim_target = (grid / total_p_len) * (perim_eff_len * keep_ratio)
+            p_mapped = np.interp(s_perim_target, s_small, p_small)
+            dims = np.asarray([
+                flattening_section_axes(
+                    float(p_qa) + offset,
+                    default_ratio=default_ratio,
+                    ratio=ratio,
+                    dist_from_large=total_p_len - float(x_pos),
+                    flattening_length=fl,
+                    transition_length=tl,
+                )
+                for x_pos, p_qa in zip(grid, p_mapped)
+            ], float)
+            keep_idx = [
+                int(np.argmin(np.abs((total_p_len - grid) - fl))),
+                int(np.argmin(np.abs((total_p_len - grid) - (fl + tl)))),
+            ]
+        else:
+            dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
+
+        p_grid = np.column_stack([np.interp(grid, arc_p, p_ref_final[:, i]) for i in range(3)])
+        p_grid[:, 2] = 0.0
+        p_scaled = scale_centerline_curvature(p_grid, self.bend_percent, zero_axis='x')
+        p_scaled[:, 2] = 0.0
+
+        tx = np.gradient(p_scaled[:, 0], grid)
+        ty = np.gradient(p_scaled[:, 1], grid)
+        tn = np.maximum(np.hypot(tx, ty), 1e-12)
+        t_tmp = np.column_stack([tx / tn, ty / tn, np.zeros(len(grid), dtype=float)])
+        horizontal, _vertical = press_frame(
+            t_tmp, press_vector(self.press_axis), np.array([0., 0., 1.]),
+        )
+
+        centers, normals, offset_info = offset_sections_from_profile_curve(
+            p_scaled,
+            grid,
+            dims,
+            horizontal,
+            side=prep_meta['resolved_side'],
+            bend_percent=self.bend_percent,
+        )
+        self.generated_stations, self.generated_axes = grid, dims
+        self.generated_centerline = centers
+        self.generated_profile_curve = p_scaled
+        self.bend_warning = check_bend_curvature(centers, dims)
+        self.profile_bend_info = {
+            **prep_meta,
+            **offset_info,
+            'profile_source': self.profile_source,
+        }
+        self.native_three_face = True
+        self.native_four_face = False
+        return self._finish(_build_three_face_solid(centers, normals, horizontal, dims, keep_indices=keep_idx))
+
     def generate_model(self):
         from core.rfm.bending_centerline import check_and_trim_monotonic_bend
 
         if self.canonical_align:
+            if str(getattr(self, 'bending_reference_mode', 'centerline') or 'centerline').strip().lower() == 'profile':
+                return self._generate_profile_based_model()
             _rows, s, p, sections_eff, ls_mm, _ls_source, _raw_total = self._effective_data()
             small_end = identify_small_end_side(s, p)
             cl_aligned = self._resolve_canonical_centerline(sections_eff, small_end, ls_mm)

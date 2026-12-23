@@ -5,6 +5,35 @@
       <RfmShell operation="bending">
         <template #default="{ config, flatteningDefaults, generateBlocked, blockReason }">
           <el-form :model="config" label-width="170px">
+            <el-form-item label="压弯基准链路">
+              <el-radio-group
+                v-model="config.bending_reference_mode"
+                @change="val => onReferenceModeChange(config, val)"
+              >
+                <el-radio-button value="centerline">链路一：中心线基准（默认）</el-radio-button>
+                <el-radio-button value="profile">链路二：型线基准（外壁贴靠）</el-radio-button>
+              </el-radio-group>
+              <p class="form-hint bend-hint">
+                <template v-if="config.bending_reference_mode === 'profile'">
+                  以 xOy 交线的外表面型线作为基准母线（截面垂直型线切向，中心按 xOy 半轴向管内偏置），导出文件名附加「_型线基准_上/下」，便于与链路一并排对比。
+                </template>
+                <template v-else>
+                  以真中心线（或清洗光顺后的截面形心）作为扫掠中心轨迹，保持默认稳定行为。
+                </template>
+              </p>
+            </el-form-item>
+
+            <el-form-item v-if="config.bending_reference_mode === 'profile'" label="基准型线选择">
+              <el-radio-group v-model="config.bending_profile_side">
+                <el-radio-button value="auto">沿用算法 A 基准（推荐）</el-radio-button>
+                <el-radio-button value="lower">下型线 (-Y 侧)</el-radio-button>
+                <el-radio-button value="upper">上型线 (+Y 侧)</el-radio-button>
+              </el-radio-group>
+              <p class="form-hint bend-hint">
+                外壁相切贴靠：C(s) = P_ref(s) + r_in(s)·N_in(s)。算法 A 记录默认与测量周长站位 1:1 对齐；算法 B/C 若关联原始 STEP 将自动按需提取 xOy 型线。
+              </p>
+            </el-form-item>
+
             <el-form-item label="弯度调整 (%)">
               <div class="bend-control">
                 <el-slider
@@ -37,7 +66,12 @@
                 </div>
               </div>
               <p class="form-hint bend-hint">
-                自动预处理为小径端在原点、大径端朝 +X、关于 xOy 面对称且拱起朝 +Y；0% 为沿 +X 轴水平直管，100% 为实测中心线弯度，101%–120% 更弯曲（弧长不变，仅支持整数）。
+                <template v-if="config.bending_reference_mode === 'profile'">
+                  直接对基准型线做等弧长曲率缩放并保持外壁贴靠（小径端截面中心在原点、初始切向 +X、关于 xOy 面对称）；0% 时基准侧外壁为绝对水平直线，100% 为实测型线弯度，101%–120% 更弯曲（仅支持整数）。
+                </template>
+                <template v-else>
+                  自动预处理为小径端在原点、大径端朝 +X、关于 xOy 面对称且拱起朝 +Y；0% 为沿 +X 轴水平直管，100% 为实测中心线弯度，101%–120% 更弯曲（弧长不变，仅支持整数）。
+                </template>
               </p>
             </el-form-item>
 
@@ -54,7 +88,12 @@
             <el-form-item label="自动截断后段反弯">
               <el-switch v-model="config.trim_non_monotonic_bend" />
               <span class="form-hint">
-                要求从小径端起保持单向弯曲（允许前直后弯）；检测到后段反弯/折返时自动物理截去后段并报警，关闭可人工保留全长。
+                <template v-if="config.bending_reference_mode === 'profile'">
+                  链路二检测基准型线 P_ref(s) 是否单向弯曲，默认关闭截断（仅报警提示），可手动开启自动截去后段反弯/扩口折返。
+                </template>
+                <template v-else>
+                  要求从小径端起保持单向弯曲（允许前直后弯）；检测到后段反弯/折返时自动物理截去后段并报警，关闭可人工保留全长。
+                </template>
               </span>
             </el-form-item>
 
@@ -172,6 +211,15 @@ const bendMarks = {
   0: '0% 水平',
   100: '100% 实测',
   120: '120%',
+}
+
+function onReferenceModeChange(config, val) {
+  if (val === 'profile') {
+    config.trim_non_monotonic_bend = false
+    if (!config.bending_profile_side) config.bending_profile_side = 'auto'
+  } else {
+    config.trim_non_monotonic_bend = true
+  }
 }
 
 function normalizeBendPercent(config, val) {

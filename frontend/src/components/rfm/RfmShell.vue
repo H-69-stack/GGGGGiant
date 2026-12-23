@@ -147,7 +147,7 @@
         :closable="false"
         show-icon
         style="margin-bottom:10px"
-        :title="resultInfo.bend_report.monotonic.truncated ? '非单向弯曲报警（已自动截断后段）' : '非单向弯曲提示（已按手动设置保留全长）'"
+        :title="monotonicAlertTitle(resultInfo.bend_report)"
         :description="resultInfo.bend_report.monotonic.message"
       />
       <el-alert
@@ -184,7 +184,7 @@
         <template v-if="resultInfo.section_summary.major_axis">；自动锁定长轴：{{ String(resultInfo.section_summary.major_axis).toUpperCase() }} 向，固定长轴 A0：{{ Number(resultInfo.section_summary.fixed_major_axis_mm).toFixed(2) }} mm</template>
         <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(3) }}<template v-if="resultInfo.section_summary.default_k !== null && resultInfo.section_summary.default_k !== undefined">（默认 K_default：{{ Number(resultInfo.section_summary.default_k).toFixed(3) }}）</template></template>
         <template v-if="resultInfo.section_summary.press_axis">；压板方向：{{ String(resultInfo.section_summary.press_axis).toUpperCase() }}</template>
-        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template><template v-if="resultInfo.section_summary.large_end_straight_mm > 0 && resultInfo.section_summary.exclude_large_end_straight">；已剔除大端直管段：{{ Number(resultInfo.section_summary.large_end_straight_mm).toFixed(2) }} mm</template><template v-if="resultInfo.section_summary.model_length_mm > 0">；最终模型总长：{{ Number(resultInfo.section_summary.model_length_mm).toFixed(2) }} mm</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_source">；中心线来源：{{ centerlineSourceLabel(resultInfo.bend_report.centerline_source) }}</template>。
+        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template><template v-if="resultInfo.section_summary.large_end_straight_mm > 0 && resultInfo.section_summary.exclude_large_end_straight">；已剔除大端直管段：{{ Number(resultInfo.section_summary.large_end_straight_mm).toFixed(2) }} mm</template><template v-if="resultInfo.section_summary.model_length_mm > 0">；最终模型总长：{{ Number(resultInfo.section_summary.model_length_mm).toFixed(2) }} mm</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.reference_mode === 'profile'">；基准链路：链路二（型线基准 · {{ resultInfo.bend_report.profile_info?.side_label || '自动' }}<template v-if="resultInfo.bend_report.profile_info?.min_wall_margin !== undefined">，内壁防自交裕度 {{ Number(resultInfo.bend_report.profile_info.min_wall_margin).toFixed(3) }}</template>）</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_source">；{{ resultInfo.bend_report?.reference_mode === 'profile' ? '型线来源' : '中心线来源' }}：{{ centerlineSourceLabel(resultInfo.bend_report.centerline_source) }}</template>。
       </p>
       <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
       <p v-if="resultInfo.quality">曲面自检：侧面接缝最大 {{ resultInfo.quality.max_lateral_seam_deg.toFixed(2) }}°、最小面面积 {{ resultInfo.quality.min_face_area_mm2.toFixed(2) }} mm²（{{ resultInfo.quality.status === 'ok' ? '通过' : '有提示' }}）。</p>
@@ -490,6 +490,14 @@ function fmtVolume(value) {
   return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 3 })
 }
 
+function monotonicAlertTitle(bendReport) {
+  const isProfile = bendReport?.reference_mode === 'profile'
+  const prefix = isProfile ? '基准型线非单向弯曲' : '中心线非单向弯曲'
+  return bendReport?.monotonic?.truncated
+    ? `${prefix}报警（已自动截断后段）`
+    : `${prefix}提示（已按手动设置保留全长）`
+}
+
 function centerlineSourceLabel(source) {
   const map = {
     algorithm_c_sections: '算法 C 实测中心线（已清洗）',
@@ -497,6 +505,10 @@ function centerlineSourceLabel(source) {
     step_extracted: '源 STEP 真中心线',
     step_extracted_cached: '源 STEP 真中心线（缓存）',
     section_centroid_fallback: '截面形心清洗回退',
+    algorithm_a_profile: '算法 A 实测 xOy 型线',
+    step_extracted_profile: '源 STEP 实时提取 xOy 型线',
+    step_extracted_profile_cached: '源 STEP xOy 型线（缓存）',
+    section_profile_points: '历史算法 A 站位型线点',
   }
   return map[source] || source || '截面形心'
 }
@@ -574,6 +586,8 @@ watch(
       config.canonical_align = true
     } else if (props.operation === 'bending') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
+      config.bending_reference_mode = 'centerline'
+      config.bending_profile_side = 'auto'
       config.exclude_large_end_straight = true
       config.trim_non_monotonic_bend = true
       config.bend_percent = 100
@@ -597,8 +611,10 @@ watch(
     if (props.operation === 'bending') {
       // 每次进入或切换设计都从关闭开始；已保存配置只恢复其他压弯/压扁参数。
       config.flattening_executed = false
+      if (!config.bending_reference_mode) config.bending_reference_mode = 'centerline'
+      if (!config.bending_profile_side) config.bending_profile_side = 'auto'
       if (config.trim_non_monotonic_bend === undefined || config.trim_non_monotonic_bend === null) {
-        config.trim_non_monotonic_bend = true
+        config.trim_non_monotonic_bend = config.bending_reference_mode !== 'profile'
       }
     }
     if (props.operation === 'flattening' || props.operation === 'bending') {

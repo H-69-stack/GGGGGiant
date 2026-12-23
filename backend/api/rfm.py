@@ -101,8 +101,18 @@ def _download_name(sess, kind='', preview=False):
     label = _RFM_OP_LABELS.get(op, op or '模型')
     ext = '.stl' if preview else '.step'
     bend_suffix = ''
+    profile_suffix = ''
     if op == 'bending':
-        bp = (sess.get('config') or {}).get('bend_percent')
+        cfg = sess.get('config') or {}
+        if str(cfg.get('bending_reference_mode') or 'centerline').strip().lower() == 'profile' and not sess.get('mold_info'):
+            side = str(sess.get('bending_resolved_profile_side') or '').strip().lower()
+            if side == 'upper':
+                profile_suffix = '_型线基准_上'
+            elif side == 'lower':
+                profile_suffix = '_型线基准_下'
+            else:
+                profile_suffix = '_型线基准'
+        bp = cfg.get('bend_percent')
         if bp is not None:
             bp_int = int(round(float(bp)))
             if bp_int != 100:
@@ -120,7 +130,7 @@ def _download_name(sess, kind='', preview=False):
     entity = sess.get((kind + '_' if kind else '') + 'entity') or {}
     route = entity.get('route') if isinstance(entity, dict) else None
     suffix = f'__{route}' if entity.get('applied') and route in ('c1', 'pipe') else ''
-    return f'{part}_{label}_{model}{bend_suffix}{suffix}{ext}'
+    return f'{part}_{label}_{model}{profile_suffix}{bend_suffix}{suffix}{ext}'
 
 def _write_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix='.tmp')
@@ -573,6 +583,16 @@ def _config(config):
             if axis not in ('x', 'y', 'z'):
                 raise ValueError('压板方向必须是 x / y / z')
             result[key] = axis
+        elif key == 'bending_reference_mode':
+            mode = str(value or 'centerline').strip().lower()
+            if mode not in ('centerline', 'profile'):
+                raise ValueError('压弯基准链路仅支持 centerline 或 profile')
+            result[key] = mode
+        elif key == 'bending_profile_side':
+            side = str(value or 'auto').strip().lower()
+            if side not in ('auto', 'upper', 'lower'):
+                raise ValueError('基准型线选择仅支持 auto / upper / lower')
+            result[key] = side
         elif key in ('mold_enabled', 'mold_auto_size', 'flattening_executed', 'canonical_align', 'match_cavity_length', 'exclude_large_end_straight', 'trim_non_monotonic_bend'):
             if not isinstance(value, bool):
                 raise ValueError(key+' 必须是布尔值')
@@ -642,6 +662,67 @@ def _resolve_bending_centerline_for_sess(sess):
     )
 
 
+def _has_valid_profile_lines(plines):
+    if not isinstance(plines, dict):
+        return False
+    for key in ('upper', 'lower'):
+        entry = plines.get(key)
+        if isinstance(entry, dict) and isinstance(entry.get('points'), list) and len(entry['points']) >= 2:
+            return True
+    return False
+
+
+def _resolve_bending_profile_for_sess(sess):
+    """按优先级解析压弯链路二基准型线字典，返回 ``(profile_lines_dict, source_key)``。"""
+    pl = sess.get('profile_lines')
+    if _has_valid_profile_lines(pl):
+        return pl, 'algorithm_a_profile'
+
+    cached = sess.get('extracted_profile_lines')
+    if _has_valid_profile_lines(cached):
+        return cached, 'step_extracted_profile_cached'
+
+    try:
+        step_path = _resolve_shaping_step(sess)
+    except ValueError:
+        step_path = None
+    if step_path:
+        try:
+            from core.rfm.bending_centerline import extract_step_xoy_profile_lines
+            extracted = extract_step_xoy_profile_lines(step_path)
+            sess['extracted_profile_lines'] = extracted
+            return extracted, 'step_extracted_profile'
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f'从源 STEP 提取 xOy 型线失败：{exc}。请改用链路一（中心线基准）。') from exc
+
+    # 兼容历史无 profile_lines 字段但带 profile_point 的算法 A 记录
+    secs = sess.get('sections_full') or []
+    pts = [
+        sec['profile_point'] for sec in secs
+        if isinstance(sec, dict)
+        and not bool(sec.get('end_straight_segment'))
+        and sec.get('station_source') != 'end_straight_segment'
+        and isinstance(sec.get('profile_point'), (list, tuple))
+        and len(sec['profile_point']) == 3
+    ]
+    if len(pts) >= 2:
+        ref_side = str((pl or {}).get('reference_side') or 'lower').strip().lower()
+        if ref_side not in ('upper', 'lower'):
+            ref_side = 'lower'
+        fallback_pl = {
+            ref_side: {'points': pts},
+            'reference_side': ref_side,
+            'shorter_side': ref_side,
+            'includes_straight_segment_mm': float((pl or {}).get('includes_straight_segment_mm') or 0.0),
+        }
+        return fallback_pl, 'section_profile_points'
+
+    raise ValueError(
+        '当前记录缺少算法 A 型线数据且未找到原始 STEP 文件（或源件为 STL），'
+        '无法使用链路二（型线基准），请切换回链路一（中心线基准）。'
+    )
+
+
 def _build_processor_from_sess(sess, *, resolve_centerline=False):
     proc = get_processor(sess['operation'])
     proc.set_session_data(sess.get('centerline') or None, sess.get('perimeter_data', []))
@@ -655,10 +736,17 @@ def _build_processor_from_sess(sess, *, resolve_centerline=False):
         # QA 已确认的形线关闭二次平滑，避免破坏直管段与最终确认形状。
         proc.smooth_perimeter = not bool(sess.get('qa_applied'))
     if resolve_centerline and sess['operation'] == 'bending':
-        true_cl, cl_source, cl_warning = _resolve_bending_centerline_for_sess(sess)
-        proc.true_centerline = true_cl
-        proc.centerline_source = cl_source
-        proc.centerline_warning = cl_warning
+        if str(getattr(proc, 'bending_reference_mode', 'centerline') or 'centerline').strip().lower() == 'profile':
+            plines, pl_source = _resolve_bending_profile_for_sess(sess)
+            proc.profile_lines = plines
+            proc.profile_source = pl_source
+            proc.centerline_source = pl_source
+            proc.centerline_warning = None
+        else:
+            true_cl, cl_source, cl_warning = _resolve_bending_centerline_for_sess(sess)
+            proc.true_centerline = true_cl
+            proc.centerline_source = cl_source
+            proc.centerline_warning = cl_warning
     return proc
 
 
@@ -1107,6 +1195,8 @@ def _init(results, operation, design=None, source=None):
     if operation == 'bending':
         config['bend_percent'] = 100
         config['trim_non_monotonic_bend'] = True
+        config['bending_reference_mode'] = 'centerline'
+        config['bending_profile_side'] = 'auto'
     src_file_path = design.get('source_file_path') or ((source or {}).get('source_file_path') if isinstance(source, dict) else '') or ''
     src_file_name = design.get('source_file_name') or ((source or {}).get('source_file_name') if isinstance(source, dict) else '') or design.get('display_name') or ''
     canon_meta = results.get('canonical_preprocessing') or (results.get('analysis_quality') or {}).get('canonical_preprocessing') or {}
@@ -1124,6 +1214,7 @@ def _init(results, operation, design=None, source=None):
             'qa_source_info': qa_source_info, 'qa_applied': qa_applied, 'qa_warning': qa_warning,
             'flattening_defaults': flattening_defaults,
             'end_straight_segments': results.get('end_straight_segments'),
+            'profile_lines': results.get('profile_lines'),
             'analysis_quality': results.get('analysis_quality', {}),
             'source_part': source_part,
             'generated': False, 'cavity_generated': False, 'mandrel_generated': False,
@@ -1895,6 +1986,12 @@ def _generate(kind):
             sess['mandrel_'+key] = sess[key]
     if not kind:
         sess['mold_info'] = mold_info
+    if op == 'bending':
+        pinfo = getattr(proc, 'profile_bend_info', None) or {}
+        if pinfo.get('resolved_side'):
+            sess['bending_resolved_profile_side'] = pinfo['resolved_side']
+        else:
+            sess.pop('bending_resolved_profile_side', None)
     _save_sess(sid, sess)
     out_dir = os.path.join(DATA_DIR, 'rfm_'+op)
     os.makedirs(out_dir, exist_ok=True)
@@ -1934,10 +2031,17 @@ def _generate(kind):
             float(getattr(proc, 'effective_model_length_mm', None) or getattr(proc, 'effective_length_mm', None) or 0.0)
             if op in ('flattening', 'bending') else None
         ),
+        'bending_reference_mode': getattr(proc, 'bending_reference_mode', 'centerline') if op == 'bending' else None,
+        'bending_profile_side': (
+            (getattr(proc, 'profile_bend_info', None) or {}).get('resolved_side')
+            if op == 'bending' else None
+        ),
     }
     bend_report = None
     if op == 'bending':
         bend_report = {
+            'reference_mode': getattr(proc, 'bending_reference_mode', 'centerline'),
+            'profile_info': getattr(proc, 'profile_bend_info', None),
             'centerline_source': getattr(proc, 'centerline_source', 'sections'),
             'centerline_warning': getattr(proc, 'centerline_warning', None),
             'monotonic': getattr(proc, 'bend_monotonic_report', None),
