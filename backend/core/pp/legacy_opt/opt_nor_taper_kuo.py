@@ -3,7 +3,7 @@
 import numpy as np
 from typing import Dict, Any
 from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
-from .common import LegacyOptCommonMixin
+from .common import LegacyOptCommonMixin, flaring_segment_score, taper_extension_score
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -170,16 +170,9 @@ class OPT_Nor_Taper_Kuo(LegacyOptCommonMixin):
 
         # 1. 计算扩口优化系数 (50%)
         if L1 > 0 and Dn < self.D1:
-            # 扩口率 = (D1 - D0) / D0 * 100%
+            # 扩口率 = (D1 - Dn) / Dn
             flaring_ratio = (self.D1 - Dn) / Dn
-            # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
-            max_boundary = 0.8  # 最大边界值80%
-            KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
-            if flaring_ratio > 0.8:
-                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
-                # print('不满足扩口率约束')
-            else:
-                fitness += KKYHXS
+            fitness += flaring_segment_score(flaring_ratio, expansion_weight, max_penalty, max_up)
         else:
             #无扩口或不合理扩口
             fitness += 0
@@ -250,12 +243,9 @@ class OPT_Nor_Taper_Kuo(LegacyOptCommonMixin):
             # 计算外延伸率 - 外径变化率
             outer_extension_ratio = (self.D2 - self.D3) / self.D2
             self.outer_extension_ratio = outer_extension_ratio
-            max_boundary = 0.3  # 30%的边界值
-            if  outer_extension_ratio > max_boundary:
-                TPYHXS = -max_penalty
-                #print('不满足延伸率约束')
-            else:
-                TPYHXS = min(max_up, max_boundary/outer_extension_ratio*taper_weight)
+            TPYHXS = taper_extension_score(
+                outer_extension_ratio, taper_weight, 1 / 3, max_penalty, max_up
+            )
             fitness += TPYHXS
         else:
             # 无TAPER或不合理TAPER
@@ -265,13 +255,13 @@ class OPT_Nor_Taper_Kuo(LegacyOptCommonMixin):
         penalty = 0
         # 扩口段长度约束 - 减小惩罚
         if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
+            if abs(L1 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
                 penalty += max_penalty
                 # print('不满足扩口段长度约束')
             else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
 
         fitness -= penalty
 

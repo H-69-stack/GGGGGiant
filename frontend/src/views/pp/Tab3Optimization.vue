@@ -773,15 +773,15 @@ function confirmAllowance() {
 const WEIGHT_SCHEMA = {
   // GA 组
   'tp+taper+flaring': [
-    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
     { key: 'tp_extract', label: 'TP抽段',  default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
-    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（理想 < 30%）' },
+    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（≤25% 满分，不超过 30%）' },
   ],
   'normal+tp+taper+flaring': [
-    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'expansion',  label: '扩口段',  default: 0.25, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
     { key: 'pt_extract', label: '普通抽段', default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
     { key: 'tp_extract', label: 'TP抽段',  default: 0.25, hint: '截面积变化率（理想 20% ~ 50%）' },
-    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（理想 < 30%）' },
+    { key: 'taper',      label: 'Taper段', default: 0.25, hint: '外延伸率约束（≤25% 满分，不超过 30%）' },
   ],
   // 暴力枚举组
   'tp': [
@@ -796,17 +796,17 @@ const WEIGHT_SCHEMA = {
     { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
   ],
   'tp+flaring': [
-    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
     { key: 'tp_extract', label: 'TP抽段',  default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
   ],
   'normal+taper+flaring': [
-    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）' },
+    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
     { key: 'pt_extract', label: '普通抽段', default: 1 / 3, hint: '截面积变化率（理想 20% ~ 50%）' },
-    { key: 'taper',      label: 'Taper段', default: 1 / 3, hint: '外延伸率约束（理想 < 30%）' },
+    { key: 'taper',      label: 'Taper段', default: 1 / 3, hint: '外延伸率约束（≤25% 满分，不超过 30%）' },
   ],
   'normal+taper': [
     { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
-    { key: 'taper',      label: 'Taper段', default: 1 / 2, hint: '外延伸率约束（理想 < 30%）' },
+    { key: 'taper',      label: 'Taper段', default: 1 / 2, hint: '外延伸率约束（≤25% 满分，不超过 30%）' },
   ],
 }
 

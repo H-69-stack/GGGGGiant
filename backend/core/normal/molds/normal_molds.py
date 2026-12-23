@@ -1,7 +1,6 @@
 """
 Normal Module - Mold classes for DC0124, DC0121, DC0125 machines.
 """
-import math
 from datetime import date
 from .base_mold import BaseMoldClass
 from core.common.params import format_length_value, relief_hole_values
@@ -16,9 +15,15 @@ D_TO_D2_TABLE = {
 
 
 def min_positive_wall(Tx):
-    """T1–T4 中大于 0 的最小壁厚。壁厚为 0 的段不参与芯轴和退料模直径。"""
+    """T1–T4 中大于 0 的最小壁厚。抽管退料模按芯轴最大直径计算，对应最小正壁厚。"""
     values = [Tx[key] for key in ('T1', 'T2', 'T3', 'T4') if Tx.get(key, 0) > 0]
     return min(values) if values else None
+
+
+def max_positive_wall(Tx):
+    """T1–T4 中大于 0 的最大壁厚。壁厚为 0 的段不参与成型芯轴和成型退料模直径。"""
+    values = [Tx[key] for key in ('T1', 'T2', 'T3', 'T4') if Tx.get(key, 0) > 0]
+    return max(values) if values else None
 
 
 def lookup_d2(d_value):
@@ -103,9 +108,9 @@ class ADBT(BaseMoldClass):
     Parameters follow the old ``ShrinkTubeMandrel`` layout:
       %%Cd1/2/3 = D - 2*T1/2/3；壁厚 ≤ 0 时为 /
       %%Cd4 = D - 2*T4；T4 ≤ 0 时为 /
-      L1 = Lx['L1'] + 5,  L3 = Lx['L3'],  L4 = Lx['L4']
+      L1 = Lx['L1'] + 5,  L2 = Mx['M1'],  L3 = Lx['L2'],  L4 = Mx['M2'],  L5 = Lx['L3']
       M螺纹 from max diameter
-      LT = 1060 or ceil((total+320)/5)*5
+      LT = 1060 if L+320 < 1060 else 1140，与成型芯轴 SS01 相同
     """
 
     def __init__(self):
@@ -141,11 +146,13 @@ class ADBT(BaseMoldClass):
         self.parameters['%%CA'] = ca
         self.parameters['L'] = hole_l
 
-        # L1 有长度时仍加 5。L1–L4 源长度为 0 时写成 /
+        # 图纸 L1–L5：长度 / 过渡段 / 长度 / 过渡段 / 长度
+        # 对应管件参数 L1、M1、L2、M2、L3。L1 有长度时仍加 5。源长度为 0 时写成 /
         l1 = Lx.get('L1', 0)
+        m1 = Mx.get('M1', 0)
         l2 = Lx.get('L2', 0)
+        m2 = Mx.get('M2', 0)
         l3 = Lx.get('L3', 0)
-        l4 = Lx.get('L4', 0)
 
         def length_or_blank(value, extra=0):
             if value <= 0:
@@ -153,19 +160,20 @@ class ADBT(BaseMoldClass):
             return format_length_value(value + extra)
 
         self.parameters['L1'] = length_or_blank(l1, 5)
-        self.parameters['L2'] = length_or_blank(l2)
-        self.parameters['L3'] = length_or_blank(l3)
-        self.parameters['L4'] = length_or_blank(l4)
+        self.parameters['L2'] = length_or_blank(m1)
+        self.parameters['L3'] = length_or_blank(l2)
+        self.parameters['L4'] = length_or_blank(m2)
+        self.parameters['L5'] = length_or_blank(l3)
 
         # M螺纹 from max diameter
         d4_val = D - 2 * Tx.get('T3', 0) - 0.5 + offset
         self.parameters['M螺纹'] = 'M36' if d4_val > 36 else 'M20'
 
-        # LT
-        total_len = (0 if l1 <= 0 else l1 + 5) + l2 + l3 + (0 if l4 <= 0 else l4)
-        self.parameters['LT'] = '1060' if total_len + 320 < 1060 else str(
-            math.ceil((total_len + 320) / 5) * 5
-        )
+        # LT：与成型芯轴 SS01 相同，用管件长度 L，不用 L1–L4 段长合计
+        if L + 320 < 1060:
+            self.parameters['LT'] = '1060'
+        else:
+            self.parameters['LT'] = '1140'
 
         # 缩管模直径
         self.parameters['缩管模直径'] = str(round(D + offset, 2))
@@ -252,10 +260,10 @@ class DC0124_AD02(BaseMoldClass):
         self.parameters['图号'] = external_params['图号']
         if not normal_add:
             return
-        t_min = min_positive_wall(Tx)
-        if t_min is None:
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
             return
-        A = float(D) - 2 * t_min - 0.1
+        A = float(D) - 2 * t_max - 0.1
     
         self.parameters['%%CA'] = str(round(A, 1))
         self.parameters['件数'] = external_params['件数']
@@ -283,13 +291,13 @@ class DC0124_SS01(BaseMoldClass):
             self.change = False
             return
 
-        t_min = min_positive_wall(Tx)
-        if t_min is None:
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
             self.change = False
             return
-        d_cd = D - 2 * t_min - 0.3
+        d_cd = D - 2 * t_max - 0.3
         self.parameters['%%CD'] = str(round(d_cd, 1))
-        self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
+        self.parameters['M螺纹'] = 'M36' if d_cd > 36 else 'M20'
         self.parameters['%%CA'] = '/'
         self.parameters['L'] = '/'
         # LT
@@ -323,11 +331,11 @@ class DC0121_SS01(BaseMoldClass):
             self.change = False
             return
 
-        t_min = min_positive_wall(Tx)
-        if t_min is None:
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
             self.change = False
             return
-        d_cd = D - 2 * t_min - 0.3
+        d_cd = D - 2 * t_max - 0.3
         self.parameters['%%CD'] = str(round(d_cd, 1))
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
         self.parameters['%%CA'] = '/'
@@ -362,11 +370,11 @@ class DC0125_SS01(BaseMoldClass):
             self.change = False
             return
 
-        t_min = min_positive_wall(Tx)
-        if t_min is None:
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
             self.change = False
             return
-        d_cd = D - 2 * t_min - 0.3
+        d_cd = D - 2 * t_max - 0.3
         self.parameters['%%CD'] = str(round(d_cd, 1))
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
         self.parameters['%%CA'] = '/'
@@ -468,7 +476,11 @@ class DC0121_AD02(BaseMoldClass):
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['%%CD'] = str(round(D, 2))
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
+            self.change = False
+            return
+        self.parameters['%%CD'] = str(round(float(D) - 2 * t_max - 0.1, 1))
         self.parameters['件数'] = external_params['件数']
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -509,9 +521,11 @@ class DC0125_AD06_F(BaseMoldClass):
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         L, D, Lx, Mx, Tx = self._get_params_from_tube(tube_df_params)
-        offset = 0.3 if normal_add else 0
-        t_min = min_positive_wall(Tx)
-        d_cd = D + offset + 0.2 if t_min is None else D - 2 * t_min + offset + 0.2
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
+            self.change = False
+            return
+        d_cd = float(D) - 2 * t_max - 0.1
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
@@ -567,11 +581,11 @@ class DC0125_SS01(BaseMoldClass):
             self.change = False
             return
 
-        t_min = min_positive_wall(Tx)
-        if t_min is None:
+        t_max = max_positive_wall(Tx)
+        if t_max is None:
             self.change = False
             return
-        d_cd = D - 2 * t_min - 0.3
+        d_cd = D - 2 * t_max - 0.3
         self.parameters['%%CD'] = str(round(d_cd, 1))
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
         self.parameters['%%CA'] = '/'

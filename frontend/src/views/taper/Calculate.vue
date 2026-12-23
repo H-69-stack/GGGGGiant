@@ -100,10 +100,6 @@
         </div>
 
         <div v-if="tubeParams.length > 0 && profileReady" class="section">
-          <h4>参数设定</h4>
-          <el-form-item label="TP过渡形线长度(mm)">
-            <el-input-number v-model="form.tpLength" :min="0" :max="200" :step="1" />
-          </el-form-item>
           <h4>模具选择</h4>
           <el-checkbox-group v-model="form.moldList">
             <el-checkbox v-for="mold in allMolds" :key="mold" :label="mold">{{ mold }}</el-checkbox>
@@ -160,7 +156,6 @@ const form = reactive({
   loadMode: 'design',
   machineType: 'EC0120',
   moldList: [],
-  tpLength: 25,
 })
 
 const allMolds = computed(() => {
@@ -195,9 +190,6 @@ function applyProfileResponse(data) {
     profileMeta.value = {
       m_D_length: data.m_D_length,
       B_D_length: data.B_D_length,
-    }
-    if (data.tp_length_suggested != null) {
-      form.tpLength = Number(data.tp_length_suggested) || 25
     }
     if (data.session_id) sessionId.value = data.session_id
     return true
@@ -317,7 +309,6 @@ async function handleCalculate() {
       mold_list: form.moldList,
       machine_type: form.machineType,
       session_id: sessionId.value,
-      tp_length: form.tpLength,
       line_data: lineData.value,
       license,
     }, licenseRequestConfig(license))
@@ -367,7 +358,6 @@ async function handleExport() {
       user_name: userName,
       mold_list: form.moldList,
       machine_type: form.machineType,
-      tp_length: form.tpLength,
       line_data: lineData.value,
     }, { responseType: 'blob' })
     await saveZipResponse(res, 'taper_mold_export.zip')

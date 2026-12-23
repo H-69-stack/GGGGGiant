@@ -10,6 +10,9 @@ if exist ".env" (
 )
 
 if not defined APP_PORT set APP_PORT=5890
+if exist "%~dp0freecad\bin\freecadcmd.exe" set "FREECAD_HOME=%~dp0freecad"
+if exist "%~dp0freecad\bin\FreeCADCmd.exe" set "FREECAD_HOME=%~dp0freecad"
+if defined FREECAD_HOME if not defined FREECAD_USER_HOME set "FREECAD_USER_HOME=%~dp0freecad_user"
 if not defined GTAPP_LICENSE_PATH set GTAPP_LICENSE_PATH=%~dp0license\license.dat
 if not defined GTAPP_FRONTEND_DIST set GTAPP_FRONTEND_DIST=%~dp0frontend\dist
 if not defined GTAPP_BIND_SERVER_MACHINE set GTAPP_BIND_SERVER_MACHINE=1

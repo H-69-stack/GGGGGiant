@@ -19,6 +19,7 @@ from .legacy_opt import (
     opt_tp,
     opt_tp_kuo,
 )
+from .legacy_opt.common import flaring_segment_score, taper_extension_score
 
 
 class _WallThicknessSeries(list):
@@ -522,10 +523,7 @@ class ProcessOptimizer:
         # 1. Expansion coefficient
         if L1 > 0 and D0 < self.D1:
             flaring_ratio = (self.D1 - D0) / D0
-            if flaring_ratio > 0.8:
-                fitness -= max_penalty
-            else:
-                fitness += min(1.0, (0.8 / flaring_ratio) * expansion_weight)
+            fitness += flaring_segment_score(flaring_ratio, expansion_weight, max_penalty)
 
         # 2. TP/Normal draw coefficient
         if L2 > 0 and D0 > D2:
@@ -552,23 +550,22 @@ class ProcessOptimizer:
         # 3. Taper coefficient
         if L3 > 0 and D2 > self.D3:
             self.outer_extension_ratio = (D2 - self.D3) / D2
-            if self.outer_extension_ratio > 0.3:
-                fitness -= max_penalty
-            else:
-                fitness += min(1.0, 0.3 / self.outer_extension_ratio * taper_weight)
+            fitness += taper_extension_score(
+                self.outer_extension_ratio, taper_weight, 0.25, max_penalty, 1.0
+            )
 
         # Penalties
         penalty = 0
         if L1 > 0:
             if L1 > 150:
                 penalty += max_penalty
-            elif abs(L1 - 100) > 30:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+            elif abs(L1 - 100) > 40:
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
         if L2 > 0:
             if L2 > 150:
                 penalty += max_penalty
-            elif abs(L2 - 100) > 30:
-                penalty += (abs(L2 - 100) - 30) / 100 * 2
+            elif abs(L2 - 100) > 40:
+                penalty += (abs(L2 - 100) - 40) / 100 * 2
         fitness -= penalty
 
         if D0 >= self.D1 or D0 <= self.D3:

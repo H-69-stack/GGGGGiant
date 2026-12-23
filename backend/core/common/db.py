@@ -320,6 +320,7 @@ _TAPER_CREATE_SQL = {
             line7 TEXT NOT NULL, line8 TEXT NOT NULL, line9 TEXT NOT NULL,
             line10 TEXT NOT NULL, line11 TEXT NOT NULL, line12 TEXT NOT NULL,
             line13 TEXT NOT NULL, line14 TEXT NOT NULL, line15 TEXT NOT NULL,
+            line16 TEXT NOT NULL, line17 TEXT NOT NULL,
             件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
             模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
         'C000': """CREATE TABLE IF NOT EXISTS C000 (
@@ -353,6 +354,7 @@ _TAPER_CREATE_SQL = {
             line7 TEXT NOT NULL, line8 TEXT NOT NULL, line9 TEXT NOT NULL,
             line10 TEXT NOT NULL, line11 TEXT NOT NULL, line12 TEXT NOT NULL,
             line13 TEXT NOT NULL, line14 TEXT NOT NULL, line15 TEXT NOT NULL,
+            line16 TEXT NOT NULL, line17 TEXT NOT NULL,
             件数 TEXT NOT NULL, 日期 TEXT NOT NULL,
             模具名称 TEXT NOT NULL, 设计者 TEXT NOT NULL, 车种规格 TEXT NOT NULL)""",
         'C000': """CREATE TABLE IF NOT EXISTS C000 (
@@ -630,7 +632,7 @@ class MoldDB:
             if table_name == 'B000':
                 return {'%%CD': '%%CD', '%%CA': '%%CA', '%%CB': '%%CB',
                         'L': 'L', 'L_m': 'L_m',
-                        **{f'line{i}': f'line{i}' for i in range(1, 16)},
+                        **{f'line{i}': f'line{i}' for i in range(1, 18)},
                         **base}
             if table_name in ('C000', 'J000'):
                 return {'A': 'A', **base}

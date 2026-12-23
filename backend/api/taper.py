@@ -28,24 +28,17 @@ def _format_calc_response(calc: TaperCalculator) -> dict:
     )
 
 
-def _profile_payload(centerline_data, params_table, design_params=None):
+def _profile_payload(centerline_data, params_table):
     if not centerline_data:
         return {}
     result = compute_taper_profile(centerline_data, params_table)
     if not result.get('success'):
         return {'profile_error': result.get('message')}
-    tp_length = 25.0
-    if design_params:
-        try:
-            tp_length = float(design_params.get('L2') or 25)
-        except (TypeError, ValueError):
-            tp_length = 25.0
     return {
         'profile_ready': True,
         'line_data': result.get('line_data', []),
         'm_D_length': result.get('m_D_length'),
         'B_D_length': result.get('B_D_length'),
-        'tp_length_suggested': tp_length,
     }
 
 
@@ -98,7 +91,6 @@ def load_design():
 
     params_table = _taper_params_from_design(design)
     params = {row['参数']: row['值'] for row in params_table}
-    design_params = design.get('params') or {}
 
     payload = {
         'success': True,
@@ -116,7 +108,6 @@ def load_design():
     payload.update(_profile_payload(
         payload['centerline_perimeter_data'],
         params_table,
-        design_params,
     ))
     return jsonify(payload)
 
@@ -193,7 +184,6 @@ def analyze_stl():
             'line_data': profile.get('line_data', []),
             'm_D_length': profile.get('m_D_length'),
             'B_D_length': profile.get('B_D_length'),
-            'tp_length_suggested': 25,
         })
     except Exception as exc:
         return jsonify({'success': False, 'message': str(exc)}), 500
@@ -210,7 +200,6 @@ def calculate():
     user_name = data.get('user_name', '/')
     machine_type = data.get('machine_type', 'EC0120')
     mold_list = data.get('mold_list', [])
-    tp_length = data.get('tp_length', 0)
     line_data = data.get('line_data', None)
     session_id = data.get('session_id')
 
@@ -221,7 +210,7 @@ def calculate():
         df = pd.DataFrame(tube_params)
         calc = TaperCalculator()
         calc.load_tube_from_params(df)
-        calc.calculate(user_name, machine_type, mold_list, tp_length, line_data)
+        calc.calculate(user_name, machine_type, mold_list, line_data)
         summary = _format_calc_response(calc)
 
         # Store session
@@ -298,7 +287,6 @@ def export():
             data.get('user_name', '/'),
             data.get('machine_type', 'EC0120'),
             data.get('mold_list', []),
-            data.get('tp_length', 0),
             data.get('line_data', None)
         )
         zip_path = calc.export_zip()

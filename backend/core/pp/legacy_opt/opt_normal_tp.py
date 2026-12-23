@@ -16,7 +16,7 @@ from core.pp.mandrel_d0 import (
     assign_draw_blank_d0,
     route_max_d0,
 )
-from .common import LegacyOptCommonMixin
+from .common import LegacyOptCommonMixin, flaring_segment_score, taper_extension_score
 
 #5.10 21:40 修改外径计算直径方式，忽略前5mm
 class OPT_Normal_TP(LegacyOptCommonMixin):
@@ -248,15 +248,9 @@ class OPT_Normal_TP(LegacyOptCommonMixin):
 
         # 1. 计算扩口优化系数 (25%)
         if L1 > 0 and Dn < self.D1:
-            # 扩口率 = (D1 - D0) / D0 * 100%
+            # 扩口率 = (D1 - Dn) / Dn
             flaring_ratio = (self.D1 - Dn) / Dn
-            # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
-            max_boundary = 0.8  # 最大边界值80%
-            KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
-            if flaring_ratio > 0.8:
-                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
-            else:
-                fitness += KKYHXS
+            fitness += flaring_segment_score(flaring_ratio, expansion_weight, max_penalty, max_up)
         else:
             # 无扩口或不合理扩口
             fitness += 0
@@ -349,13 +343,9 @@ class OPT_Normal_TP(LegacyOptCommonMixin):
         if L3 > 0 and D2 > self.D3:
             outer_extension_ratio = (D2 - self.D3) / D2
             self.outer_extension_ratio = outer_extension_ratio
-            # 设置硬约束：如果内延伸率或外延伸率超过30%，大幅度降低适应度
-            max_boundary = 0.3  # 30%的边界值
-            if  outer_extension_ratio > max_boundary:
-                TPYHXS = -max_penalty
-            else:
-                outer_score = min(max_up, max_boundary/outer_extension_ratio*taper_weight)
-                TPYHXS = outer_score
+            TPYHXS = taper_extension_score(
+                outer_extension_ratio, taper_weight, 0.25, max_penalty, max_up
+            )
             fitness += TPYHXS
         else:
             # 无TAPER或不合理TAPER
@@ -366,21 +356,21 @@ class OPT_Normal_TP(LegacyOptCommonMixin):
 
         # 扩口段长度约束 - 减小惩罚
         if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
+            if abs(L1 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
                 penalty += max_penalty
             else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
 
         # TP抽/普通抽段长度约束 - 减小惩罚
         if L2 > 0:
-            if abs(L2 - 100) <= 30:  # 允许30mm的误差
+            if abs(L2 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L2 > 150:
                 penalty += max_penalty
             else:
-                penalty += (abs(L2 - 100) - 30) / 100 * 2
+                penalty += (abs(L2 - 100) - 40) / 100 * 2
         fitness -= penalty  # 最多扣除20%
 
 

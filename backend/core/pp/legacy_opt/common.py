@@ -9,6 +9,52 @@ import numpy as np
 
 from core.pp.process_length import require_process_length
 
+# 可搜索扩口小径的路线：扩口率 ≤ 25% 为冷扩口，优化度另加扩口段权重的一半。
+COLD_FLARING_RATIO = 0.25
+COLD_FLARING_BONUS_FACTOR = 0.5
+MAX_FLARING_RATIO = 0.8
+
+# Taper 外延伸率：≤ 25% 满分；25%～30% 按 25%/延伸率 略扣；超过 30% 重罚。
+IDEAL_TAPER_RATIO = 0.25
+MAX_TAPER_RATIO = 0.30
+
+
+def flaring_segment_score(flaring_ratio, expansion_weight, max_penalty=3, max_up=1.0):
+    """扩口段优化度 = 扩口率得分 + 冷扩优先分。"""
+    ratio = float(flaring_ratio)
+    weight = float(expansion_weight)
+    if ratio <= 0:
+        return 0.0
+    if ratio > MAX_FLARING_RATIO:
+        score = -float(max_penalty)
+    else:
+        score = min(float(max_up), (MAX_FLARING_RATIO / ratio) * weight)
+    if ratio <= COLD_FLARING_RATIO:
+        score += weight * COLD_FLARING_BONUS_FACTOR
+    return score
+
+
+def taper_extension_score(
+    extension_ratio,
+    taper_weight,
+    default_weight,
+    max_penalty=3,
+    max_up=1.0,
+):
+    """Taper 外延伸率优化度。默认权重下，不超过 25% 为满分。"""
+    ratio = float(extension_ratio)
+    if ratio > MAX_TAPER_RATIO:
+        return -float(max_penalty)
+    if ratio <= IDEAL_TAPER_RATIO:
+        base = float(max_up)
+    else:
+        base = float(max_up) * (IDEAL_TAPER_RATIO / ratio)
+    weight = float(taper_weight)
+    ref = float(default_weight)
+    if ref <= 0:
+        return base
+    return min(float(max_up), base * weight / ref)
+
 
 class LegacyOptCommonMixin:
     """Helpers shared verbatim by the legacy PP optimizers."""

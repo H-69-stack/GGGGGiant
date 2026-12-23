@@ -1,7 +1,7 @@
 #tp抽+扩口
 import numpy as np
 from typing import Dict, Any
-from .common import LegacyOptCommonMixin
+from .common import LegacyOptCommonMixin, flaring_segment_score
 #不用遗传算法，直接暴力求解D0,D2
 
 class OPT_TP_Kuo(LegacyOptCommonMixin):
@@ -154,14 +154,9 @@ class OPT_TP_Kuo(LegacyOptCommonMixin):
         if L1 > 0 and D0 < self.D1:
             # 扩口率 = (D1 - D0) / D0 * 100%
             flaring_ratio = (self.D1 - D0) / D0
-            # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
-            max_boundary = 0.8  # 最大边界值80%
-            KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
             if flaring_ratio > 0.8:
-                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
                 print('不满足扩口率约束')
-            else:
-                fitness += KKYHXS
+            fitness += flaring_segment_score(flaring_ratio, expansion_weight, max_penalty, max_up)
         else:
             # 无扩口或不合理扩口
             fitness += 0
@@ -215,13 +210,13 @@ class OPT_TP_Kuo(LegacyOptCommonMixin):
         penalty = 0
         # 扩口段长度约束 - 减小惩罚
         if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
+            if abs(L1 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
                 penalty += max_penalty
                 # print('不满足扩口段长度约束')
             else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
 
         fitness -= penalty
 

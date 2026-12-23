@@ -63,6 +63,10 @@ def main() -> None:
     # Force portable Python to ignore any user-level site-packages (e.g. %APPDATA%\Python)
     # so packages like numpy are always loaded from our bundled site-packages.
     env['PYTHONNOUSERSITE'] = '1'
+    freecad_home = root / 'freecad'
+    if (freecad_home / 'bin' / 'freecadcmd.exe').is_file() or (freecad_home / 'bin' / 'FreeCADCmd.exe').is_file():
+        env.setdefault('FREECAD_HOME', str(freecad_home))
+        env.setdefault('FREECAD_USER_HOME', str(root / 'freecad_user'))
 
     # Ensure conda-packaged native DLLs (OpenSSL, ffi, ...) are discoverable at runtime.
     library_bin = python_root / 'Library' / 'bin'

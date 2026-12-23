@@ -66,7 +66,7 @@ class TaperCalculator:
         next_num = current_max + 1
         return f"{machine_type}-{base_number}{str(next_num).zfill(4)}"
 
-    def calculate(self, user_name, machine_type, mold_list, tp_length=0, line_data=None):
+    def calculate(self, user_name, machine_type, mold_list, line_data=None):
         """
         Calculate Taper mold parameters.
 
@@ -74,7 +74,6 @@ class TaperCalculator:
             user_name: Designer name
             machine_type: EC0120 or EC0121
             mold_list: List of mold names
-            tp_length: TP length for taper mold
             line_data: Profile line data
         """
         if self.tube_df_params is None:
@@ -94,7 +93,7 @@ class TaperCalculator:
 
             if machine_type == 'EC0120':
                 if mold_name == 'Taper模两瓣':
-                    mold = EC0120_B000(tp_length, line_data)
+                    mold = EC0120_B000(line_data)
                 elif mold_name == '定位杆':
                     mold = C000()
                 elif mold_name == '夹模':
@@ -109,7 +108,7 @@ class TaperCalculator:
                     continue
             else:  # EC0121
                 if mold_name == 'Taper模四瓣':
-                    mold = EC0121_B000(tp_length, line_data)
+                    mold = EC0121_B000(line_data)
                 elif mold_name == '定位杆':
                     mold = C000()
                 elif mold_name == '夹模':

@@ -1,6 +1,6 @@
 # Axial / length labels written into mold DXF TEXT (mm). Diameters stay as-is.
 DXF_LENGTH_LABELS = frozenset({
-    'L', 'L0', 'L1', 'L2', 'L3', 'L4', 'Ln', 'LT', 'LL', 'LL1',
+    'L', 'L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'Ln', 'LT', 'LL', 'LL1',
     'L_s', 'L_m', 'TL', 'T_L', 'T_e', 'T_LR', 'IL',
 })
 

@@ -122,6 +122,42 @@ def _line_data_from_json(raw_data):
     return arr
 
 
+TAPER_LINE_COUNT = 17  # line1~line17，间隔 16；line1=小径 B，line17=大径 D
+
+
+def _compute_taper_line_params(parameters, line_arr):
+    """Sample line1~line17 at equal axial spacing along the taper profile.
+
+    Spacing is computed first from the profile TL span, then each station
+    takes the nearest profile diameter.
+    """
+    if np is None or line_arr is None or getattr(line_arr, 'size', 0) == 0:
+        return
+    diameters = line_arr[:, 1].astype(float)
+    xs = line_arr[:, 0].astype(float)
+    large_d = float(parameters.get('%%CD', 0))
+    large_index = int(np.argmin(np.abs(diameters - large_d)))
+    # 形线从 Taper 大径到管件小径端；小径端取离大径更远的端点。
+    small_index = 0 if abs(float(xs[0]) - float(xs[large_index])) >= abs(float(xs[-1]) - float(xs[large_index])) else len(xs) - 1
+    if small_index == large_index:
+        return
+    x_small = float(xs[small_index])
+    x_large = float(xs[large_index])
+    span = abs(x_large - x_small)
+    if span <= 0:
+        return
+    spacing = span / (TAPER_LINE_COUNT - 1)
+    parameters['L_s'] = format_length_value(spacing)
+    direction = 1.0 if x_large >= x_small else -1.0
+    for i in range(TAPER_LINE_COUNT):
+        target_x = x_small + direction * spacing * i
+        nearest = int(np.argmin(np.abs(xs - target_x)))
+        diameter = float(diameters[nearest])
+        # line1=小径、line17=大径保留 1 位小数，中间点保留 2 位小数
+        decimals = 1 if i in (0, TAPER_LINE_COUNT - 1) else 2
+        parameters[f'line{i + 1}'] = f'{diameter:.{decimals}f}'
+
+
 # ─── Mold Classes ──────────────────────────────────────────────────────────
 
 class EC0120_B000:
@@ -129,21 +165,21 @@ class EC0120_B000:
 
     Key params:
       %%CD = D
-      L = TL + tp_length
+      L = TL
       %%CA = D + 10*(D-m_D)/L   (台肩处直径)
       %%CB = m_D                 (小头直径)
       L_m = 400 if TL<=300 else 480
-      line1~line15 = diameter values from profile
-      L_s = abs(line[0]-line[1])
+      line1~line17 = diameter values from profile
+      line1 = taper small diameter B, line17 = taper large diameter D
+      L_s = equal axial sample spacing along profile TL
     """
 
-    def __init__(self, tp_length=0, line_data=None):
+    def __init__(self, line_data=None):
         self.English_name = 'TaperMold2'
         self.Chinese_name = 'Taper模两瓣'
         self.parameters = {}
         self.change = False
         self.machine_type = 'EC0120'
-        self.tp_length = tp_length
         self._line_data = _line_data_from_json(line_data)
         self._doc = None
 
@@ -152,7 +188,7 @@ class EC0120_B000:
         self.parameters['模具名称'] = self.Chinese_name
         self.parameters['图号'] = external_params['图号']
         self.parameters['%%CD'] = str(D)
-        L_val = TL + self.tp_length
+        L_val = TL
         self.parameters['L'] = format_length_value(L_val)
         self.parameters['%%CA'] = str(round(D + 10 * (D - m_D) / L_val, 1))
         self.parameters['%%CB'] = str(m_D)
@@ -162,31 +198,11 @@ class EC0120_B000:
         self.parameters['设计者'] = external_params['设计者']
         self.parameters['日期'] = str(date.today())
         self.change = True
+        self._compute_line_params()
 
     def _compute_line_params(self):
-        """Compute line1~line15 and L_s from profile data."""
-        if np is None or self._line_data is None:
-            return
-        line_arr = self._line_data
-        if line_arr.size == 0:
-            return
-        target_d = float(self.parameters.get('%%CA', 0))
-        left_index = 0
-        # Find index where column 1 (diameter) ≈ target_d
-        for i in range(len(line_arr)):
-            if abs(float(line_arr[i][1]) - target_d) <= 0.1:
-                left_index = i
-                break
-        if left_index == 0 and len(line_arr) > 0:
-            diffs = np.abs(line_arr[:, 1].astype(float) - target_d)
-            left_index = int(np.argmin(diffs))
-        sampled = np.linspace(left_index, len(line_arr) - 1, 15, dtype=int)
-        max_x = float(np.max(line_arr[:, 0].astype(float)))
-        # line_i = max_x - np_line[sampled[i]][0]
-        line_vals = [max_x - float(line_arr[sampled[i]][0]) for i in range(15)]
-        self.parameters['L_s'] = format_length_value(abs(line_vals[0] - line_vals[1]))
-        for i in range(15):
-            self.parameters[f'line{i + 1}'] = str(round(float(line_arr[sampled[i]][1]), 3))
+        """Compute line1~line17 and L_s from profile data."""
+        _compute_taper_line_params(self.parameters, self._line_data)
 
     def get_params(self):
         import pandas as pd
@@ -220,13 +236,12 @@ class EC0120_B000:
 class EC0121_B000:
     """EC0121 Taper模四瓣 - Four-piece Taper Mold."""
 
-    def __init__(self, tp_length=0, line_data=None):
+    def __init__(self, line_data=None):
         self.English_name = 'TaperMold4'
         self.Chinese_name = 'Taper模四瓣'
         self.parameters = {}
         self.change = False
         self.machine_type = 'EC0121'
-        self.tp_length = tp_length
         self._line_data = _line_data_from_json(line_data)
         self._doc = None
 
@@ -235,7 +250,7 @@ class EC0121_B000:
         self.parameters['模具名称'] = self.Chinese_name
         self.parameters['图号'] = external_params['图号']
         self.parameters['%%CD'] = str(D)
-        L_val = TL + self.tp_length
+        L_val = TL
         self.parameters['L'] = format_length_value(L_val)
         self.parameters['%%CA'] = str(round(D + 10 * (D - m_D) / L_val, 1))
         self.parameters['%%CB'] = str(m_D)
@@ -245,28 +260,11 @@ class EC0121_B000:
         self.parameters['设计者'] = external_params['设计者']
         self.parameters['日期'] = str(date.today())
         self.change = True
+        self._compute_line_params()
 
     def _compute_line_params(self):
-        if np is None or self._line_data is None:
-            return
-        line_arr = self._line_data
-        if line_arr.size == 0:
-            return
-        target_d = float(self.parameters.get('%%CA', 0))
-        left_index = 0
-        for i in range(len(line_arr)):
-            if abs(float(line_arr[i][1]) - target_d) <= 0.1:
-                left_index = i
-                break
-        if left_index == 0 and len(line_arr) > 0:
-            diffs = np.abs(line_arr[:, 1].astype(float) - target_d)
-            left_index = int(np.argmin(diffs))
-        sampled = np.linspace(left_index, len(line_arr) - 1, 15, dtype=int)
-        max_x = float(np.max(line_arr[:, 0].astype(float)))
-        line_vals = [max_x - float(line_arr[sampled[i]][0]) for i in range(15)]
-        self.parameters['L_s'] = format_length_value(abs(line_vals[0] - line_vals[1]))
-        for i in range(15):
-            self.parameters[f'line{i + 1}'] = str(round(float(line_arr[sampled[i]][1]), 3))
+        """Compute line1~line17 and L_s from profile data."""
+        _compute_taper_line_params(self.parameters, self._line_data)
 
     def get_params(self):
         import pandas as pd

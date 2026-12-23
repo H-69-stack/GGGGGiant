@@ -2606,6 +2606,11 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
     L2 = get('L2')
     Ln = get('Ln')
 
+    def flaring_kind_eval(flaring):
+        if flaring <= 25:
+            return {'level': 'success', 'text': '冷扩口'}
+        return {'level': 'warning', 'text': '热扩口'}
+
     def length_warn(name, val, lo=20, hi=150):
         evals = []
         if val > hi:
@@ -2675,6 +2680,8 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
             return []
         if ratio > hi:
             return [{'level': 'warning', 'text': f'⚠️ 外延伸率 ({ratio:.2f}%) 大于{hi}%'}]
+        if ratio > 25:
+            return [{'level': 'warning', 'text': f'⚠️ 外延伸率偏高 ({ratio:.2f}%) ，略扣分'}]
         return [{'level': 'success', 'text': f'✅ 外延伸率正常 ({ratio:.2f}%)'}]
 
     # extension_ratio 可能是 number / {outer} / {outer1, outer2}
@@ -2703,6 +2710,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 kuokou_evals.append({'level': 'warning', 'text': f'⚠️ 扩口率较高 ({flaring:.2f}%) ，成型难度较大'})
             else:
                 kuokou_evals.append({'level': 'success', 'text': f'✅ 扩口率正常 ({flaring:.2f}%)'})
+            kuokou_evals.append(flaring_kind_eval(flaring))
             kuokou_evals.extend(length_warn('L1', L1))
         else:
             kuokou_evals.append({'level': 'info', 'text': '- 扩口段：无需扩口处理 (L1 = 0)'})
@@ -2762,6 +2770,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 kuokou_evals.append({'level': 'warning', 'text': f'⚠️ 扩口率较高 ({flaring:.2f}%) ，成型难度较大'})
             else:
                 kuokou_evals.append({'level': 'success', 'text': f'✅ 扩口率正常 ({flaring:.2f}%)'})
+            kuokou_evals.append(flaring_kind_eval(flaring))
             kuokou_evals.extend(length_warn('L1', L1))
         else:
             kuokou_evals.append({'level': 'info', 'text': '- 扩口段：无需扩口处理 (L1 = 0)'})
@@ -2808,6 +2817,7 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
         if L1 > 0:
             evals1.append({'level': 'success' if flaring <= 60 else 'warning',
                            'text': f'扩口率 {flaring:.2f}%'})
+            evals1.append(flaring_kind_eval(flaring))
             evals1.extend(length_warn('L1', L1))
         sections.append({
             'key': 'kuokou', 'title': '2. 扩口段',
@@ -2953,7 +2963,8 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                 {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
             ],
             'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
-                        'text': f'扩口率 {flaring:.2f}%'}] +
+                        'text': f'扩口率 {flaring:.2f}%'},
+                       flaring_kind_eval(flaring)] +
                       length_warn('L1', L1)),
         })
         sections.append({
@@ -3002,7 +3013,8 @@ def _evaluate_segments_for_method(pp_method: str, solution: dict) -> dict:
                     {'label': '长度 L1 (mm)', 'value': round2(L1), 'key': 'L1', 'editable': False},
                 ],
                 'evals': ([{'level': 'success' if flaring <= 60 else 'warning',
-                            'text': f'扩口率 {flaring:.2f}%'}] +
+                            'text': f'扩口率 {flaring:.2f}%'},
+                           flaring_kind_eval(flaring)] +
                           length_warn('L1', L1)),
             })
 

@@ -215,13 +215,13 @@ class OPT_Nor_Kuo(LegacyOptCommonMixin):
         penalty = 0
         # 扩口段长度约束 - 减小惩罚
         if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
+            if abs(L1 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
                 penalty += max_penalty
                 # print('不满足扩口段长度约束')
             else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
 
         fitness -= penalty
 

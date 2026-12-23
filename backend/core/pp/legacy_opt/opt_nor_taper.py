@@ -3,7 +3,7 @@
 import numpy as np
 from typing import Dict, Any
 from core.pp.mandrel_d0 import MANDREL_INFEASIBLE_PENALTY, assign_draw_blank_d0
-from .common import LegacyOptCommonMixin
+from .common import LegacyOptCommonMixin, taper_extension_score
 
 
 # 不用遗传算法，直接暴力求解D0
@@ -224,13 +224,9 @@ class OPT_Nor_Taper(LegacyOptCommonMixin):
             outer_extension_ratio = (Dn - self.D3) / Dn
             self.outer_extension_ratio = outer_extension_ratio
 
-            max_boundary = 0.3  # 30%的边界值
-
-            if  outer_extension_ratio > max_boundary:
-                TPYHXS = -max_penalty
-                #print('不满足延伸率约束')
-            else:
-                TPYHXS = min(max_up, max_boundary/outer_extension_ratio*taper_weight)
+            TPYHXS = taper_extension_score(
+                outer_extension_ratio, taper_weight, 1 / 2, max_penalty, max_up
+            )
 
             fitness += TPYHXS
         else:

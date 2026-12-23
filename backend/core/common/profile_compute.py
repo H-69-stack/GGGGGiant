@@ -144,12 +144,13 @@ def compute_tp_profile(centerline_perimeter_data, tube_params):
 
 
 def compute_taper_profile(centerline_perimeter_data, tube_params):
-    """Return Taper line_data (X/Y) and endpoint lengths."""
+    """Return Taper line_data from taper large diameter to the tube small end."""
     data = _normalize_centerline_df(centerline_perimeter_data)
     if data.empty or '中心线长度(mm)' not in data.columns or '外径周长(mm)' not in data.columns:
         return {'success': False, 'message': '中心线周长数据无效'}
 
     try:
+        data = data.sort_values(by='中心线长度(mm)').reset_index(drop=True)
         b_d = _param_value(tube_params, 'B_D')
         m_d = _param_value(tube_params, 'm_D')
         b_d_perimeter = b_d * np.pi
@@ -158,17 +159,27 @@ def compute_taper_profile(centerline_perimeter_data, tube_params):
         b_d_length = _find_closest_length(b_d_perimeter, data)
         m_d_length = _find_closest_length(m_d_perimeter, data)
 
+        diameters = data['外径周长(mm)'] / np.pi
+        start_d = float(diameters.iloc[0])
+        end_d = float(diameters.iloc[-1])
+        # 管件小径端即 Taper 末尾；从大径截到该端，跨度与 L3 对齐。
+        tube_end_length = (
+            float(data['中心线长度(mm)'].iloc[-1])
+            if end_d <= start_d
+            else float(data['中心线长度(mm)'].iloc[0])
+        )
+        lo = min(b_d_length, tube_end_length)
+        hi = max(b_d_length, tube_end_length)
         filtered = data[
-            (data['外径周长(mm)'] >= min(b_d_perimeter, m_d_perimeter))
-            & (data['外径周长(mm)'] <= max(b_d_perimeter, m_d_perimeter))
+            (data['中心线长度(mm)'] >= lo - 1e-9)
+            & (data['中心线长度(mm)'] <= hi + 1e-9)
         ].copy()
+        if filtered.empty:
+            return {'success': False, 'message': '未能截取Taper形线'}
         filtered.loc[:, '直径(mm)'] = filtered.loc[:, '外径周长(mm)'] / np.pi
 
         taper_result = filtered[['中心线长度(mm)', '直径(mm)']].copy()
-        taper_result = taper_result.sort_values(by='中心线长度(mm)').reset_index(drop=True)
-        min_length = taper_result['中心线长度(mm)'].min()
-        taper_result['中心线长度(mm)'] = taper_result['中心线长度(mm)'] - min_length
-        taper_result = taper_result.drop_duplicates(subset=['直径(mm)'], keep='first')
+        taper_result['中心线长度(mm)'] = (taper_result['中心线长度(mm)'] - b_d_length).abs()
         taper_result = taper_result.rename(columns={'中心线长度(mm)': 'X', '直径(mm)': 'Y'})
         taper_result = taper_result.round({'X': 2, 'Y': 3}).sort_values(by='X').reset_index(drop=True)
 

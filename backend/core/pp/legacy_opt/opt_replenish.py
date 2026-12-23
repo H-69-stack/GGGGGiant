@@ -8,7 +8,7 @@ import time
 from core.pp.process_length import require_process_length
 # 导入通用遗传算法类
 from .ga_opt import run_multiple_optimizations
-from .common import LegacyOptCommonMixin
+from .common import LegacyOptCommonMixin, flaring_segment_score, taper_extension_score
 
 #5.10 21:40 修改外径计算直径方式，忽略前5mm
 class OPT_Replenish(LegacyOptCommonMixin):
@@ -236,15 +236,9 @@ class OPT_Replenish(LegacyOptCommonMixin):
 
         # 1. 计算扩口优化系数 (25%)
         if L1 > 0 and D0 < self.D1:
-            # 扩口率 = (D1 - D0) / D0 * 100%
+            # 扩口率 = (D1 - D0) / D0
             flaring_ratio = (self.D1 - D0) / D0
-            # 扩口优化系数KKYHXS = (80%/扩口率) * 25%
-            max_boundary = 0.8  # 最大边界值80%
-            KKYHXS = min(max_up, (max_boundary / flaring_ratio) * expansion_weight)
-            if flaring_ratio > 0.8:
-                fitness -= max_penalty  # 惩罚扩口率超过80%的情况
-            else:
-                fitness += KKYHXS
+            fitness += flaring_segment_score(flaring_ratio, expansion_weight, max_penalty, max_up)
         else:
             # 无扩口或不合理扩口
             fitness += 0
@@ -324,20 +318,16 @@ class OPT_Replenish(LegacyOptCommonMixin):
             self.outer_extension_ratio1 = outer_extension_ratio1
             self.outer_extension_ratio2 = outer_extension_ratio2
 
-            # 设置硬约束：如果内延伸率或外延伸率超过30%，大幅度降低适应度
-            max_boundary = 0.3  # 30%的边界值
-
-            if  outer_extension_ratio1 > max_boundary or outer_extension_ratio2 > max_boundary:
-                # 应用强烈惩罚，几乎使该项适应度为0
-                #TPYHXS = 10 * (1 - min(0.9, total_penalty))
+            # 任一段外延伸率超过 30% 时重罚；否则两段得分取平均
+            if outer_extension_ratio1 > 0.30 or outer_extension_ratio2 > 0.30:
                 TPYHXS = -max_penalty
             else:
-                # 外延伸率都在30%以内，给予正常奖励
-                # 与边界的距离越近，奖励越低
-                outer_score1 = min(max_up, max_boundary/outer_extension_ratio1*taper_weight)
-                outer_score2 = min(max_up, max_boundary/outer_extension_ratio2*taper_weight)
-
-                # taper的优化系数，内外延伸率都较小时得分最高
+                outer_score1 = taper_extension_score(
+                    outer_extension_ratio1, taper_weight, 0.25, max_penalty, max_up
+                )
+                outer_score2 = taper_extension_score(
+                    outer_extension_ratio2, taper_weight, 0.25, max_penalty, max_up
+                )
                 TPYHXS = (outer_score1 + outer_score2) / 2
 
             fitness += TPYHXS
@@ -350,21 +340,21 @@ class OPT_Replenish(LegacyOptCommonMixin):
 
         # 扩口段长度约束 - 减小惩罚
         if L1 > 0:
-            if abs(L1 - 100) <= 30:  # 允许30mm的误差
+            if abs(L1 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L1 > 150:
                 penalty += max_penalty
             else:
-                penalty += (abs(L1 - 100) - 30) / 100 * 2
+                penalty += (abs(L1 - 100) - 40) / 100 * 2
 
         # TP抽/普通抽段长度约束 - 减小惩罚
         if L2 > 0:
-            if abs(L2 - 100) <= 30:  # 允许30mm的误差
+            if abs(L2 - 100) <= 40:  # 允许40mm的误差
                 pass  # 不惩罚
             elif L2 > 150:
                 penalty += max_penalty
             else:
-                penalty += (abs(L2 - 100) - 30) / 100 * 2
+                penalty += (abs(L2 - 100) - 40) / 100 * 2
 
         # 应用惩罚，降低惩罚的影响
         fitness -= penalty  # 最多扣除20%

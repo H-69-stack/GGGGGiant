@@ -11,7 +11,16 @@ if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
 from api.normal import _normal_params_from_design, positive_wall_count  # noqa: E402
-from core.normal.molds.normal_molds import ADBT, DC0124_AD01, DC0124_AD02, DC0124_SS01  # noqa: E402
+from core.normal.molds.normal_molds import (  # noqa: E402
+    ADBT,
+    DC0121_AD02,
+    DC0121_SS01,
+    DC0124_AD01,
+    DC0124_AD02,
+    DC0124_SS01,
+    DC0125_AD06_F,
+    DC0125_SS01,
+)
 from core.tp.molds.tp_molds import DC0128_ADBT  # noqa: E402
 from core.normal.shrink_tube import ShrinkTubeCalculator  # noqa: E402
 
@@ -38,6 +47,7 @@ def test_zero_thickness_mandrel_diameter_is_blank_and_cd4_uses_t4():
     assert mold.parameters["L2"] == "/"
     assert mold.parameters["L3"] == "/"
     assert mold.parameters["L4"] == "/"
+    assert mold.parameters["L5"] == "/"
 
     mold.set_params(
         _tube(D=40, L=100, L1=10, T1=2, T2=1, T3=1.5, T4=0),
@@ -56,19 +66,53 @@ def test_missing_t4_leaves_cd4_blank():
     assert mold.parameters["抽管尺寸"] == "%%C40.0-1.0-1.0-1.0"
 
 
-def test_l4_is_fourth_segment_not_total_length():
-    mold = ADBT()
-    mold.set_params(_tube(D=40, L=100, L1=10, L2=20, L3=30, L4=40, T1=1), _EXT)
-    assert mold.parameters["L1"] == "15"
-    assert mold.parameters["L2"] == "20"
-    assert mold.parameters["L3"] == "30"
-    assert mold.parameters["L4"] == "40"
+def test_adbt_lt_uses_tube_length_like_ss01():
+    adbt = ADBT()
+    ss01 = DC0124_SS01()
+    long_tube = _tube(D=55, L=810, L1=66, L2=172, L3=167, L4=0, T1=1.5, T2=0.8, T3=0.9, T4=0)
+    adbt.set_params(long_tube, _EXT, normal_add=True)
+    ss01.set_params(long_tube, _EXT, normal_add=True)
+    assert adbt.parameters["LT"] == "1140"
+    assert ss01.parameters["LT"] == "1140"
 
-    mold.set_params(_tube(D=40, L=100, L1=0, L2=20, L3=0, L4=0, T1=1), _EXT)
+    short_tube = _tube(D=40, L=700, L1=200, L2=200, L3=200, L4=200, T1=1.5, T2=0.8, T3=0.9)
+    adbt.set_params(short_tube, _EXT)
+    ss01.set_params(short_tube, _EXT, normal_add=True)
+    assert adbt.parameters["LT"] == "1060"
+    assert ss01.parameters["LT"] == "1060"
+
+    boundary = _tube(D=40, L=740, L1=10, L2=10, L3=10, T1=1.5, T2=0.8, T3=0.9)
+    adbt.set_params(boundary, _EXT)
+    ss01.set_params(boundary, _EXT, normal_add=True)
+    assert adbt.parameters["LT"] == "1140"
+    assert ss01.parameters["LT"] == "1140"
+
+
+def test_adbt_l1_to_l5_follow_length_transition_order():
+    mold = ADBT()
+    mold.set_params(
+        _tube(D=55, L=810, L1=66, M1=165, L2=172, M2=61, L3=167, L4=0, T1=1.5, T2=0.8, T3=0.9),
+        _EXT,
+        normal_add=True,
+    )
+    assert mold.parameters["L1"] == "71"
+    assert mold.parameters["L2"] == "165"
+    assert mold.parameters["L3"] == "172"
+    assert mold.parameters["L4"] == "61"
+    assert mold.parameters["L5"] == "167"
+    mold.modify_dxf()
+    assert _value_above(mold, "L1") == "71"
+    assert _value_above(mold, "L2") == "165"
+    assert _value_above(mold, "L3") == "172"
+    assert _value_above(mold, "L4") == "61"
+    assert _value_above(mold, "L5") == "167"
+
+    mold.set_params(_tube(D=40, L=100, L1=0, M1=0, L2=20, M2=0, L3=0, T1=1), _EXT)
     assert mold.parameters["L1"] == "/"
-    assert mold.parameters["L2"] == "20"
-    assert mold.parameters["L3"] == "/"
+    assert mold.parameters["L2"] == "/"
+    assert mold.parameters["L3"] == "20"
     assert mold.parameters["L4"] == "/"
+    assert mold.parameters["L5"] == "/"
 
 
 def test_unload_mold_uses_smallest_positive_thickness():
@@ -92,15 +136,31 @@ def test_two_wall_segments_do_not_count_zero_or_length():
     assert positive_wall_count(rows) == 3
 
 
-def test_forming_mandrel_and_unload_skip_zero_thickness():
+def test_forming_mandrel_and_unload_use_max_positive_thickness():
     tube = _tube(D=40, T1=2, T2=0, T3=1.5, T4=1.2, TL1=755)
     mandrel = DC0124_SS01()
     mandrel.set_params(tube, _EXT, normal_add=True)
-    assert mandrel.parameters["%%CD"] == "37.3"
+    assert mandrel.parameters["%%CD"] == "35.7"
 
     unload = DC0124_AD02()
     unload.set_params(tube, _EXT, normal_add=True)
-    assert unload.parameters["%%CA"] == "37.5"
+    assert unload.parameters["%%CA"] == "35.9"
+
+    mandrel_121 = DC0121_SS01()
+    mandrel_121.set_params(tube, _EXT, normal_add=True)
+    assert mandrel_121.parameters["%%CD"] == "35.7"
+
+    mandrel_125 = DC0125_SS01()
+    mandrel_125.set_params(tube, _EXT, normal_add=True)
+    assert mandrel_125.parameters["%%CD"] == "35.7"
+
+    unload_121 = DC0121_AD02()
+    unload_121.set_params(tube, _EXT, normal_add=True)
+    assert unload_121.parameters["%%CD"] == "35.9"
+
+    unload_125 = DC0125_AD06_F()
+    unload_125.set_params(tube, _EXT, normal_add=True)
+    assert unload_125.parameters["%%CD"] == "35.9"
 
 
 def test_design_mapping_includes_t4():
