@@ -245,6 +245,11 @@ def test_real_2052_2_session_bending_all_modes():
     q1 = inspect_solid(p1.shape)
     assert q1['status'] == 'ok', f'q1={q1}'
     assert p1.bend_monotonic_report['is_monotonic'] is True
+    diffs1 = np.diff(p1.generated_centerline, axis=0)
+    angs1 = np.degrees(np.arctan2(diffs1[:, 1], diffs1[:, 0]))
+    assert float(np.max(np.abs(np.diff(angs1)))) < 1.8
+    from core.entity import checks as entity_checks
+    assert entity_checks.inspect_shape(p1.shape).volume_mm3 > 110000.0
 
     # 模式 2：保留大径直管段 + 开启自动截断 -> 捕获大端直管段回落并截断
     p2 = BendingProcessor()

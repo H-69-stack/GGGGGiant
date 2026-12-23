@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import numpy as np
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.signal import savgol_filter
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,33 @@ def _dedupe_consecutive_points(points: np.ndarray, min_step: float = 1e-6) -> np
     return np.asarray(keep, dtype=float)
 
 
+def _regularize_sparse_centerline(points: np.ndarray) -> np.ndarray:
+    """去除粗中心线中为大小头判别插入的过密探针点（如 2–4.5 mm 间距），消除高节点比样条过冲。
+
+    仅对粗采样中心线（点数 >= 6 且中位步长 >= 8 mm）生效；密集 1 mm 测量点原样保留。
+    精确首点与末点始终保留。
+    """
+    pts = _dedupe_consecutive_points(np.asarray(points, dtype=float))
+    if len(pts) < 6:
+        return pts
+    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    med_step = float(np.median(seg_lens))
+    if med_step < 8.0:
+        return pts
+    min_gap = max(5.0, 0.45 * med_step)
+    keep = [pts[0]]
+    end_pt = pts[-1]
+    for pt in pts[1:-1]:
+        if float(np.linalg.norm(pt - keep[-1])) < min_gap:
+            continue
+        if float(np.linalg.norm(end_pt - pt)) < min_gap:
+            continue
+        keep.append(pt)
+    keep.append(end_pt)
+    out = np.asarray(keep, dtype=float)
+    return out if len(out) >= 4 else pts
+
+
 def extract_step_true_centerline(step_path: str) -> np.ndarray:
     """从源 STEP 文件按粗截面+法向校正提取真中心线，并转入规范 xOy 系（小径端→大径端）。"""
     from core.pp.tube.brep_sections import read_shape
@@ -51,7 +78,7 @@ def extract_step_true_centerline(step_path: str) -> np.ndarray:
     canon_centers = apply_rigid_transform_points(centers, tf['R'], tf['t'])
     if tf['small_end_side'] == 'end':
         canon_centers = canon_centers[::-1].copy()
-    canon_centers = _dedupe_consecutive_points(canon_centers)
+    canon_centers = _regularize_sparse_centerline(canon_centers)
     if len(canon_centers) < 2:
         raise ValueError('从源 STEP 提取的有效真中心线点数不足')
     canon_centers[0] = 0.0
@@ -213,7 +240,7 @@ def clean_section_centerline(
 
 def trim_centerline_large_end(points_small_to_large: np.ndarray, ls_mm: float) -> np.ndarray:
     """从按「小径端 s=0 → 大径端 s=L」排列的中心线末尾精确截除 ls_mm 长度。"""
-    pts = _dedupe_consecutive_points(np.asarray(points_small_to_large, dtype=float))
+    pts = _regularize_sparse_centerline(np.asarray(points_small_to_large, dtype=float))
     ls = float(ls_mm or 0.0)
     if len(pts) < 2 or ls <= 1e-6:
         return pts
@@ -226,8 +253,8 @@ def trim_centerline_large_end(points_small_to_large: np.ndarray, ls_mm: float) -
     if len(keep) == 0:
         return pts
     if len(pts) >= 4:
-        sp = CubicSpline(arc, pts, axis=0, bc_type='not-a-knot')
-        end_pt = np.asarray(sp(target_len), dtype=float)
+        interp = PchipInterpolator(arc, pts, axis=0)
+        end_pt = np.asarray(interp(target_len), dtype=float)
     else:
         end_pt = np.asarray([np.interp(target_len, arc, pts[:, k]) for k in range(3)], dtype=float)
     out = np.vstack([keep, end_pt[None, :]])
@@ -248,23 +275,32 @@ def check_and_trim_monotonic_bend(
     - ``trim_enabled=True``：物理截去反弯点 ``s_cut`` 之后的部分，只保留 ``[0, s_cut]``；
     - ``trim_enabled=False``：保留全长不截断，并在 ``message`` 中给出提示。
     """
-    pts_in = _dedupe_consecutive_points(np.asarray(points_can, dtype=float))
+    pts_in = _regularize_sparse_centerline(np.asarray(points_can, dtype=float))
     if len(pts_in) < 2:
         raise ValueError('中心线点数不足，无法执行单向弯曲检测')
     arc_in = _arc_length(pts_in)
     total_len = float(arc_in[-1])
     if total_len <= 1e-6:
         raise ValueError('中心线总长退化，无法执行单向弯曲检测')
+    med_step_in = float(np.median(np.diff(arc_in))) if len(arc_in) >= 2 else 0.0
 
-    # 按约 1.0 mm 均匀重采样，确保粗中心线与 1 mm 精测中心线判定一致
+    # 按约 1.0 mm 均匀重采样（粗中心线用保形 PCHIP + 轻度 SavGol，消除末端过冲与节点折痕）
     n_u = max(4, min(2000, int(np.ceil(total_len / 1.0)) + 1))
     s_u = np.linspace(0.0, total_len, n_u)
     if len(pts_in) >= 4:
-        sp = CubicSpline(arc_in, pts_in, axis=0, bc_type='not-a-knot')
-        pts_u = np.asarray(sp(s_u), dtype=float)
+        interp = PchipInterpolator(arc_in, pts_in, axis=0)
+        pts_u = np.asarray(interp(s_u), dtype=float)
     else:
         pts_u = np.column_stack([np.interp(s_u, arc_in, pts_in[:, k]) for k in range(3)])
-    pts_u[0] = pts_in[0]
+    if med_step_in > 3.0 and len(pts_u) >= 15:
+        for k in range(3):
+            pts_u[:, k] = savgol_filter(pts_u[:, k], window_length=11, polyorder=2, mode='interp')
+        pts_u[0] = pts_in[0]
+        pts_u[-1] = pts_in[-1]
+        if float(np.max(np.abs(pts_u[:, 2]))) < 0.1:
+            pts_u[:, 2] = 0.0
+    else:
+        pts_u[0] = pts_in[0]
 
     # 计算 xOy 平面内解缠切向角（单位：度）
     dx = np.gradient(pts_u[:, 0], s_u)
