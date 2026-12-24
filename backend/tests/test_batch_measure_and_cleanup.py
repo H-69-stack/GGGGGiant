@@ -173,6 +173,8 @@ def test_resave_preserves_stp_extension_and_shaping_upload_restored(app_client, 
 
     sel_res = client.post("/api/pp/qa/select-profile", headers=headers, json={"session_id": sid, "choice": "auto"})
     assert sel_res.status_code == 200, sel_res.get_data(as_text=True)
+    fin_res = client.post("/api/pp/qa/finalize-straight", headers=headers, json={"session_id": sid})
+    assert fin_res.status_code == 200, fin_res.get_data(as_text=True)
 
     save_res = client.post(
         "/api/pp/tubes/save",

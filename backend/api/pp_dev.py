@@ -59,11 +59,16 @@ def _ensure_session_from_cache():
     sid = data["session_id"]
     with lock:
         sess = sessions.get(sid)
-        if not sess:
-            data = load_cache()
-            if not data:
-                return None, None, (jsonify({'success': False, 'message': '几何缓存不完整，请重新读取 STP。'}), 400)
-            sess = session_dict_from_cache(data)
+    if not sess:
+        data = load_cache()
+        if not data:
+            return None, None, (jsonify({'success': False, 'message': '几何缓存不完整，请重新读取 STP。'}), 400)
+        from api.pp import detach_session_mesh
+        sess = session_dict_from_cache(data)
+        detach_session_mesh(sid, sess.get("results"))
+        # Restoring the DEV cache must not drop a database-loaded session the
+        # upload page is still using for wall-thickness confirmation.
+        with lock:
             sessions[sid] = sess
     return sid, sess, None
 
@@ -142,6 +147,13 @@ def _compact_analysis_results(analysis: dict, filename: str, algorithm: str, spa
 
 
 def _put_session(session_id: str, file_path: str, filename: str, algorithm: str, sparse: float, results: dict):
+    from api.pp import detach_session_mesh, retain_pp_session, _write_session_geometry
+    detach_session_mesh(session_id, results)
+    retain_pp_session(session_id)
+    try:
+        _write_session_geometry(session_id, results.get("sections_full"))
+    except Exception:
+        logger.warning("geometry cache write failed for %s", session_id, exc_info=True)
     sessions, lock = _sessions()
     with lock:
         sessions[session_id] = {

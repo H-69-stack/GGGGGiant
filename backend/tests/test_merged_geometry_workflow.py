@@ -45,14 +45,14 @@ def test_dev_reload_keeps_native_geometry_and_quality(tmp_path, monkeypatch):
 
 def test_save_confirmed_qa_and_wall_curve_preserves_measured_sections(tmp_path, monkeypatch):
     import api.pp as api
-    from core.pp.profile_qa.pipeline import initialize_qa_from_records
+    from core.pp.profile_qa.pipeline import finalize_straight, initialize_qa_from_records
     from core.pp.thickness_db import get_full_analysis
     monkeypatch.setattr(api, 'PP_TUBE_DB', str(tmp_path/'tubes.db'))
     sections = measured()
     cp = rows()
     result = {'sections_full': copy.deepcopy(sections), 'wall_thickness_data': cp,
               'centerline_perimeter_data': cp, 'centerline_length': 60.65,
-              'qa': initialize_qa_from_records(cp, centerline_length=60.65)}
+              'qa': finalize_straight(initialize_qa_from_records(cp, centerline_length=60.65))}
     sid = 'merged_save_fixture'
     monkeypatch.setitem(api._pp_sessions, sid, {'results': result, 'original_filename': 'fixture.stp'})
     app = Flask(__name__)

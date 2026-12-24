@@ -145,7 +145,7 @@ class OPT_TP_Kuo(LegacyOptCommonMixin):
         # 检查工艺流程是否合理 - 正确的工艺顺序：素材 -> TP抽/普通抽 -> 直线段 -> TAPER(管端)，最后做扩口
 
         # 各子项的权重 - 总和为1，理论上最低适应度为 1，最高为3
-        expansion_weight = float(self.weights.get('expansion', 1/3))  # 扩口段权重
+        expansion_weight = float(self.weights.get('expansion', 1/2))  # 扩口段权重
         tp_extract_weight = float(self.weights.get('tp_extract', 1/2))   # TP抽权重
 
         self.area_change_ratio = 0  # 初始化截面积变化率

@@ -37,6 +37,12 @@ export const ppApi = {
   sessionInfo(id) {
     return api.get(`/api/pp/session-info?id=${encodeURIComponent(id)}`)
   },
+  sessionGeometry(id) {
+    return api.get(`/api/pp/session-geometry/${encodeURIComponent(id)}`, {
+      responseType: 'arraybuffer',
+      timeout: 180000,
+    })
+  },
   previewData(id) {
     return api.get(`/api/pp/stl-file/${encodeURIComponent(id)}`, { responseType: 'arraybuffer' })
   },

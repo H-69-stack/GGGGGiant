@@ -1647,7 +1647,8 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
     try {
       const info = await ppApi.sessionInfo(sessionId.value)
       if (info.data?.success) {
-        if (info.data.sections_full?.length) applyPreparedWallCurve(info.data.sections_full, info.data.wall_curve)
+        if (sectionsFull.value.length) applyPreparedWallCurve(sectionsFull.value, info.data.wall_curve)
+        else if (info.data.sections_full?.length) applyPreparedWallCurve(info.data.sections_full, info.data.wall_curve)
         if (info.data.wall_recommendations || info.data.wall_recommendations_by_count) {
           applyWallRecommendations(
             info.data.wall_recommendations,
@@ -2461,6 +2462,7 @@ async function handleAnalyze() {
   progressPct.value = 0
   progressMsg.value = '开始分析...'
   clearScene()
+  sectionsFull.value = []
   infoReady.value = false
 
   const formData = new FormData()
@@ -2500,12 +2502,36 @@ function startPolling() {
       progressPct.value = Math.round(p.pct || 0)
       progressMsg.value = p.message || ''
       if (p.done) {
-        clearInterval(pollTimer); pollTimer = null; analyzing.value = false
-        if (p.error) { ElMessage.error(p.error); statusText.value = '错误' }
-        else { await loadSessionInfo() }
+        clearInterval(pollTimer); pollTimer = null
+        if (p.error) {
+          analyzing.value = false
+          ElMessage.error(p.error)
+          statusText.value = '错误'
+        } else {
+          progressMsg.value = '正在加载测量结果...'
+          await loadSessionInfo()
+          analyzing.value = false
+        }
       }
     } catch (e) {}
   }, 500)
+}
+
+async function readSessionGeometry(id) {
+  const res = await ppApi.sessionGeometry(id)
+  const bytes = new Uint8Array(res.data)
+  let text
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('当前浏览器无法解压截面几何数据')
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+    text = await new Response(stream).text()
+  } else {
+    text = new TextDecoder().decode(bytes)
+  }
+  const payload = JSON.parse(text)
+  return Array.isArray(payload) ? payload : (payload.sections_full || [])
 }
 
 async function loadSessionInfo() {
@@ -2516,10 +2542,11 @@ async function loadSessionInfo() {
       return
     }
     const d = res.data
+    const fullSections = await readSessionGeometry(sessionId.value)
     fileName.value = d.filename || ''
     centerlineLength.value = d.centerline_length || d.actual_z_length || 0
     thicknessStats.value = d.thickness_stats || null
-    applyPreparedWallCurve(d.sections_full || [], d.wall_curve)
+    applyPreparedWallCurve(fullSections.length ? fullSections : (d.sections_full || []), d.wall_curve)
     applyWallRecommendations(
       d.wall_recommendations,
       d.wall_recommended_segments,
@@ -2603,7 +2630,7 @@ async function loadSessionInfo() {
 
     const sections = pickSparseSections(
       d.sections,
-      d.sections_full,
+      sectionsFull.value,
       Number(d.sparse_step_mm) || 25,
     )
     displaySections(sections)
@@ -2620,6 +2647,7 @@ async function onDevRestore(payload) {
   if (!payload?.session_id) return
   sessionId.value = payload.session_id
   clearScene()
+  sectionsFull.value = []
   infoReady.value = false
   statusText.value = '加载 DEV 缓存...'
   await loadSessionInfo()
@@ -3199,6 +3227,7 @@ async function handleLoadTube(tube) {
     fileName.value = res.data.display_name || res.data.file_name || '从数据库加载'
     centerlineLength.value = res.data.centerline_length || res.data.actual_z_length || 0
     clearScene()
+    sectionsFull.value = []
     infoReady.value = false
     statusText.value = '加载数据...'
     // Re-use the exact same post-analysis flow upload uses, so UX
@@ -3257,6 +3286,10 @@ async function handleDeleteTube(tube) {
 // ── Actions ──
 async function handleSaveToDb() {
   if (!sessionId.value) { ElMessage.warning('无分析会话数据'); return }
+  if (qaState.value?.status !== 'QA_PASS') {
+    ElMessage.warning('没有完成形线确认')
+    return
+  }
   try {
     const defaultName = fileName.value || (selectedFile.value && selectedFile.value.name) || ''
     let displayName = defaultName

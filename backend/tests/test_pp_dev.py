@@ -127,6 +127,39 @@ def test_rerun_qa_does_not_call_analyze_tube(auth_user, monkeypatch, tmp_path):
     print("QA-only elapsed_ms", body.get("elapsed_ms"), "wall_s", elapsed)
 
 
+def test_rerun_qa_keeps_database_loaded_session(auth_user, monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path, tools=True)
+    _seed_session(monkeypatch, tmp_path)
+    from api import pp as pp_mod
+
+    db_sid = "db_8"
+    with pp_mod._session_lock:
+        pp_mod._pp_sessions.pop("unit-dev", None)
+        pp_mod._pp_sessions[db_sid] = {
+            "original_filename": "saved.stp",
+            "results": {
+                "centerline_length": 79,
+                "wall_thickness_data": [
+                    {"中心线长度(mm)": float(i), "外径周长(mm)": 52.7 * 3.1416, "壁厚(mm)": 1.2}
+                    for i in range(80)
+                ],
+                "sections_full": [
+                    {"cumulative_length": float(i), "perimeter": 52.7 * 3.1416, "wall_thickness": 1.2}
+                    for i in range(80)
+                ],
+                "center_line": {"points": [[0, 0, i] for i in range(80)], "total_length": 79},
+            },
+            "progress": {"pct": 100, "done": True, "error": None},
+        }
+
+    res = client.post("/api/pp/dev/rerun-qa", json={})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    assert db_sid in pp_mod._pp_sessions
+    qa = client.get("/api/pp/qa", query_string={"id": db_sid})
+    assert qa.status_code == 200, qa.get_data(as_text=True)
+    assert qa.get_json().get("success") is True
+
+
 def test_reread_stp_calls_analyze_tube(auth_user, monkeypatch, tmp_path):
     client = _client(monkeypatch, tmp_path, tools=True)
     _seed_session(monkeypatch, tmp_path)

@@ -1,8 +1,10 @@
 """Process Planning API — Upload, analyze, optimize."""
+import gzip
 import hashlib
 import math
 import json
 import os
+import pickle
 import shutil
 import threading
 import time
@@ -279,6 +281,113 @@ def _next_session_id(filename):
             sid = f"{base}_{i}"
             i += 1
     return sid
+
+
+def _mesh_cache_file(session_id: str) -> str:
+    os.makedirs(PP_MESH_CACHE_DIR, exist_ok=True)
+    safe = secure_filename(str(session_id)) or uuid.uuid4().hex
+    return os.path.join(PP_MESH_CACHE_DIR, f"{safe}.mesh.pkl")
+
+
+def _write_mesh_cache(session_id: str, mesh_data) -> None:
+    if not mesh_data:
+        return
+    path = _mesh_cache_file(session_id)
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'wb') as fh:
+        pickle.dump(mesh_data, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp_path, path)
+
+
+def _read_mesh_cache(session_id: str):
+    path = _mesh_cache_file(session_id)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, 'rb') as fh:
+            return pickle.load(fh)
+    except Exception:
+        logger.warning("mesh cache read failed for %s", session_id, exc_info=True)
+        return None
+
+
+def _delete_mesh_cache(session_id: str) -> None:
+    path = _mesh_cache_file(session_id)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        logger.debug("mesh cache delete skipped for %s", session_id, exc_info=True)
+
+
+_SECTION_CONTOUR_KEYS = ('outer_2d', 'inner_2d', 'outline_3d', 'inner_outline_3d', 'outline')
+
+
+def _geometry_cache_file(session_id: str) -> str:
+    os.makedirs(PP_MESH_CACHE_DIR, exist_ok=True)
+    safe = secure_filename(str(session_id)) or uuid.uuid4().hex
+    return os.path.join(PP_MESH_CACHE_DIR, f"{safe}.sections.json.gz")
+
+
+def _geometry_json_default(value):
+    if hasattr(value, 'tolist'):
+        return value.tolist()
+    if hasattr(value, 'item'):
+        return value.item()
+    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+
+
+def _compact_session_sections(sections):
+    compact = []
+    for row in sections or []:
+        if not isinstance(row, dict):
+            compact.append(row)
+            continue
+        compact.append({key: value for key, value in row.items() if key not in _SECTION_CONTOUR_KEYS})
+    return compact
+
+
+def _write_session_geometry(session_id: str, sections) -> None:
+    path = _geometry_cache_file(session_id)
+    tmp_path = path + '.tmp'
+    with gzip.open(tmp_path, 'wt', encoding='utf-8', compresslevel=1) as stream:
+        json.dump({'sections_full': sections or []}, stream, ensure_ascii=False, default=_geometry_json_default)
+    os.replace(tmp_path, path)
+
+
+def _delete_session_geometry(session_id: str) -> None:
+    path = _geometry_cache_file(session_id)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        logger.debug("geometry cache delete skipped for %s", session_id, exc_info=True)
+
+
+def detach_session_mesh(session_id: str, results) -> None:
+    """Keep preview mesh on disk; do not retain it inside the live session."""
+    if not isinstance(results, dict):
+        return
+    mesh_data = results.get('mesh_data')
+    if mesh_data:
+        try:
+            _write_mesh_cache(session_id, mesh_data)
+        except Exception:
+            logger.warning("mesh cache write failed for %s", session_id, exc_info=True)
+    results['mesh_data'] = None
+
+
+def retain_pp_session(keep_session_id: str) -> None:
+    """Keep only the active PP session so complete mesh-backed analyses do not stack."""
+    dropped = []
+    with _session_lock:
+        for sid in list(_pp_sessions):
+            if sid != keep_session_id:
+                dropped.append(sid)
+                _pp_sessions.pop(sid, None)
+    for sid in dropped:
+        _delete_mesh_cache(sid)
+        _delete_session_geometry(sid)
 
 
 #: POST /upload 里直线段预测量（等截面免精测填充）的可选表单字段。
@@ -673,6 +782,7 @@ def upload():
         use_gpu_override = None
 
     session_id = _next_session_id(file.filename)
+    retain_pp_session(session_id)
     canonical_filename = f"canonical_{secure_filename(session_id) or uuid.uuid4().hex[:8]}{ext}"
     canonical_path = os.path.join(PP_UPLOADS_DIR, canonical_filename)
 
@@ -722,19 +832,31 @@ def upload():
             )
             if err_msg or session_results is None:
                 with _session_lock:
-                    _pp_sessions[session_id]['progress'] = {
-                        'pct': 0, 'message': err_msg or '分析失败', 'done': True, 'error': err_msg or '分析失败'
-                    }
+                    sess = _pp_sessions.get(session_id)
+                    if sess:
+                        sess['progress'] = {
+                            'pct': 0, 'message': err_msg or '分析失败', 'done': True, 'error': err_msg or '分析失败'
+                        }
                 return
 
+            detach_session_mesh(session_id, session_results)
+            try:
+                _write_session_geometry(session_id, session_results.get('sections_full'))
+            except Exception:
+                logger.warning("geometry cache write failed for %s", session_id, exc_info=True)
+
             with _session_lock:
-                if session_id in _pp_sessions:
-                    _pp_sessions[session_id]['file_path'] = effective_path
+                sess = _pp_sessions.get(session_id)
+                if not sess:
+                    return
+                sess['file_path'] = effective_path
 
             progress_cb(100, '分析完成')
 
             with _session_lock:
-                sess = _pp_sessions[session_id]
+                sess = _pp_sessions.get(session_id)
+                if not sess:
+                    return
                 sess['results'] = session_results
                 sess['progress'] = {'pct': 100, 'message': '分析完成', 'done': True, 'error': None}
                 try:
@@ -750,9 +872,11 @@ def upload():
         except Exception as e:
             logger.error(f"PP analysis error: {e}", exc_info=True)
             with _session_lock:
-                _pp_sessions[session_id]['progress'] = {
-                    'pct': 0, 'message': str(e), 'done': True, 'error': str(e)
-                }
+                sess = _pp_sessions.get(session_id)
+                if sess:
+                    sess['progress'] = {
+                        'pct': 0, 'message': str(e), 'done': True, 'error': str(e)
+                    }
 
     thread = threading.Thread(target=run_analysis, daemon=True)
     thread.start()
@@ -1189,6 +1313,7 @@ def session_info():
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
+    detach_session_mesh(session_id, sess.get('results'))
     r = sess['results']
 
     # 兼容：本进程重启后可能持有旧 session（修复前遗留的 _pp_sessions 残留），
@@ -1242,7 +1367,10 @@ def session_info():
         'segments': r.get('segments', {}),
         'center_line': r.get('center_line', {'points': [], 'total_length': 0}),
         'sections': r.get('sections', []),
-        'sections_full': r.get('sections_full', []),
+        # Full 2048-point contours stay in the gzip geometry file. Returning
+        # them here rebuilt a second 300MB JSON copy and exhausted memory.
+        'sections_full': _compact_session_sections(r.get('sections_full', [])),
+        'geometry_available': True,
         'thickness_stats': r.get('thickness_stats'),
         'analysis_quality': r.get('analysis_quality'),
         'canonical_preprocessing': r.get('canonical_preprocessing'),
@@ -1253,7 +1381,9 @@ def session_info():
         # 直线段预测量：请求级生效选项（None = 沿用环境变量/默认关闭）；统计在 analysis_quality.straight_fill。
         'straight_options': sess.get('straight_options'),
         'mesh_source': r.get('mesh_source', 'stl_file'),
-        'mesh_data': r.get('mesh_data'),
+        # Preview mesh is served by /stl-file. Keep it out of this JSON payload
+        # so repeated session-info calls do not duplicate a full tessellation.
+        'mesh_data': None,
         'manual_segments': r.get('manual_segments'),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
         'qa_summary': _qa_summary_safe(r.get('qa')),
@@ -1262,6 +1392,23 @@ def session_info():
         'wall_recommendations_by_count': wall_recommendations_by_count,
         'wall_curve': wall_curve,
     })
+
+
+@pp_bp.route('/session-geometry/<session_id>', methods=['GET'])
+def session_geometry(session_id):
+    """Serve the original full-resolution section contours as one gzip file."""
+    with _session_lock:
+        sess = _pp_sessions.get(session_id)
+    if not sess or not sess.get('results'):
+        return jsonify({'success': False, 'message': '分析尚未完成'}), 400
+    path = _geometry_cache_file(session_id)
+    if not os.path.isfile(path):
+        try:
+            _write_session_geometry(session_id, (sess.get('results') or {}).get('sections_full'))
+        except Exception as exc:
+            logger.exception("geometry cache write failed for %s", session_id)
+            return jsonify({'success': False, 'message': f'截面几何写出失败：{exc}'}), 500
+    return send_file(path, mimetype='application/gzip', download_name='sections.json.gz')
 
 
 @pp_bp.route('/clear-session', methods=['POST'])
@@ -1273,6 +1420,8 @@ def clear_session():
         return jsonify({'success': False, 'message': '缺少session_id'}), 400
     with _session_lock:
         _pp_sessions.pop(session_id, None)
+    _delete_mesh_cache(session_id)
+    _delete_session_geometry(session_id)
     return jsonify({'success': True, 'message': '会话已清除'})
 
 
@@ -1489,12 +1638,15 @@ def serve_stl_file(session_id):
             import io
             import trimesh
             results = sess.get('results') or {}
-            mesh_data = results.get('mesh_data')
+            mesh_data = results.get('mesh_data') or _read_mesh_cache(session_id)
             if not mesh_data:
                 from core.pp.step_analyzer import read_step
                 from core.pp.mesh_converter import shape_to_mesh
                 mesh_data = shape_to_mesh(read_step(sess['file_path']))
-                results['mesh_data'] = mesh_data
+                try:
+                    _write_mesh_cache(session_id, mesh_data)
+                except Exception:
+                    logger.warning("mesh cache write failed for %s", session_id, exc_info=True)
             mesh = trimesh.Trimesh(
                 vertices=np.asarray(mesh_data['vertices']).reshape(-1, 3),
                 faces=np.asarray(mesh_data['faces']).reshape(-1, 3), process=False,
@@ -1717,6 +1869,8 @@ def tubes_load():
 
         ready_for_tab2 = True
         session_id = f"db_{tube_id}"
+        detach_session_mesh(session_id, results)
+        retain_pp_session(session_id)
         with _session_lock:
             _pp_sessions[session_id] = {
                 'algorithm': results.get('algorithm', 'A'),
@@ -1732,6 +1886,10 @@ def tubes_load():
                 'ready_for_tab2': ready_for_tab2,
                 'tube_id': int(tube_id),
             }
+        try:
+            _write_session_geometry(session_id, results.get('sections_full'))
+        except Exception:
+            logger.warning("geometry cache write failed for %s", session_id, exc_info=True)
 
         try:
             if not results.get('qa'):
@@ -1838,7 +1996,10 @@ def tubes_save():
 
     results = sess['results']
 
-    qa = results.get('qa')
+    qa = results.get('qa') or {}
+    if qa.get('status') != 'QA_PASS':
+        return jsonify({'success': False, 'message': '没有完成形线确认'}), 409
+
     if qa:
         try:
             from core.pp.profile_qa.pipeline import (

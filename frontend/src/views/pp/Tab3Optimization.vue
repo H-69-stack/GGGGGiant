@@ -796,7 +796,7 @@ const WEIGHT_SCHEMA = {
     { key: 'pt_extract', label: '普通抽段', default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
   ],
   'tp+flaring': [
-    { key: 'expansion',  label: '扩口段',  default: 1 / 3, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
+    { key: 'expansion',  label: '扩口段',  default: 1 / 2, hint: '扩口率约束（理想 < 80%）；≤25% 冷扩优先' },
     { key: 'tp_extract', label: 'TP抽段',  default: 1 / 2, hint: '截面积变化率（理想 20% ~ 50%）' },
   ],
   'normal+taper+flaring': [

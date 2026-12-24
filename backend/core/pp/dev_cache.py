@@ -11,7 +11,6 @@ import gzip
 import logging
 import os
 import time
-import uuid
 from typing import Any, Optional
 
 from config import BASE_DIR, DATA_DIR
@@ -161,16 +160,23 @@ def persist_from_session(
         qa_count = 1 if increment_qa else 0
     # Native contours are large and immutable during QA-only runs. Write them
     # once per STP read, then update only the small metadata/profile JSON.
-    # UUID sidecars ensure an interrupted write cannot pair new geometry with
-    # old metadata. Legacy all-in-one JSON remains readable.
+    # The current tube keeps one geometry sidecar so a remeasure replaces the
+    # previous file instead of stacking another copy. Legacy all-in-one JSON
+    # remains readable.
     geometry_file = prev.get('geometry_file') if same and not increment_stp and fingerprint_matches(path, prev) else None
     if not geometry_file or not os.path.isfile(_geometry_path(geometry_file)):
         os.makedirs(CACHE_DIR, exist_ok=True)
-        geometry_file = 'sections-'+uuid.uuid4().hex+'.json.gz'
+        geometry_file = 'sections-current.json.gz'
         geometry_path = _geometry_path(geometry_file)
         with gzip.open(geometry_path+'.tmp', 'wt', encoding='utf-8', compresslevel=1) as stream:
             json.dump(_compact_sections(results.get('sections_full')), stream, ensure_ascii=False, default=_json_default)
         os.replace(geometry_path+'.tmp', geometry_path)
+        for name in os.listdir(CACHE_DIR):
+            if name.startswith('sections-') and name.endswith('.json.gz') and name != geometry_file:
+                try:
+                    os.remove(os.path.join(CACHE_DIR, name))
+                except OSError:
+                    logger.debug("DEV geometry leftover delete skipped: %s", name, exc_info=True)
     payload = {
         "session_id": session_id,
         "filename": sess.get("original_filename") or "",
