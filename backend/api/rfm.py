@@ -113,8 +113,6 @@ def _download_name(sess, kind='', preview=False):
                 profile_suffix = '_型线基准_下'
             else:
                 profile_suffix = '_型线基准'
-        if sess.get('bending_isocline_fixed') and not sess.get('mold_info'):
-            iso_suffix = '_等斜度修正'
         bp = cfg.get('bend_percent')
         if bp is not None:
             bp_int = int(round(float(bp)))
@@ -726,6 +724,117 @@ def _resolve_bending_profile_for_sess(sess):
     )
 
 
+def _belling_latest_cache_path():
+    return os.path.join(DATA_DIR, 'rfm_belling', 'latest_cavity_profiles.json')
+
+
+def _record_latest_belling_cavity_profile(sess, prof):
+    """把轻量扩口型腔外径母线写入独立小索引，避免压弯扫描 100MB+ 的会话文件。"""
+    if not isinstance(prof, dict) or not prof.get('stations_mm') or not prof.get('diameters_mm'):
+        return
+    design_id = sess.get('design_id')
+    tube_id = (sess.get('source') or {}).get('tube_id') if isinstance(sess.get('source'), dict) else None
+    key = f'design_{design_id}' if design_id is not None else (f'tube_{tube_id}' if tube_id is not None else '')
+    if not key:
+        return
+    exclude_ls = bool(prof.get('exclude_large_end_straight', True))
+    cache_key = f'{key}|excl={int(exclude_ls)}'
+    path = _belling_latest_cache_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding='utf-8') as stream:
+                loaded = json.load(stream)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:  # noqa: BLE001
+            data = {}
+    data[cache_key] = {
+        'design_id': design_id,
+        'tube_id': tube_id,
+        'exclude_large_end_straight': exclude_ls,
+        'saved_at': time.time(),
+        'cavity_profile': prof,
+    }
+    _write_json(path, data)
+
+
+def _find_saved_belling_cavity_profile(sess):
+    """查找同一工艺设计（或同源管件）最近保存/生成的扩口型腔外径母线，供压弯链路一复用。"""
+    target_design_id = sess.get('design_id')
+    target_tube_id = (sess.get('source') or {}).get('tube_id') if isinstance(sess.get('source'), dict) else None
+    exclude_ls = bool((sess.get('config') or {}).get('exclude_large_end_straight', True))
+    if not target_design_id and not target_tube_id:
+        return None, None
+
+    # 1) 优先读取轻量索引文件（< 1 ms，不扫大 JSON 会话）
+    cache_path = _belling_latest_cache_path()
+    if os.path.isfile(cache_path):
+        try:
+            with open(cache_path, encoding='utf-8') as stream:
+                cache = json.load(stream)
+            if isinstance(cache, dict):
+                for key in (
+                    f'design_{target_design_id}|excl={int(exclude_ls)}' if target_design_id is not None else '',
+                    f'tube_{target_tube_id}|excl={int(exclude_ls)}' if (not target_design_id and target_tube_id is not None) else '',
+                ):
+                    if not key:
+                        continue
+                    item = cache.get(key)
+                    if isinstance(item, dict) and isinstance(item.get('cavity_profile'), dict):
+                        return item['cavity_profile'], 'saved_belling_cavity'
+        except Exception as exc:  # noqa: BLE001
+            logger.debug('读取扩口轻量缓存失败：%s', exc)
+
+    # 2) 回退仅查 belling_database.json 已显式登记的扩口记录（最多 1 次命中读取）
+    catalog_path = os.path.join(DATA_DIR, 'rfm_belling', 'belling_database.json')
+    if not os.path.isfile(catalog_path):
+        return None, None
+    candidates = []
+    try:
+        with open(catalog_path, encoding='utf-8') as stream:
+            catalog = json.load(stream)
+        if isinstance(catalog, dict):
+            for sid_k, entry in catalog.items():
+                if not isinstance(entry, dict) or not entry.get('cavity_generated'):
+                    continue
+                match_d = target_design_id is not None and entry.get('design_id') == target_design_id
+                entry_tid = (entry.get('source') or {}).get('tube_id') if isinstance(entry.get('source'), dict) else None
+                match_t = (not target_design_id) and target_tube_id is not None and entry_tid == target_tube_id
+                if match_d or match_t:
+                    candidates.append(str(sid_k))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('读取扩口目录失败：%s', exc)
+        return None, None
+
+    best_mtime = -1.0
+    best_sid = None
+    for sid_k in candidates:
+        try:
+            path = _sess_file(sid_k)
+            mtime = os.path.getmtime(path) if os.path.isfile(path) else -1.0
+        except Exception:  # noqa: BLE001
+            continue
+        if mtime >= best_mtime:
+            best_mtime = mtime
+            best_sid = sid_k
+    if best_sid is not None:
+        try:
+            bs = _load_sess(best_sid)
+            prof = bs.get('belling_cavity_profile') if isinstance(bs, dict) else None
+            if (
+                isinstance(prof, dict)
+                and prof.get('stations_mm')
+                and prof.get('diameters_mm')
+                and bool(prof.get('exclude_large_end_straight', True)) == exclude_ls
+            ):
+                return prof, 'saved_belling_cavity'
+        except Exception:  # noqa: BLE001
+            pass
+    return None, None
+
+
 def _build_processor_from_sess(sess, *, resolve_centerline=False):
     proc = get_processor(sess['operation'])
     proc.set_session_data(sess.get('centerline') or None, sess.get('perimeter_data', []))
@@ -750,6 +859,10 @@ def _build_processor_from_sess(sess, *, resolve_centerline=False):
             proc.true_centerline = true_cl
             proc.centerline_source = cl_source
             proc.centerline_warning = cl_warning
+            bell_prof, bell_src = _find_saved_belling_cavity_profile(sess)
+            if bell_prof is not None:
+                proc.inherited_belling_profile = bell_prof
+                proc.belling_inherit_source = bell_src
     return proc
 
 
@@ -1197,10 +1310,10 @@ def _init(results, operation, design=None, source=None):
         config['canonical_align'] = True
     if operation == 'bending':
         config['bend_percent'] = 100
-        config['trim_non_monotonic_bend'] = True
+        config['trim_non_monotonic_bend'] = False
         config['bending_reference_mode'] = 'centerline'
         config['bending_profile_side'] = 'auto'
-        config['smooth_large_end_isocline'] = False
+        config['smooth_large_end_isocline'] = True
     src_file_path = design.get('source_file_path') or ((source or {}).get('source_file_path') if isinstance(source, dict) else '') or ''
     src_file_name = design.get('source_file_name') or ((source or {}).get('source_file_name') if isinstance(source, dict) else '') or design.get('display_name') or ''
     canon_meta = results.get('canonical_preprocessing') or (results.get('analysis_quality') or {}).get('canonical_preprocessing') or {}
@@ -1991,6 +2104,12 @@ def _generate(kind):
         # its own stable route, even when another output is generated afterward.
         for key in ('mesh_bytes_b64', 'step_bytes_b64', 'generated'):
             sess['mandrel_'+key] = sess[key]
+    if op == 'belling' and getattr(proc, 'cavity_profile', None):
+        sess['belling_cavity_profile'] = proc.cavity_profile
+        try:
+            _record_latest_belling_cavity_profile(sess, proc.cavity_profile)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug('写入扩口轻量缓存失败：%s', exc)
     if not kind:
         sess['mold_info'] = mold_info
     if op == 'bending':
@@ -2050,14 +2169,15 @@ def _generate(kind):
         bend_report = {
             'reference_mode': getattr(proc, 'bending_reference_mode', 'centerline'),
             'profile_info': getattr(proc, 'profile_bend_info', None),
-            'smooth_large_end_isocline': bool(getattr(proc, 'smooth_large_end_isocline', False)),
+            'belling_inheritance': getattr(proc, 'belling_inheritance_info', None),
+            'smooth_large_end_isocline': bool(getattr(proc, 'smooth_large_end_isocline', True)),
             'isocline_fix': iso_report,
             'centerline_source': getattr(proc, 'centerline_source', 'sections'),
             'centerline_warning': getattr(proc, 'centerline_warning', None),
             'monotonic': getattr(proc, 'bend_monotonic_report', None),
             'large_end_straight_mm': float(getattr(proc, 'large_end_straight_mm', 0.0)),
             'exclude_large_end_straight': bool(getattr(proc, 'exclude_large_end_straight', True)),
-            'trim_non_monotonic_bend': bool(getattr(proc, 'trim_non_monotonic_bend', True)),
+            'trim_non_monotonic_bend': bool(getattr(proc, 'trim_non_monotonic_bend', False)),
             'clean_info': getattr(proc, 'centerline_clean_info', None),
         }
     return jsonify(success=True, vertices=len(mesh.vertices), faces=len(mesh.faces),

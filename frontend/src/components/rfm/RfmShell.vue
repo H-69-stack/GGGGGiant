@@ -156,7 +156,7 @@
         :closable="false"
         show-icon
         style="margin-bottom:10px"
-        title="大端等斜度平滑修正超幅预警"
+        title="四线保凸/保凹拟合预警"
         :description="resultInfo.bend_report.isocline_fix.warning"
       />
       <el-alert
@@ -165,8 +165,8 @@
         :closable="false"
         show-icon
         style="margin-bottom:10px"
-        :title="`大端等斜度平滑修正已生效（${resultInfo.bend_report.isocline_fix.convexity_label || ''}）`"
-        :description="`修正区间 ${Number(resultInfo.bend_report.isocline_fix.fix_start_mm).toFixed(1)}～${Number(resultInfo.bend_report.isocline_fix.fix_end_mm).toFixed(1)} mm（占管长 ${Number(resultInfo.bend_report.isocline_fix.fix_ratio_pct).toFixed(1)}%）；大端周长${resultInfo.bend_report.isocline_fix.direction_label}，最大半径改动 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_r_mm)} mm（周长 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_p_mm)} mm）；Y 向等斜度最大回折角 ${Number(resultInfo.bend_report.isocline_fix.before_max_drop_deg).toFixed(2)}° → ${Number(resultInfo.bend_report.isocline_fix.after_max_drop_deg).toFixed(2)}°。`"
+        :title="`四线保凸/保凹光滑约束已生效（${resultInfo.bend_report.isocline_fix.convexity_label || ''}）`"
+        :description="`四线最大回折角 ${Number(resultInfo.bend_report.isocline_fix.before_max_drop_deg).toFixed(2)}° → ${Number(resultInfo.bend_report.isocline_fix.after_max_drop_deg).toFixed(2)}°${resultInfo.bend_report.isocline_fix.max_spine_xy_dev_mm !== undefined ? `；主体脊线最大横向拟合修正 ${Number(resultInfo.bend_report.isocline_fix.max_spine_xy_dev_mm).toFixed(2)} mm` : ''}；最大半径微调 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_r_mm)} mm（周长 ${signedFmt(resultInfo.bend_report.isocline_fix.max_delta_p_mm)} mm）。`"
       />
       <el-alert
         v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_warning"
@@ -202,7 +202,7 @@
         <template v-if="resultInfo.section_summary.major_axis">；自动锁定长轴：{{ String(resultInfo.section_summary.major_axis).toUpperCase() }} 向，固定长轴 A0：{{ Number(resultInfo.section_summary.fixed_major_axis_mm).toFixed(2) }} mm</template>
         <template v-if="resultInfo.section_summary.flattening_ratio !== null && resultInfo.section_summary.flattening_ratio !== undefined">；扁度 K：{{ Number(resultInfo.section_summary.flattening_ratio).toFixed(3) }}<template v-if="resultInfo.section_summary.default_k !== null && resultInfo.section_summary.default_k !== undefined">（默认 K_default：{{ Number(resultInfo.section_summary.default_k).toFixed(3) }}）</template></template>
         <template v-if="resultInfo.section_summary.press_axis">；压板方向：{{ String(resultInfo.section_summary.press_axis).toUpperCase() }}</template>
-        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template><template v-if="resultInfo.section_summary.large_end_straight_mm > 0 && resultInfo.section_summary.exclude_large_end_straight">；已剔除大端直管段：{{ Number(resultInfo.section_summary.large_end_straight_mm).toFixed(2) }} mm</template><template v-if="resultInfo.section_summary.model_length_mm > 0">；最终模型总长：{{ Number(resultInfo.section_summary.model_length_mm).toFixed(2) }} mm</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.reference_mode === 'profile'">；基准链路：链路二（型线基准 · {{ resultInfo.bend_report.profile_info?.side_label || '自动' }}<template v-if="resultInfo.bend_report.profile_info?.min_wall_margin !== undefined">，内壁防自交裕度 {{ Number(resultInfo.bend_report.profile_info.min_wall_margin).toFixed(3) }}</template>）</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_source">；{{ resultInfo.bend_report?.reference_mode === 'profile' ? '型线来源' : '中心线来源' }}：{{ centerlineSourceLabel(resultInfo.bend_report.centerline_source) }}</template>。
+        <template v-if="resultInfo.section_summary.bend_percent !== null && resultInfo.section_summary.bend_percent !== undefined">；当前弯度：{{ resultInfo.section_summary.bend_percent }}%</template><template v-if="resultInfo.section_summary.large_end_straight_mm > 0 && resultInfo.section_summary.exclude_large_end_straight">；已剔除大端直管段：{{ Number(resultInfo.section_summary.large_end_straight_mm).toFixed(2) }} mm</template><template v-if="resultInfo.section_summary.model_length_mm > 0">；最终模型总长：{{ Number(resultInfo.section_summary.model_length_mm).toFixed(2) }} mm</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.belling_inheritance?.applied">；外径来源：继承扩口外径母线（全长 {{ Number(resultInfo.bend_report.belling_inheritance.cavity_length_mm).toFixed(1) }} mm，{{ resultInfo.bend_report.belling_inheritance.source === 'saved_belling_cavity' ? '复用已保存扩口型腔' : '同源自动提取' }}）+ 中心线拟合压弯</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.reference_mode === 'profile'">；基准链路：链路二（型线基准 · {{ resultInfo.bend_report.profile_info?.side_label || '自动' }}<template v-if="resultInfo.bend_report.profile_info?.min_wall_margin !== undefined">，内壁防自交裕度 {{ Number(resultInfo.bend_report.profile_info.min_wall_margin).toFixed(3) }}</template>）</template><template v-if="props.operation === 'bending' && resultInfo.bend_report?.centerline_source">；{{ resultInfo.bend_report?.reference_mode === 'profile' ? '型线来源' : '中心线来源' }}：{{ centerlineSourceLabel(resultInfo.bend_report.centerline_source) }}</template>。
       </p>
       <p v-if="resultInfo.section_summary?.full_axes_min_mm">生成截面 X/Y 全轴长范围：{{ resultInfo.section_summary.full_axes_min_mm.map(v => v.toFixed(3)).join(' / ') }} 至 {{ resultInfo.section_summary.full_axes_max_mm.map(v => v.toFixed(3)).join(' / ') }} mm。</p>
       <p v-if="resultInfo.quality">曲面自检：侧面接缝最大 {{ resultInfo.quality.max_lateral_seam_deg.toFixed(2) }}°、最小面面积 {{ resultInfo.quality.min_face_area_mm2.toFixed(2) }} mm²（{{ resultInfo.quality.status === 'ok' ? '通过' : '有提示' }}）。</p>
@@ -613,8 +613,8 @@ watch(
       config.bending_reference_mode = 'centerline'
       config.bending_profile_side = 'auto'
       config.exclude_large_end_straight = true
-      config.trim_non_monotonic_bend = true
-      config.smooth_large_end_isocline = false
+      config.trim_non_monotonic_bend = false
+      config.smooth_large_end_isocline = true
       config.bend_percent = 100
       config.num_sections = 152
       config.flattening_executed = false
@@ -639,10 +639,10 @@ watch(
       if (!config.bending_reference_mode) config.bending_reference_mode = 'centerline'
       if (!config.bending_profile_side) config.bending_profile_side = 'auto'
       if (config.smooth_large_end_isocline === undefined || config.smooth_large_end_isocline === null) {
-        config.smooth_large_end_isocline = false
+        config.smooth_large_end_isocline = true
       }
       if (config.trim_non_monotonic_bend === undefined || config.trim_non_monotonic_bend === null) {
-        config.trim_non_monotonic_bend = config.bending_reference_mode !== 'profile'
+        config.trim_non_monotonic_bend = config.smooth_large_end_isocline ? false : (config.bending_reference_mode !== 'profile')
       }
     }
     if (props.operation === 'flattening' || props.operation === 'bending') {

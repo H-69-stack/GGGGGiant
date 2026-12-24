@@ -88,7 +88,10 @@
             <el-form-item label="自动截断后段反弯">
               <el-switch v-model="config.trim_non_monotonic_bend" />
               <span class="form-hint">
-                <template v-if="config.bending_reference_mode === 'profile'">
+                <template v-if="config.smooth_large_end_isocline">
+                  已开启「四线保凸/保凹光滑约束」，默认关闭截断以保留完整有效管长（通过全长保凸/保凹 C² 拟合拉顺）；如需物理截去后段反弯再光滑，可手动打开。
+                </template>
+                <template v-else-if="config.bending_reference_mode === 'profile'">
                   链路二检测基准型线 P_ref(s) 是否单向弯曲，默认关闭截断（仅报警提示），可手动开启自动截去后段反弯/扩口折返。
                 </template>
                 <template v-else>
@@ -97,10 +100,13 @@
               </span>
             </el-form-item>
 
-            <el-form-item label="大端等斜度平滑修正">
-              <el-switch v-model="config.smooth_large_end_isocline" />
+            <el-form-item label="四线保凸/保凹光滑约束">
+              <el-switch
+                v-model="config.smooth_large_end_isocline"
+                @change="val => onFourCurveSmoothChange(config, val)"
+              />
               <span class="form-hint">
-                开启后自动检测大端 Y 向等斜度曲线及中心线的方向回折拐点，通过 C² 缓衰减延顺微调尾部周长（允许略扩或略缩），使等斜度曲线全程光滑单调（凸/凹函数，消除大端拐勾）；触发修正时导出文件名附加「_等斜度修正」。
+                默认开启：联合约束上型线、下型线、中心线及 Y 向 0° 等斜度曲线全程光滑连续且二阶导数各自恒正或恒负（消除拐点与大端下钩）；链路一自动同源继承扩口外径母线沿拟合中心线压弯，导出保持标准文件名。关闭后可对比原始未修正几何。
               </span>
             </el-form-item>
 
@@ -221,11 +227,21 @@ const bendMarks = {
 }
 
 function onReferenceModeChange(config, val) {
-  if (val === 'profile') {
+  if (config.smooth_large_end_isocline) {
     config.trim_non_monotonic_bend = false
-    if (!config.bending_profile_side) config.bending_profile_side = 'auto'
+  } else if (val === 'profile') {
+    config.trim_non_monotonic_bend = false
   } else {
     config.trim_non_monotonic_bend = true
+  }
+  if (val === 'profile' && !config.bending_profile_side) {
+    config.bending_profile_side = 'auto'
+  }
+}
+
+function onFourCurveSmoothChange(config, val) {
+  if (val) {
+    config.trim_non_monotonic_bend = false
   }
 }
 

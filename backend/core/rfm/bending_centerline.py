@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import numpy as np
-from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.interpolate import BSpline, CubicSpline, PchipInterpolator
+from scipy.optimize import lsq_linear, minimize
 from scipy.signal import savgol_filter
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,12 @@ def clean_section_centerline(
         pts_can = _smooth_points_savgol(pts_can)
         # 确保平滑后仍维持原点与初始切向大致沿 +X
         pts_can[0] = 0.0
+    # 剔除首尾沿 +X 发生局部倒退折叠（dx <= 0）的端部外推伪点
+    while len(pts_can) >= 4 and float(pts_can[1, 0] - pts_can[0, 0]) <= 0.0:
+        pts_can = np.delete(pts_can, 1, axis=0)
+    while len(pts_can) >= 4 and float(pts_can[-1, 0] - pts_can[-2, 0]) <= 0.0:
+        pts_can = np.delete(pts_can, -1, axis=0)
+    pts_can -= pts_can[0].copy()
     arc_small = _arc_length(pts_can)
     clean_info = {
         'raw_count': int(raw_count),
@@ -258,7 +265,7 @@ def trim_centerline_large_end(points_small_to_large: np.ndarray, ls_mm: float) -
     else:
         end_pt = np.asarray([np.interp(target_len, arc, pts[:, k]) for k in range(3)], dtype=float)
     out = np.vstack([keep, end_pt[None, :]])
-    return _dedupe_consecutive_points(out)
+    return _regularize_sparse_centerline(_dedupe_consecutive_points(out))
 
 
 def check_and_trim_monotonic_bend(
@@ -974,3 +981,409 @@ def smooth_large_end_isocline_perimeter(
         'warning': warning,
     }
     return p_new, info
+
+
+def _build_quad_bspline_matrices(s_grid: np.ndarray, n_basis: int = 15) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """在 s_grid ∈ [0, L] 上构造均匀节点二次 B 样条基矩阵 B 及一/二阶原函数矩阵 I1、I2。"""
+    s_arr = np.asarray(s_grid, dtype=float)
+    total_len = float(s_arr[-1])
+    k = 2
+    n_int = n_basis - k - 1
+    internal = np.linspace(0.0, total_len, n_int + 2)[1:-1]
+    knots = np.r_[np.zeros(k + 1), internal, np.full(k + 1, total_len)]
+    m_pts = len(s_arr)
+    mat_b = np.zeros((m_pts, n_basis), dtype=float)
+    mat_i1 = np.zeros((m_pts, n_basis), dtype=float)
+    mat_i2 = np.zeros((m_pts, n_basis), dtype=float)
+    for j in range(n_basis):
+        coeff = np.zeros(n_basis, dtype=float)
+        coeff[j] = 1.0
+        sp = BSpline(knots, coeff, k)
+        sp_i1 = sp.antiderivative(1)
+        sp_i2 = sp.antiderivative(2)
+        mat_b[:, j] = sp(s_arr)
+        mat_i1[:, j] = sp_i1(s_arr) - sp_i1(0.0)
+        mat_i2[:, j] = sp_i2(s_arr) - sp_i2(0.0) - sp_i1(0.0) * s_arr
+    return mat_b, mat_i1, mat_i2
+
+
+def _four_curve_angles_xoy(
+    s_grid: np.ndarray,
+    theta_sp: np.ndarray,
+    kappa_sp: np.ndarray,
+    r: np.ndarray,
+    dr: np.ndarray,
+    *,
+    mode: str = 'centerline',
+    side: str = 'lower',
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """解析计算 xOy 平面内四条特征线（center, upper, lower, y_isocline）的解缠切向角（弧度）。"""
+    tan_t = np.tan(np.clip(theta_sp, -1.42, 1.42))
+    if mode == 'centerline':
+        th_c = theta_sp
+        th_up = theta_sp + np.arctan2(dr, np.maximum(1.0 - kappa_sp * r, 1e-4))
+        th_lo = theta_sp - np.arctan2(dr, np.maximum(1.0 + kappa_sp * r, 1e-4))
+        c = np.clip(dr * tan_t, -0.98, 0.98)
+        for _ in range(5):
+            f = (1.0 - kappa_sp * r * c) * c - dr * tan_t
+            df = 1.0 - 2.0 * kappa_sp * r * c
+            c = np.clip(c - f / np.where(np.abs(df) > 1e-6, df, 1.0), -0.98, 0.98)
+        h = r * c
+        dh = np.gradient(h, s_grid)
+        th_iso = theta_sp + np.arctan2(dh, np.maximum(1.0 - kappa_sp * h, 1e-4))
+    else:
+        sigma = 1.0 if side == 'lower' else -1.0
+        th_ref = theta_sp
+        th_c = theta_sp + np.arctan2(sigma * dr, np.maximum(1.0 - sigma * kappa_sp * r, 1e-4))
+        th_opp = theta_sp + np.arctan2(2.0 * sigma * dr, np.maximum(1.0 - 2.0 * sigma * kappa_sp * r, 1e-4))
+        th_lo, th_up = (th_ref, th_opp) if side == 'lower' else (th_opp, th_ref)
+        c = np.clip(dr * tan_t / np.maximum(1.0 - sigma * dr * tan_t, 0.2), -0.98, 0.98)
+        for _ in range(5):
+            f = (1.0 - kappa_sp * r * (sigma + c)) * c - dr * (1.0 + sigma * c) * tan_t
+            df = (1.0 - kappa_sp * r * (sigma + 2.0 * c)) - sigma * dr * tan_t
+            c = np.clip(c - f / np.where(np.abs(df) > 1e-6, df, 1.0), -0.98, 0.98)
+        h = r * (sigma + c)
+        dh = np.gradient(h, s_grid)
+        th_iso = theta_sp + np.arctan2(dh, np.maximum(1.0 - kappa_sp * h, 1e-4))
+    return th_c, th_up, th_lo, th_iso
+
+
+def _dominant_curve_sign(theta_arr: np.ndarray) -> float:
+    """判定单条特征曲线切向角的主导单调符号（+1 凸递增 / -1 凹递减 / 0 平直）。"""
+    delta = float(theta_arr[-1] - theta_arr[0])
+    mx = float(np.max(theta_arr) - theta_arr[0])
+    mn = float(theta_arr[0] - np.min(theta_arr))
+    if max(mx, mn) < np.radians(0.04):
+        return 0.0
+    if abs(delta) > np.radians(0.2):
+        return 1.0 if delta > 0.0 else -1.0
+    return 1.0 if mx >= mn else -1.0
+
+
+def _curve_reversals_deg(signs: list[float], curves: tuple[np.ndarray, ...]) -> list[float]:
+    revs: list[float] = []
+    for sg, arr in zip(signs, curves):
+        if sg == 0.0:
+            revs.append(0.0)
+        else:
+            s_deg = np.degrees(sg * (arr - arr[0]))
+            revs.append(float(np.max(np.maximum.accumulate(s_deg) - s_deg)))
+    return revs
+
+
+def _integrate_spine_xy(s_grid: np.ndarray, theta_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ds = np.diff(s_grid)
+    cos_t = np.cos(theta_arr)
+    sin_t = np.sin(theta_arr)
+    cx = np.r_[0.0, np.cumsum(0.5 * (cos_t[:-1] + cos_t[1:]) * ds)]
+    cy = np.r_[0.0, np.cumsum(0.5 * (sin_t[:-1] + sin_t[1:]) * ds)]
+    return cx, cy
+
+
+def regularize_bending_four_curves(
+    grid: np.ndarray,
+    raw_spine_pts: np.ndarray,
+    perimeters: np.ndarray,
+    *,
+    mode: str = 'centerline',
+    side: str = 'lower',
+    bend_percent: float = 100.0,
+    perimeter_offset_mm: float = 0.0,
+    rev_tol_deg: float = 0.03,
+    warn_xy_dev_mm: float = 2.5,
+    warn_delta_p_mm: float = 10.0,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """压弯四线（中心线、上型线、下型线、Y 向 0° 等斜度曲线）C² 保凸/保凹联合光滑求解器。
+
+    - 若原始几何四线回折角已 <= ``rev_tol_deg`` 且曲率平滑，直接零侵入返回缩放脊线与原周长；
+    - 否则用均匀节点二次 B 样条联合拟合非负/非正曲率脊线与保凸外径母线 R(s)，
+      并通过四线单调铰链惩罚精修，使每条曲线各自全程二阶导数恒号（零拐点、无大端下钩）。
+    """
+    from core.rfm.processors import scale_centerline_curvature
+
+    g = np.asarray(grid, dtype=float)
+    p_in = np.asarray(perimeters, dtype=float)
+    total_len = float(g[-1] - g[0]) if len(g) >= 2 else 0.0
+    bp = float(bend_percent)
+    bend_scale = bp / 100.0
+    offset = float(perimeter_offset_mm or 0.0)
+    r_out_raw = (p_in + offset) / (2.0 * np.pi)
+
+    pts_clean = (
+        _regularize_sparse_centerline(np.asarray(raw_spine_pts, dtype=float))
+        if mode == 'centerline'
+        else _dedupe_consecutive_points(np.asarray(raw_spine_pts, dtype=float))
+    )
+    if len(g) < 6 or total_len < 10.0 or len(pts_clean) < 2:
+        arc_raw = _arc_length(pts_clean)
+        s_map = (g / max(total_len, 1e-9)) * float(arc_raw[-1]) if total_len > 1e-9 else g
+        sp_fb = np.column_stack([np.interp(s_map, arc_raw, pts_clean[:, k]) for k in range(3)])
+        sp_fb = scale_centerline_curvature(sp_fb, bp, zero_axis='x')
+        sp_fb[:, 2] = 0.0
+        return sp_fb, p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': 0.0,
+            'after_max_drop_deg': 0.0,
+            'before_reversals_deg': {'center': 0.0, 'upper': 0.0, 'lower': 0.0, 'y_isocline': 0.0},
+            'after_reversals_deg': {'center': 0.0, 'upper': 0.0, 'lower': 0.0, 'y_isocline': 0.0},
+            'max_spine_xy_dev_mm': 0.0,
+            'max_delta_r_mm': 0.0,
+            'end_delta_r_mm': 0.0,
+            'max_delta_p_mm': 0.0,
+            'end_delta_p_mm': 0.0,
+            'warning': '',
+            'reason': '站位数或管长不足，跳过联合保凸光滑',
+        }
+
+    s_out = g - float(g[0])
+    m_opt = max(141, min(301, int(round(total_len / 2.2)) + 1))
+    s_grid = np.linspace(0.0, total_len, m_opt)
+    ds = np.diff(s_grid)
+    r_target = np.interp(s_grid, s_out, r_out_raw)
+
+    arc_raw = _arc_length(pts_clean)
+    s_map_grid = (s_grid / max(total_len, 1e-9)) * float(arc_raw[-1])
+    if len(pts_clean) >= 4:
+        pts_interp = np.asarray(PchipInterpolator(arc_raw, pts_clean[:, :2], axis=0)(s_map_grid), dtype=float)
+    else:
+        pts_interp = np.column_stack([np.interp(s_map_grid, arc_raw, pts_clean[:, k]) for k in range(2)])
+    pts_interp -= pts_interp[0].copy()
+
+    # Step 0: 在 1.0 mm 细网格上做零侵入直通检测
+    n_chk = max(101, min(1001, int(round(total_len)) + 1))
+    s_chk = np.linspace(0.0, total_len, n_chk)
+    r_chk = np.interp(s_chk, s_out, r_out_raw)
+    dx_r = np.gradient(pts_interp[:, 0], s_grid)
+    dy_r = np.gradient(pts_interp[:, 1], s_grid)
+    th_raw = np.unwrap(np.arctan2(dy_r, dx_r))
+    th_raw -= float(th_raw[0])
+
+    th_chk = bend_scale * np.interp(s_chk, s_grid, th_raw)
+    kap_chk = np.gradient(th_chk, s_chk)
+    dr_chk = np.gradient(r_chk, s_chk)
+    c_chk = _four_curve_angles_xoy(s_chk, th_chk, kap_chk, r_chk, dr_chk, mode=mode, side=side)
+    signs_chk = [_dominant_curve_sign(a) for a in c_chk]
+    revs_before = _curve_reversals_deg(signs_chk, c_chk)
+    before_max_drop = float(max(revs_before))
+    curve_names = ('center', 'upper', 'lower', 'y_isocline')
+    before_map = {k: round(float(v), 3) for k, v in zip(curve_names, revs_before)}
+
+    if before_max_drop <= float(rev_tol_deg) and float(np.max(np.abs(np.diff(kap_chk)))) < 5e-4:
+        s_map_out = (s_out / max(total_len, 1e-9)) * float(arc_raw[-1])
+        sp_out = np.column_stack([np.interp(s_map_out, arc_raw, pts_clean[:, k]) for k in range(3)])
+        sp_out = scale_centerline_curvature(sp_out, bp, zero_axis='x')
+        sp_out[:, 2] = 0.0
+        return sp_out, p_in.copy(), {
+            'applied': False,
+            'before_max_drop_deg': round(before_max_drop, 2),
+            'after_max_drop_deg': round(before_max_drop, 2),
+            'before_reversals_deg': before_map,
+            'after_reversals_deg': dict(before_map),
+            'max_spine_xy_dev_mm': 0.0,
+            'max_delta_r_mm': 0.0,
+            'end_delta_r_mm': 0.0,
+            'max_delta_p_mm': 0.0,
+            'end_delta_p_mm': 0.0,
+            'warning': '',
+            'reason': '四条特征曲线已光滑单调，无需修正',
+        }
+
+    # Step 1: 脊线非负/非正曲率二次 B 样条拟合（免疫尾部 6% 端盖探针突跳）
+    nb = 15
+    mat_b, mat_i1, mat_i2 = _build_quad_bspline_matrices(s_grid, n_basis=nb)
+    d_nb = np.eye(nb - 1, nb, k=1) - np.eye(nb - 1, nb, k=0)
+
+    end_94 = max(5, int(0.94 * m_opt))
+    max_th_int = max(
+        0.05,
+        1.25 * float(np.max(np.abs(th_raw[:end_94]))),
+        float(np.abs(th_raw[-1])) + np.radians(4.0),
+    )
+    ub_w = min(0.025, 5.0 * max_th_int / max(total_len, 10.0))
+
+    y_span = float(np.max(np.abs(pts_interp[:, 1])))
+    th_span = float(np.max(np.abs(th_raw)))
+    if y_span < 0.12 and np.degrees(th_span) < 0.4:
+        s_th = 0.0
+        w_opt = np.zeros(nb, dtype=float)
+    else:
+        wt_th = np.where(s_grid <= 0.94 * total_len, 1.0, 0.1)
+        sq_wt_th = np.sqrt(wt_th)
+        best_s = None
+        for cand_s in (1.0, -1.0):
+            a_init = np.vstack([
+                mat_i2 / max(total_len, 1.0),
+                sq_wt_th[:, None] * mat_i1,
+                8.0 * d_nb,
+            ])
+            b_init = np.r_[
+                cand_s * pts_interp[:, 1] / max(total_len, 1.0),
+                sq_wt_th * cand_s * th_raw,
+                np.zeros(nb - 1, dtype=float),
+            ]
+            w_c = lsq_linear(a_init, b_init, bounds=(0.0, ub_w)).x
+            for _ in range(4):
+                th_c = cand_s * (mat_i1 @ w_c)
+                cos_t, sin_t = np.cos(th_c), np.sin(th_c)
+                cx = np.r_[0.0, np.cumsum(0.5 * (cos_t[:-1] + cos_t[1:]) * ds)]
+                cy = np.r_[0.0, np.cumsum(0.5 * (sin_t[:-1] + sin_t[1:]) * ds)]
+                j_x = np.zeros((m_opt, nb), dtype=float)
+                j_y = np.zeros((m_opt, nb), dtype=float)
+                fx = -cand_s * sin_t[:, None] * mat_i1
+                fy = cand_s * cos_t[:, None] * mat_i1
+                j_x[1:] = np.cumsum(0.5 * (fx[:-1] + fx[1:]) * ds[:, None], axis=0)
+                j_y[1:] = np.cumsum(0.5 * (fy[:-1] + fy[1:]) * ds[:, None], axis=0)
+                a_gn = np.vstack([
+                    0.5 * j_x,
+                    0.5 * j_y,
+                    0.6 * sq_wt_th[:, None] * cand_s * mat_i1,
+                    8.0 * d_nb,
+                ])
+                rhs_x = pts_interp[:, 0] - cx + j_x @ w_c
+                rhs_y = pts_interp[:, 1] - cy + j_y @ w_c
+                b_gn = np.r_[
+                    0.5 * rhs_x,
+                    0.5 * rhs_y,
+                    0.6 * sq_wt_th * th_raw,
+                    np.zeros(nb - 1, dtype=float),
+                ]
+                w_c = lsq_linear(a_gn, b_gn, bounds=(0.0, ub_w)).x
+            th_c = cand_s * (mat_i1 @ w_c)
+            cx, cy = _integrate_spine_xy(s_grid, th_c)
+            mse = float(np.mean((cx - pts_interp[:, 0]) ** 2 + (cy - pts_interp[:, 1]) ** 2))
+            if best_s is None or mse < best_s[0]:
+                best_s = (mse, cand_s, w_c)
+        _, s_th, w_opt = best_s
+
+    # Step 2: 外径母线 C² 保凸/保凹拟合（允许扩口递增或收敛递减，保证 R'' 恒号）
+    is_increasing = float(r_target[-1]) >= float(r_target[0]) - 1e-4
+    r_sign = 1.0 if is_increasing else -1.0
+    mat_r = np.column_stack([np.ones(m_opt, dtype=float), s_grid, mat_i2])
+    reg_r = np.zeros((nb, 2 + nb), dtype=float)
+    reg_r[0, 0] = 20.0
+    reg_r[1:, 2:] = 60.0 * d_nb
+    a_r = np.vstack([mat_r, reg_r])
+    b_r = np.r_[r_sign * (r_target - r_target[0]), np.zeros(nb, dtype=float)]
+    lb_r = np.r_[-0.25, 0.0, np.zeros(nb, dtype=float)]
+    ub_r = np.r_[0.25, 0.5, np.full(nb, 0.04, dtype=float)]
+    rp_opt = lsq_linear(a_r, b_r, bounds=(lb_r, ub_r)).x
+
+    def _eval_r(rp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        r_val = r_target[0] + r_sign * (rp[0] + rp[1] * s_grid + (mat_i2 @ rp[2:]))
+        dr_val = r_sign * (rp[1] + (mat_i1 @ rp[2:]))
+        return r_val, dr_val
+
+    th_sp = bend_scale * s_th * (mat_i1 @ w_opt)
+    kap_sp = bend_scale * s_th * (mat_b @ w_opt)
+    r_init, dr_init = _eval_r(rp_opt)
+    c_init = _four_curve_angles_xoy(s_grid, th_sp, kap_sp, r_init, dr_init, mode=mode, side=side)
+    signs = [_dominant_curve_sign(a) for a in c_init]
+    revs_init = _curve_reversals_deg(signs, c_init)
+
+    # Step 3: 若初始保凸拟合仍有四线回折，则联合 L-BFGS-B 精修至四线零拐点
+    w_fin, rp_fin = w_opt, rp_opt
+    if max(revs_init) > 0.015 and s_th != 0.0:
+        x0 = np.r_[w_opt, rp_opt]
+        bnds = [(0.0, ub_w)] * nb + list(zip(lb_r, ub_r))
+        wt_th = np.where(s_grid <= 0.94 * total_len, 1.0, 0.1)
+        th_100_anchor = float(s_th * (mat_i1[-1] @ w_opt))
+
+        def _loss_joint(x: np.ndarray) -> float:
+            w = x[:nb]
+            rp = x[nb:]
+            th_b = s_th * (mat_i1 @ w)
+            th_s = bend_scale * th_b
+            kap_s = bend_scale * s_th * (mat_b @ w)
+            r_val, dr_val = _eval_r(rp)
+            cx, cy = _integrate_spine_xy(s_grid, th_b)
+            fit_xy = (
+                45.0 * float(np.mean((cx - pts_interp[:, 0]) ** 2 + (cy - pts_interp[:, 1]) ** 2))
+                + 6.0 * float(np.mean(wt_th * (th_b - th_raw) ** 2))
+                + 40.0 * (float(th_b[-1]) - th_100_anchor) ** 2
+            )
+            fit_r = 25.0 * float(np.mean((r_val - r_target) ** 2)) + 80.0 * float(rp[0] ** 2)
+            reg = 800.0 * float(np.mean(np.diff(w) ** 2)) + 4000.0 * float(np.mean(np.diff(rp[2:]) ** 2))
+            four_ang = _four_curve_angles_xoy(s_grid, th_s, kap_s, r_val, dr_val, mode=mode, side=side)
+            pen = 0.0
+            for sg, arr in zip(signs, four_ang):
+                if sg != 0.0:
+                    viol = np.minimum(0.0, sg * np.diff(arr))
+                    pen += 1e8 * float(np.sum(viol ** 2))
+            if mode == 'profile':
+                sigma = 1.0 if side == 'lower' else -1.0
+                wall_margin = 1.0 - 2.0 * sigma * kap_s * r_val
+                pen += 1e6 * float(np.sum(np.minimum(0.0, wall_margin - 0.15) ** 2))
+            return fit_xy + fit_r + reg + pen
+
+        res_j = minimize(_loss_joint, x0, method='L-BFGS-B', bounds=bnds, options={'maxiter': 180, 'ftol': 1e-11})
+        w_fin = res_j.x[:nb]
+        rp_fin = res_j.x[nb:]
+
+    # Step 4: 在调用方站位网格 s_out 上连续样条精确重构输出
+    mat_b_out, mat_i1_out, mat_i2_out = _build_quad_bspline_matrices(s_out, n_basis=nb)
+    th_out = bend_scale * s_th * (mat_i1_out @ w_fin)
+    kap_out = bend_scale * s_th * (mat_b_out @ w_fin)
+    r_new = r_out_raw[0] + r_sign * (rp_fin[0] + rp_fin[1] * s_out + (mat_i2_out @ rp_fin[2:]))
+    dr_new = r_sign * (rp_fin[1] + (mat_i1_out @ rp_fin[2:]))
+    cx_out, cy_out = _integrate_spine_xy(s_out, th_out)
+    pts_out = np.column_stack([cx_out, cy_out, np.zeros_like(s_out)])
+    pts_out[0] = 0.0
+
+    r_floor = max(0.5, 0.3 * float(np.min(r_out_raw)))
+    r_new = np.maximum(r_new, r_floor)
+    p_new = np.maximum(2.0 * np.pi * r_new - offset, np.maximum(1.0, 0.3 * float(np.min(p_in))))
+
+    c_fin = _four_curve_angles_xoy(s_out, th_out, kap_out, r_new, dr_new, mode=mode, side=side)
+    revs_after = _curve_reversals_deg(signs, c_fin)
+    after_max_drop = float(max(revs_after))
+    after_map = {k: round(float(v), 3) for k, v in zip(curve_names, revs_after)}
+
+    # Step 5: 偏差统计与预警
+    th_100 = s_th * (mat_i1 @ w_fin)
+    cx100, cy100 = _integrate_spine_xy(s_grid, th_100)
+    max_xy_dev = float(np.max(np.hypot(cx100[:end_94] - pts_interp[:end_94, 0], cy100[:end_94] - pts_interp[:end_94, 1])))
+    delta_r = r_new - r_out_raw
+    max_dr_idx = int(np.argmax(np.abs(delta_r)))
+    max_delta_r = float(delta_r[max_dr_idx])
+    end_delta_r = float(delta_r[-1])
+    max_delta_p = float(2.0 * np.pi * max_delta_r)
+    end_delta_p = float(2.0 * np.pi * end_delta_r)
+    direction_label = '扩大' if end_delta_p >= 0.0 else '缩小'
+
+    if s_th > 0.0:
+        convexity, convexity_label = 'convex', '全长保凸（四线二阶导数各自恒号）'
+    elif s_th < 0.0:
+        convexity, convexity_label = 'concave', '全长保凹（四线二阶导数各自恒号）'
+    else:
+        convexity, convexity_label = 'straight', '平直基准 + 保凸外径（四线零拐点）'
+
+    warn_parts = []
+    if max_xy_dev > float(warn_xy_dev_mm):
+        warn_parts.append(f'主体脊线保凸拟合最大横向偏差 {max_xy_dev:.2f} mm 超过提示阈值 {float(warn_xy_dev_mm):.1f} mm（源管件可能存在宏观 S 弯或轻微反弯波动）')
+    if abs(max_delta_p) > float(warn_delta_p_mm):
+        warn_parts.append(f'最大周长微调量 {max_delta_p:+.2f} mm 超过提示阈值 ±{float(warn_delta_p_mm):.1f} mm')
+    warning = f'四线保凸/保凹拟合预警：{"；".join(warn_parts)}。' if warn_parts else ''
+
+    info = {
+        'applied': True,
+        'method': 'joint_four_curve_c2_bspline',
+        'convexity': convexity,
+        'convexity_label': convexity_label,
+        'fix_start_mm': 0.0,
+        'fix_end_mm': round(total_len, 3),
+        'fix_span_mm': round(total_len, 3),
+        'fix_ratio_pct': 100.0,
+        'max_spine_xy_dev_mm': round(max_xy_dev, 3),
+        'max_delta_r_mm': round(max_delta_r, 3),
+        'end_delta_r_mm': round(end_delta_r, 3),
+        'max_delta_p_mm': round(max_delta_p, 3),
+        'end_delta_p_mm': round(end_delta_p, 3),
+        'direction_label': direction_label,
+        'before_max_drop_deg': round(before_max_drop, 2),
+        'after_max_drop_deg': round(after_max_drop, 2),
+        'before_reversals_deg': before_map,
+        'after_reversals_deg': after_map,
+        'curve_signs': {k: int(v) for k, v in zip(curve_names, signs)},
+        'warning': warning,
+    }
+    return pts_out, p_new, info

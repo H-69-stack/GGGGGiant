@@ -378,7 +378,8 @@ def test_real_2052_2_and_h0a2z3_profile_link2():
     assert p_ext.profile_bend_info['straight_op'] == 'extended_large_straight'
     assert abs(p_ext.profile_bend_info['straight_extended_mm'] - 14.875) < 0.05
 
-    # upper 型线：不截断被曲率自交保护阻断；开启自动截断后生成有效 3 面实体
+    # upper 型线：关闭四线保凸平滑且不截断时被曲率自交保护阻断；
+    # 开启四线保凸平滑后能拉顺并产出有效 3 面实体；开启自动截断后同样有效
     p_up_block = BendingProcessor()
     p_up_block.set_sections(secs)
     p_up_block.set_session_data([s['position'] for s in secs], rows)
@@ -390,8 +391,25 @@ def test_real_2052_2_and_h0a2z3_profile_link2():
     p_up_block.bending_reference_mode = 'profile'
     p_up_block.bending_profile_side = 'upper'
     p_up_block.trim_non_monotonic_bend = False
+    p_up_block.smooth_large_end_isocline = False
     with pytest.raises(ValueError, match='内弯自交阻断'):
         p_up_block.generate_model()
+
+    p_up_smooth = BendingProcessor()
+    p_up_smooth.set_sections(secs)
+    p_up_smooth.set_session_data([s['position'] for s in secs], rows)
+    p_up_smooth.profile_lines = res['profile_lines']
+    p_up_smooth.end_straight_segments = res.get('end_straight_segments')
+    p_up_smooth.canonical_align = True
+    p_up_smooth.smooth_perimeter = False
+    p_up_smooth.exclude_large_end_straight = True
+    p_up_smooth.bending_reference_mode = 'profile'
+    p_up_smooth.bending_profile_side = 'upper'
+    p_up_smooth.trim_non_monotonic_bend = False
+    p_up_smooth.smooth_large_end_isocline = True
+    p_up_smooth.generate_model()
+    assert BRepCheck_Analyzer(p_up_smooth.shape).IsValid()
+    assert _count_faces(p_up_smooth.shape) == 3
 
     p_up_trim = BendingProcessor()
     p_up_trim.set_sections(secs)
@@ -503,10 +521,74 @@ def test_isocline_fix_download_name():
         'bending_resolved_profile_side': 'lower',
         'bending_isocline_fixed': False,
     }
-    assert _download_name(s_l1) == '24TK_2052-2_压弯_压弯模型_等斜度修正.step'
-    assert _download_name(s_l2) == '24TK_2052-2_压弯_压弯模型_型线基准_下_等斜度修正.step'
-    assert _download_name(s_l2_80) == '24TK_2052-2_压弯_压弯模型_型线基准_下_等斜度修正_弯度80%.step'
+    assert _download_name(s_l1) == '24TK_2052-2_压弯_压弯模型.step'
+    assert _download_name(s_l2) == '24TK_2052-2_压弯_压弯模型_型线基准_下.step'
+    assert _download_name(s_l2_80) == '24TK_2052-2_压弯_压弯模型_型线基准_下_弯度80%.step'
     assert _download_name(s_off) == '24TK_2052-2_压弯_压弯模型_型线基准_下.step'
+
+
+def _measure_occ_four_curves_reversals(shape, u_samples=241, v_samples=121):
+    """用 OpenCASCADE GeomLProp_SLProps 在真实 3 面 B-spline 曲面上直接测量四条特征线各自回折角。"""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepTools import BRepTools
+    from OCP.GeomLProp import GeomLProp_SLProps
+    from OCP.TopoDS import TopoDS
+
+    side_face = None
+    ex = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        face = TopoDS.Face_s(ex.Current())
+        if 'BSpline' in BRep_Tool.Surface_s(face).DynamicType().Name():
+            side_face = face
+            break
+        ex.Next()
+    assert side_face is not None, '未找到 B-spline 侧壁面'
+    surf = BRep_Tool.Surface_s(side_face)
+    u0, u1, v0b, v1b = BRepTools.UVBounds_s(side_face)
+    props = GeomLProp_SLProps(surf, 1, 1e-7)
+    us = np.linspace(u0, u1, u_samples)
+    vs = np.linspace(v0b, v1b, v_samples)
+    iso_y, upper_z0, lower_z0, centers = [], [], [], []
+    for v in vs:
+        ny_vals, pts = [], []
+        for u in us:
+            props.SetParameters(float(u), float(v))
+            n = props.Normal()
+            p = props.Value()
+            ny_vals.append(n.Y())
+            pts.append([p.X(), p.Y(), p.Z()])
+        pts = np.asarray(pts, float)
+        ny_vals = np.asarray(ny_vals, float)
+        centers.append(pts[:-1].mean(axis=0))
+        z_cross = []
+        for k in range(len(us) - 1):
+            if pts[k, 2] * pts[k + 1, 2] <= 0 and pts[k, 2] != pts[k + 1, 2]:
+                t = -pts[k, 2] / (pts[k + 1, 2] - pts[k, 2])
+                z_cross.append((1.0 - t) * pts[k] + t * pts[k + 1])
+        if len(z_cross) >= 2:
+            z_cross.sort(key=lambda q: q[1])
+            lower_z0.append(z_cross[0])
+            upper_z0.append(z_cross[-1])
+        for k in range(len(us) - 1):
+            if ny_vals[k] * ny_vals[k + 1] <= 0 and ny_vals[k] != ny_vals[k + 1]:
+                t = -ny_vals[k] / (ny_vals[k + 1] - ny_vals[k])
+                pt = (1.0 - t) * pts[k] + t * pts[k + 1]
+                if pt[2] > 0:
+                    iso_y.append(pt)
+                    break
+
+    revs = {}
+    for nm, arr in (('center', centers), ('upper', upper_z0), ('lower', lower_z0), ('y_isocline', iso_y)):
+        arr = np.asarray(arr, float)
+        ang = np.degrees(np.unwrap(np.arctan2(np.diff(arr[:, 1]), np.diff(arr[:, 0]))))
+        if max(float(np.max(ang) - ang[0]), float(ang[0] - np.min(ang))) < 0.05:
+            revs[nm] = 0.0
+        else:
+            delta = float(ang[-1] - ang[0])
+            dom = 1.0 if (delta > 0 if abs(delta) > 0.2 else (np.max(ang) + np.min(ang) - 2.0 * ang[0] >= 0)) else -1.0
+            sa = dom * (ang - ang[0])
+            revs[nm] = float(np.max(np.maximum.accumulate(sa) - sa))
+    return revs
 
 
 def test_isocline_fix_synthetic_smooth_shrink_and_warning():
@@ -589,14 +671,13 @@ def test_real_tubes_isocline_fix_occ_verified():
     assert _count_faces(p2_fix.shape) == 3
     assert inspect_solid(p2_fix.shape)['status'] == 'ok'
     rep2 = p2_fix.isocline_fix_report
+    rep2 = p2_fix.isocline_fix_report
     assert rep2['applied'] is True
-    assert abs(rep2['max_delta_r_mm']) < 0.3
-    assert abs(rep2['max_delta_p_mm']) < 2.0
-    assert rep2['warning'] == ''
-    _s, _mx, _e, drop_fix_l2 = _measure_occ_y_isocline_drop(p2_fix.shape)
-    assert drop_fix_l2 < 1.5, f'Link2 OCC Y-iso drop after fix={drop_fix_l2:.2f} deg'
+    assert rep2['after_max_drop_deg'] < 0.3
+    revs_l2 = _measure_occ_four_curves_reversals(p2_fix.shape)
+    assert max(revs_l2.values()) < 0.3, f'Link2 OCC 4-curve revs={revs_l2}'
 
-    # 2) 24TK_2052-2 链路一开启修正
+    # 2) 24TK_2052-2 链路一开启修正（含扩口外径自动同源继承）
     if os.path.isfile(STP_2052_2):
         from core.rfm.bending_centerline import extract_step_true_centerline
         p1_fix = BendingProcessor()
@@ -608,15 +689,41 @@ def test_real_tubes_isocline_fix_occ_verified():
         p1_fix.smooth_perimeter = False
         p1_fix.exclude_large_end_straight = True
         p1_fix.bending_reference_mode = 'centerline'
-        p1_fix.trim_non_monotonic_bend = True
+        p1_fix.trim_non_monotonic_bend = False
         p1_fix.smooth_large_end_isocline = True
         p1_fix.generate_model()
         assert BRepCheck_Analyzer(p1_fix.shape).IsValid()
         assert _count_faces(p1_fix.shape) == 3
         assert inspect_solid(p1_fix.shape)['status'] == 'ok'
+        assert p1_fix.belling_inheritance_info['applied'] is True
+        assert p1_fix.belling_inheritance_info['source'] == 'auto_belling_outer'
         assert p1_fix.isocline_fix_report['applied'] is True
-        _s, _mx, _e, drop_fix_l1 = _measure_occ_y_isocline_drop(p1_fix.shape)
-        assert drop_fix_l1 < 1.5, f'Link1 OCC Y-iso drop after fix={drop_fix_l1:.2f} deg'
+        revs_l1 = _measure_occ_four_curves_reversals(p1_fix.shape)
+        assert max(revs_l1.values()) < 0.3, f'Link1 OCC 4-curve revs={revs_l1}'
+
+        # 复用已保存扩口型腔母线路径验证
+        p1_reuse = BendingProcessor()
+        p1_reuse.set_sections(secs)
+        p1_reuse.set_session_data([s['position'] for s in secs], rows)
+        p1_reuse.true_centerline = extract_step_true_centerline(STP_2052_2)
+        p1_reuse.end_straight_segments = res.get('end_straight_segments')
+        p1_reuse.canonical_align = True
+        p1_reuse.smooth_perimeter = False
+        p1_reuse.exclude_large_end_straight = True
+        p1_reuse.bending_reference_mode = 'centerline'
+        p1_reuse.trim_non_monotonic_bend = False
+        p1_reuse.smooth_large_end_isocline = True
+        p1_reuse.inherited_belling_profile = {
+            'stations_mm': np.linspace(0.0, 461.91, 101).tolist(),
+            'diameters_mm': np.linspace(16.53, 31.06, 101).tolist(),
+            'exclude_large_end_straight': True,
+            'large_end_straight_mm': 14.875,
+        }
+        p1_reuse.belling_inherit_source = 'saved_belling_cavity'
+        p1_reuse.generate_model()
+        assert BRepCheck_Analyzer(p1_reuse.shape).IsValid()
+        assert _count_faces(p1_reuse.shape) == 3
+        assert p1_reuse.belling_inheritance_info['source'] == 'saved_belling_cavity'
 
     # 3) 24TK_2052-2 链路二 + 先压扁 + 开启修正
     p2_flat = BendingProcessor()
@@ -660,8 +767,8 @@ def test_real_tubes_isocline_fix_occ_verified():
     assert _count_faces(p_h0.shape) == 3
     assert inspect_solid(p_h0.shape)['status'] == 'ok'
     assert p_h0.isocline_fix_report['applied'] is True
-    _s, _mx, _e, drop_fix_h0 = _measure_occ_y_isocline_drop(p_h0.shape)
-    assert drop_fix_h0 < 0.8, f'H0A2Z3-DT OCC Y-iso drop after fix={drop_fix_h0:.2f} deg'
+    revs_h0 = _measure_occ_four_curves_reversals(p_h0.shape)
+    assert max(revs_h0.values()) < 0.3, f'H0A2Z3-DT Link2 OCC 4-curve revs={revs_h0}'
 
 
 @pytest.mark.skipif(not os.path.isfile(STP_2052_2), reason='24TK_2052-2.stp 不存在')
