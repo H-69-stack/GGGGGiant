@@ -42,7 +42,61 @@ function contentType(res) {
   return String(headers['content-type'] || headers['Content-Type'] || '')
 }
 
-/** 若响应是 JSON 错误则抛出，否则保存为 zip。 */
+function getHeaderIgnoreCase(res, target) {
+  const headers = res?.headers || {}
+  const lower = target.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) {
+      return headers[key]
+    }
+  }
+  return undefined
+}
+
+/** 解析后端通过响应头返回的双套图纸导出状态（X-DWG-*）。 */
+export function parseDwgExportMeta(res) {
+  const status = getHeaderIgnoreCase(res, 'x-dwg-status')
+  if (!status) return null
+  const engine = getHeaderIgnoreCase(res, 'x-dwg-engine') || ''
+  const version = getHeaderIgnoreCase(res, 'x-dwg-version') || ''
+  const dwgCount = Number(getHeaderIgnoreCase(res, 'x-dwg-count') || 0)
+  const dxfCount = Number(getHeaderIgnoreCase(res, 'x-dwg-total') || 0)
+  const rawWarning = getHeaderIgnoreCase(res, 'x-dwg-warning')
+  let warning = ''
+  if (rawWarning) {
+    try {
+      warning = decodeURIComponent(String(rawWarning))
+    } catch {
+      warning = String(rawWarning)
+    }
+  }
+  return {
+    status: String(status),
+    engine: String(engine),
+    version: String(version),
+    dwgCount: Number.isFinite(dwgCount) ? dwgCount : 0,
+    dxfCount: Number.isFinite(dxfCount) ? dxfCount : 0,
+    warning,
+  }
+}
+
+/** 统一展示 ZIP 双套图纸导出结果提示。 */
+export function notifyZipExportResult(ElMessage, meta) {
+  if (meta?.status === 'ok' && meta.dwgCount > 0) {
+    ElMessage.success(`导出成功（已包含 ${meta.dxfCount} 份 DXF 与 ${meta.dwgCount} 份 DWG 图纸）`)
+    return
+  }
+  if (meta?.warning) {
+    ElMessage.warning({
+      message: `DXF 已导出，但 ${meta.warning}`,
+      duration: 6000,
+    })
+    return
+  }
+  ElMessage.success('导出成功')
+}
+
+/** 若响应是 JSON 错误则抛出，否则保存为 zip 并返回 DWG 转换元信息。 */
 export async function saveZipResponse(res, filename) {
   const raw = res?.data
   const blob = raw instanceof Blob ? raw : new Blob([raw])
@@ -58,6 +112,7 @@ export async function saveZipResponse(res, filename) {
     throw new Error(msg || '导出失败')
   }
   saveBlob(blob, filename)
+  return parseDwgExportMeta(res)
 }
 
 /** axios blob 失败时取出后端 message。 */

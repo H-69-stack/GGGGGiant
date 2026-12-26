@@ -62,6 +62,7 @@ class ShrinkTubeCalculator:
         self.mold_objects = {}
         self.external_params = {'图号': '/', '件数': '/', '车种规格': '/', '设计者': '/'}
         self.db = MoldDB('normal')
+        self.last_dwg_report = None
 
         # Load parameter descriptions if available
         self.param_description = {}
@@ -290,6 +291,10 @@ class ShrinkTubeCalculator:
             graph_no = mold_params_dict.get('图号', mold_name)
             mold.modify_dxf()
             mold.save_dxf(output_dir, graph_no)
+
+        # ── 1b. Convert DXF -> DWG (soft-fallback; flat beside DXF) ──────────
+        from core.common.dwg_converter import convert_dxf_dir_to_dwg
+        self.last_dwg_report = convert_dxf_dir_to_dwg(output_dir)
 
         # ── 2. Generate Excel summary ─────────────────────────────────────────
         excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')

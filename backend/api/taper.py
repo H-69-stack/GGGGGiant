@@ -269,12 +269,15 @@ def export():
     data = request.get_json()
     session_id = data.get('session_id')
 
+    from core.common.dwg_converter import attach_dwg_export_headers
+
     # Try existing calculator session; STL analyze dict must not block fallback
     calc = _taper_sessions.get(session_id) if session_id else None
     if calc is not None and hasattr(calc, 'export_zip'):
         try:
             zip_path = calc.export_zip()
-            return send_file(zip_path, as_attachment=True, download_name=os.path.basename(zip_path))
+            resp = send_file(zip_path, as_attachment=True, download_name=os.path.basename(zip_path))
+            return attach_dwg_export_headers(resp, getattr(calc, 'last_dwg_report', None))
         except Exception as e:
             return jsonify({'success': False, 'message': str(e)}), 500
 
@@ -290,7 +293,8 @@ def export():
             data.get('line_data', None)
         )
         zip_path = calc.export_zip()
-        return send_file(zip_path, as_attachment=True, download_name=os.path.basename(zip_path))
+        resp = send_file(zip_path, as_attachment=True, download_name=os.path.basename(zip_path))
+        return attach_dwg_export_headers(resp, getattr(calc, 'last_dwg_report', None))
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 

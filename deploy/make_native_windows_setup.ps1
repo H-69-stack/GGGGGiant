@@ -10,6 +10,7 @@ param(
   [switch]$SkipVenv,
   [string]$PythonExe = "",
   [string]$FreecadDir = "",
+  [string]$OdaDir = "",
   [switch]$KeepDatabase
 )
 
@@ -307,6 +308,50 @@ if ($FreecadDir -and (Test-Path (Join-Path $FreecadDir "bin\freecadcmd.exe"))) {
   Write-Host "   FreeCAD not found (pipe route unavailable); pass -FreecadDir to include it" -ForegroundColor Yellow
 }
 
+# ODA File Converter (DXF -> DWG dual-drawing export for Normal/TP/Taper).
+# Pass -OdaDir NONE to skip bundling, or a directory containing ODAFileConverter.exe.
+$OdaBundled = $false
+if ($OdaDir -ne "NONE") {
+  if (-not $OdaDir) {
+    $odaCandidates = @("$Root\tools\oda", "D:\ODA", "C:\ODA")
+    foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+      if ($pf) {
+        $foundOda = Get-ChildItem (Join-Path $pf "ODA") -Directory -Filter "ODAFileConverter*" -ErrorAction SilentlyContinue |
+          Sort-Object Name -Descending
+        foreach ($d in $foundOda) { $odaCandidates += $d.FullName }
+      }
+    }
+    foreach ($cand in $odaCandidates) {
+      if ($cand -and (Test-Path (Join-Path $cand "ODAFileConverter.exe"))) {
+        $OdaDir = (Resolve-Path $cand).Path
+        break
+      }
+    }
+  }
+  if ($OdaDir -and (Test-Path (Join-Path $OdaDir "ODAFileConverter.exe"))) {
+    Write-Step "Copying ODA File Converter from $OdaDir..."
+    New-Item -ItemType Directory -Force -Path "$Stage\tools\oda" | Out-Null
+    $ErrorActionPreference = "Continue"
+    try {
+      robocopy "$OdaDir" "$Stage\tools\oda" /E /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+      $odaRc = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = "Stop"
+    }
+    if ($odaRc -ge 8) { Write-Error "robocopy ODA failed: exit $odaRc" }
+    if (-not (Test-Path "$Stage\tools\oda\ODAFileConverter.exe")) {
+      Write-Error "ODA copy incomplete: missing $Stage\tools\oda\ODAFileConverter.exe"
+    }
+    $odaBytes = (Get-ChildItem "$Stage\tools\oda" -Recurse -File | Measure-Object Length -Sum).Sum
+    Write-Host ("   ODA copied: tools\oda\ODAFileConverter.exe ({0:N1} MB)" -f ($odaBytes / 1MB)) -ForegroundColor Cyan
+    $OdaBundled = $true
+  } else {
+    Write-Host "   ODA File Converter not found (DWG export will fall back to DXF-only or local AutoCAD); pass -OdaDir to include it" -ForegroundColor Yellow
+  }
+} else {
+  Write-Host "   ODA File Converter skipped (-OdaDir NONE)" -ForegroundColor Yellow
+}
+
 # NOTE: backend/database 已经由前面的 robocopy /E 一并复制到 $Stage\backend\database。
 #       之前这里再 Copy-Item -Recurse 会把源 database\ 复制成 $Stage\backend\database\database\
 #       造成嵌套重复。这一整段删除即可。
@@ -433,6 +478,7 @@ $readmeLines = @(
   "Compute backend on the upload page: Local OCP (CPU) / Local GPU / Cloud GPU.",
   "Local GPU is optional: drop liuyu_gpu_engine.dll + cudart64_12.dll into backend\native and refresh.",
   "Cloud GPU plugin config: backend\plugins\gpu_tube_plugin\config.json.",
+  "Mold drawing export: outputs both DXF and DWG (ACAD2013) via bundled tools\oda\ODAFileConverter.exe.",
   "",
   "LAN: http://<server-ip>:5890"
 )
@@ -495,6 +541,11 @@ if (Test-Path $Stage) {
   $nativeDlls = @(Get-ChildItem (Join-Path $Stage "backend\native") -Filter *.dll -File -ErrorAction SilentlyContinue)
   if ($nativeDlls.Count -gt 0) {
     $mLines += "GPU native:  $(($nativeDlls | ForEach-Object { $_.Name }) -join ', ')"
+  }
+  $odaStageExe = Join-Path $Stage "tools\oda\ODAFileConverter.exe"
+  if (Test-Path $odaStageExe) {
+    $odaStageBytes = (Get-ChildItem (Join-Path $Stage "tools\oda") -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    $mLines += "ODA DWG:     tools\oda\ODAFileConverter.exe ($([math]::Round($odaStageBytes/1MB,1)) MB)"
   }
 }
 $mLines | Set-Content $manifest -Encoding UTF8

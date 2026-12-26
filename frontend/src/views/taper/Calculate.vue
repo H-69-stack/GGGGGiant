@@ -146,7 +146,7 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
-import { saveZipResponse, exportErrorMessage } from '@/utils/download'
+import { saveZipResponse, notifyZipExportResult, exportErrorMessage } from '@/utils/download'
 
 const allMoldsMap = ref({})
 const designOptions = ref([])
@@ -360,8 +360,8 @@ async function handleExport() {
       machine_type: form.machineType,
       line_data: lineData.value,
     }, { responseType: 'blob' })
-    await saveZipResponse(res, 'taper_mold_export.zip')
-    ElMessage.success('导出成功')
+    const meta = await saveZipResponse(res, 'taper_mold_export.zip')
+    notifyZipExportResult(ElMessage, meta)
   } catch (e) {
     ElMessage.error(await exportErrorMessage(e))
   } finally { loadingExport.value = false }

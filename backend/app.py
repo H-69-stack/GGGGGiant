@@ -74,7 +74,18 @@ def create_app():
 
     app = Flask(__name__)
     app.config.from_object(Config)
-    CORS(app)
+    CORS(
+        app,
+        expose_headers=[
+            'Content-Disposition',
+            'X-DWG-Status',
+            'X-DWG-Engine',
+            'X-DWG-Version',
+            'X-DWG-Count',
+            'X-DWG-Total',
+            'X-DWG-Warning',
+        ],
+    )
     socketio.init_app(app)
 
     def _effective_allowed_networks():

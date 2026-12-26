@@ -133,7 +133,7 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
-import { saveZipResponse, exportErrorMessage } from '@/utils/download'
+import { saveZipResponse, notifyZipExportResult, exportErrorMessage } from '@/utils/download'
 
 const form = reactive({
   loadMode: 'design',
@@ -334,8 +334,8 @@ async function handleExport() {
       ...licenseRequestConfig(license),
     })
 
-    await saveZipResponse(res, 'mold_export.zip')
-    ElMessage.success('导出成功')
+    const meta = await saveZipResponse(res, 'mold_export.zip')
+    notifyZipExportResult(ElMessage, meta)
   } catch (e) {
     ElMessage.error(await exportErrorMessage(e))
   } finally {

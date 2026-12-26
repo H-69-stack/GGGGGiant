@@ -188,7 +188,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import axios from 'axios'
 import { getCalcAuth, licenseRequestConfig, modifyMoldParam } from '@/utils/calc'
-import { saveBlob, saveZipResponse, exportErrorMessage } from '@/utils/download'
+import { saveBlob, saveZipResponse, notifyZipExportResult, exportErrorMessage } from '@/utils/download'
 import StlViewer from '@/components/StlViewer.vue'
 
 const allMoldsMap = ref({})
@@ -537,8 +537,8 @@ async function handleExport() {
       apply_taper: true,
       profile_data: profileData.value,
     }, { responseType: 'blob' })
-    await saveZipResponse(res, 'tp_mold_export.zip')
-    ElMessage.success('导出成功')
+    const meta = await saveZipResponse(res, 'tp_mold_export.zip')
+    notifyZipExportResult(ElMessage, meta)
   } catch (e) {
     ElMessage.error(await exportErrorMessage(e))
   } finally {

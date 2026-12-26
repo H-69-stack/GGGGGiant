@@ -40,6 +40,7 @@ class TaperCalculator:
         self.tube_df_params = None
         self.mold_objects = {}
         self.db = MoldDB('taper')
+        self.last_dwg_report = None
         self.param_description = {}
         self.param_calc_method = {}
         if os.path.exists(PARAM_DESC_PATH):
@@ -188,6 +189,10 @@ class TaperCalculator:
             graph_no = mold_params_dict.get('图号', mold_name)
             mold.modify_dxf()
             mold.save_dxf(output_dir, graph_no)
+
+        # ── 1b. Convert DXF -> DWG (soft-fallback; flat beside DXF) ──────────
+        from core.common.dwg_converter import convert_dxf_dir_to_dwg
+        self.last_dwg_report = convert_dxf_dir_to_dwg(output_dir)
 
         # ── 2. Generate Excel summary ─────────────────────────────────────────
         excel_path = os.path.join(output_dir, '模具参数汇总.xlsx')
