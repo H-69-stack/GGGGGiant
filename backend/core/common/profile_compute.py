@@ -144,7 +144,11 @@ def compute_tp_profile(centerline_perimeter_data, tube_params):
 
 
 def compute_taper_profile(centerline_perimeter_data, tube_params):
-    """Return Taper line_data from taper large diameter to the tube small end."""
+    """Return Taper line_data from taper large diameter to the Taper small end.
+
+    When L4 > 0, the small end is L4 mm back from the tube tail, at the start
+    of the confirmed straight section.
+    """
     data = _normalize_centerline_df(centerline_perimeter_data)
     if data.empty or '中心线长度(mm)' not in data.columns or '外径周长(mm)' not in data.columns:
         return {'success': False, 'message': '中心线周长数据无效'}
@@ -153,6 +157,7 @@ def compute_taper_profile(centerline_perimeter_data, tube_params):
         data = data.sort_values(by='中心线长度(mm)').reset_index(drop=True)
         b_d = _param_value(tube_params, 'B_D')
         m_d = _param_value(tube_params, 'm_D')
+        l4 = max(0.0, _param_value(tube_params, 'L4'))
         b_d_perimeter = b_d * np.pi
         m_d_perimeter = m_d * np.pi
 
@@ -162,18 +167,34 @@ def compute_taper_profile(centerline_perimeter_data, tube_params):
         diameters = data['外径周长(mm)'] / np.pi
         start_d = float(diameters.iloc[0])
         end_d = float(diameters.iloc[-1])
-        # 管件小径端即 Taper 末尾；从大径截到该端，跨度与 L3 对齐。
+        small_at_end = end_d <= start_d
+        # 管件小径端为管尾；有确认直线段时，Taper 末尾从管尾往回让出 L4。
         tube_end_length = (
             float(data['中心线长度(mm)'].iloc[-1])
-            if end_d <= start_d
+            if small_at_end
             else float(data['中心线长度(mm)'].iloc[0])
         )
-        lo = min(b_d_length, tube_end_length)
-        hi = max(b_d_length, tube_end_length)
+        taper_end_length = tube_end_length - l4 if small_at_end else tube_end_length + l4
+        lo = min(b_d_length, taper_end_length)
+        hi = max(b_d_length, taper_end_length)
+        if hi - lo <= 1e-9:
+            return {'success': False, 'message': '未能截取Taper形线'}
         filtered = data[
             (data['中心线长度(mm)'] >= lo - 1e-9)
             & (data['中心线长度(mm)'] <= hi + 1e-9)
         ].copy()
+        stations = data['中心线长度(mm)'].to_numpy(dtype=float)
+        diameter_values = diameters.to_numpy(dtype=float)
+        kept = filtered['中心线长度(mm)'].to_numpy(dtype=float) if not filtered.empty else np.array([])
+        if kept.size == 0 or not np.any(np.abs(kept - taper_end_length) <= 1e-6):
+            end_diameter = float(np.interp(taper_end_length, stations, diameter_values))
+            filtered = pd.concat([
+                filtered,
+                pd.DataFrame([{
+                    '中心线长度(mm)': taper_end_length,
+                    '外径周长(mm)': end_diameter * np.pi,
+                }]),
+            ], ignore_index=True)
         if filtered.empty:
             return {'success': False, 'message': '未能截取Taper形线'}
         filtered.loc[:, '直径(mm)'] = filtered.loc[:, '外径周长(mm)'] / np.pi

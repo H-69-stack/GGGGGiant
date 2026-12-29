@@ -18,6 +18,19 @@ def format_length_value(value):
         return str(value)
 
 
+def format_one_decimal(value):
+    """Keep one decimal place for values such as taper line spacing L_s."""
+    if value in (None, '/'):
+        return '/' if value == '/' else ''
+    text = str(value).strip()
+    if text in ('', '/'):
+        return text
+    try:
+        return f'{float(text):.1f}'
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def relief_hole_values(diameters):
     """减重孔：d1–d4 中大于 0 的最小值大于 50 时，直径 30、深度 400，否则都为 0。"""
     positive = []
@@ -34,7 +47,9 @@ def relief_hole_values(diameters):
 
 
 def format_dxf_text(label, value):
-    """Format a DXF TEXT fill: length labels become integers, others unchanged."""
+    """Format a DXF TEXT fill: L_s keeps one decimal, other lengths become integers."""
+    if label == 'L_s':
+        return format_one_decimal(value)
     if label in DXF_LENGTH_LABELS:
         return format_length_value(value)
     return str(value)

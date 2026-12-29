@@ -133,6 +133,64 @@ def test_ga_taper_thick_writes_l3_as_tlm():
     assert float(seg.get("TLM2") or 0) == 0
 
 
+def test_preview_taper_thick_blanks_later_platforms():
+    """勾选 Taper 作过渡后，总表和曲线不再回填原 TL2/T3/TLM2/TL3。"""
+    from flask import Flask
+    from api import pp as pp_api
+
+    app = Flask(__name__)
+    app.register_blueprint(pp_api.pp_bp, url_prefix="/api/pp")
+    client = app.test_client()
+    session_id = "taper-thick-blank-preview"
+    rows = []
+    for i in range(944):
+        if i <= 66:
+            thickness = 1.5
+        elif i < 543:
+            thickness = 1.5 - (i - 66) * (1.5 - 0.9) / 477
+        elif i < 715:
+            thickness = 0.9
+        elif i < 776:
+            thickness = 0.9 + (i - 715) * (1.1 - 0.9) / 61
+        else:
+            thickness = 1.1
+        rows.append({"中心线长度(mm)": float(i), "壁厚(mm)": round(thickness, 3), "外径周长(mm)": 150.0})
+    pp_api._pp_sessions[session_id] = {
+        "results": {
+            "wall_thickness_data": rows,
+            "segments": {
+                "T1": 1.5, "TL1": 66, "TLM1": 477,
+                "T2": 0.9, "TL2": 172, "TLM2": 61,
+                "T3": 1.1, "TL3": 167,
+                "D1": 47.67, "D3": 32.88,
+            },
+            "centerline_length": 943,
+        }
+    }
+    try:
+        response = client.post("/api/pp/design/preview", json={
+            "session_id": session_id,
+            "pp_method": "普通抽+Taper+扩口",
+            "taper_thick": True,
+            "solution": {
+                "D0": 46, "T0": 2.1, "Dn": 45, "D1": 47.67, "D3": 32.88, "D2": 45,
+                "L0": 100, "L1": 66, "L2": 0, "L3": 477,
+                "T2": 0.9, "T3": 1.1,
+            },
+        })
+        body = response.get_json()
+        assert body["success"]
+        values = {row["参数"]: row["值"] for row in body["all_data"]}
+        assert values["TL2"] == ""
+        assert values["T2"] == ""
+        assert values["T3"] == ""
+        assert values["TLM2"] == ""
+        assert values["TL3"] == ""
+        assert float(values["TLM1"]) == 477
+    finally:
+        pp_api._pp_sessions.pop(session_id, None)
+
+
 def test_tp_only_keeps_confirmed_single_segment_tl1():
     """仅TP抽单段时不得用 STP 形线重测覆盖图纸 TL1。"""
     sol = {"D0": 40, "D1": 40, "D3": 32, "D2": 32, "L1": 0, "L2": 100}

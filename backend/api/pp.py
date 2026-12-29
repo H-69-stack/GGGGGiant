@@ -3261,7 +3261,9 @@ def _build_alldata_table(solution: dict, segments2: dict, total_length: float) -
     sol = solution or {}
     for key in DESIGN_PARAM_ORDER:
         val = ''
-        if key in seg and seg[key] not in (None, ''):
+        if key in seg and seg[key] == '':
+            val = ''
+        elif key in seg and seg[key] not in (None, ''):
             val = seg[key]
         elif key in sol and sol[key] not in (None, ''):
             val = sol[key]
@@ -3498,7 +3500,12 @@ def design_preview():
 
     # 修改后的壁厚和平台/过渡长度优先；该项没有改后值时才保留上传页原值
     segments2 = segments2 or {}
+    # 勾选 Taper 作过渡后，后续平台/过渡已被并进 TLM1，不再回填原 TL2/T3/TLM2/TL3。
+    taper_thick_blank_keys = {'T2', 'TL2', 'T3', 'TLM2', 'TL3'} if taper_thick else set()
     for key in ('T1', 'T2', 'T3', 'T4', 'TL1', 'TLM1', 'TL2', 'TLM2', 'TL3', 'TLM3', 'TL4'):
+        if key in taper_thick_blank_keys:
+            segments2[key] = ''
+            continue
         try:
             modified = float(segments2.get(key) or 0)
         except (TypeError, ValueError):
@@ -3655,7 +3662,11 @@ def design_save():
 
     # 合并：solution + segments2 + 用户编辑值，编辑值优先
     merged_solution = dict(solution)
+    taper_thick_blank_keys = {'T2', 'TL2', 'T3', 'TLM2', 'TL3'} if taper_thick else set()
     for k, v in edited_map.items():
+        if k in taper_thick_blank_keys and v in (None, ''):
+            merged_solution[k] = ''
+            continue
         if v in (None, ''):
             continue
         merged_solution[k] = v

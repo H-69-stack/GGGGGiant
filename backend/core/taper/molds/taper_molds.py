@@ -2,6 +2,7 @@
 Taper Module - Mold classes for EC0120/EC0121 machines.
 Reconstructed from old program's TaperMold, TaperPositionMold, TaperClampMold, etc.
 """
+import math
 import os
 from datetime import date
 
@@ -13,7 +14,7 @@ except ImportError:
     np = None
 
 from config import STATIC_DIR
-from core.common.params import format_dxf_text, format_length_value
+from core.common.params import format_dxf_text, format_length_value, format_one_decimal
 
 _TAPER_DXF_ROOT = os.path.join(STATIC_DIR, 'standard_dxf', 'taper')
 
@@ -122,7 +123,7 @@ def _line_data_from_json(raw_data):
     return arr
 
 
-TAPER_LINE_COUNT = 17  # line1~line17，间隔 16；line1=小径 B，line17=大径 D
+TAPER_LINE_COUNT = 17  # line1~line17，间隔 16；line1=大径 D，line17=小径 B
 
 
 def _compute_taper_line_params(parameters, line_arr):
@@ -137,7 +138,7 @@ def _compute_taper_line_params(parameters, line_arr):
     xs = line_arr[:, 0].astype(float)
     large_d = float(parameters.get('%%CD', 0))
     large_index = int(np.argmin(np.abs(diameters - large_d)))
-    # 形线从 Taper 大径到管件小径端；小径端取离大径更远的端点。
+    # 形线从 Taper 大径到 Taper 小径端；小径端取离大径更远的端点。
     small_index = 0 if abs(float(xs[0]) - float(xs[large_index])) >= abs(float(xs[-1]) - float(xs[large_index])) else len(xs) - 1
     if small_index == large_index:
         return
@@ -147,13 +148,13 @@ def _compute_taper_line_params(parameters, line_arr):
     if span <= 0:
         return
     spacing = span / (TAPER_LINE_COUNT - 1)
-    parameters['L_s'] = format_length_value(spacing)
-    direction = 1.0 if x_large >= x_small else -1.0
+    parameters['L_s'] = format_one_decimal(spacing)
+    direction = 1.0 if x_small >= x_large else -1.0
     for i in range(TAPER_LINE_COUNT):
-        target_x = x_small + direction * spacing * i
+        target_x = x_large + direction * spacing * i
         nearest = int(np.argmin(np.abs(xs - target_x)))
         diameter = float(diameters[nearest])
-        # line1=小径、line17=大径保留 1 位小数，中间点保留 2 位小数
+        # line1=大径、line17=小径保留 1 位小数，中间点保留 2 位小数
         decimals = 1 if i in (0, TAPER_LINE_COUNT - 1) else 2
         parameters[f'line{i + 1}'] = f'{diameter:.{decimals}f}'
 
@@ -170,7 +171,7 @@ class EC0120_B000:
       %%CB = m_D                 (小头直径)
       L_m = 400 if TL<=300 else 480
       line1~line17 = diameter values from profile
-      line1 = taper small diameter B, line17 = taper large diameter D
+      line1 = taper large diameter D, line17 = taper small diameter B
       L_s = equal axial sample spacing along profile TL
     """
 
@@ -255,6 +256,7 @@ class EC0121_B000:
         self.parameters['%%CA'] = str(round(D + 10 * (D - m_D) / L_val, 1))
         self.parameters['%%CB'] = str(m_D)
         self.parameters['L_m'] = 500 if TL <= 400 else 800
+        self.parameters['P'] = str(int(math.floor(70 - m_D / (2 * math.sqrt(2)) + 1.5 + 0.5)))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -308,20 +310,24 @@ class C000:
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         BL, D, TL, m_D, B_D = _get_taper_params(self, tube_df_params)
-        T_max = 0
-        try:
-            params = tube_df_params.to_dict(orient='list')
-            params_dict = dict(zip(params['参数'], params['值']))
-            Tx = {k: float(v) for k, v in params_dict.items()
-                  if k.startswith('T') and k not in ('TL',)}
-            if Tx:
-                T_max = max(Tx.values())
-        except Exception:
-            pass
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['A'] = str(round(D - 2 * T_max - 0.2, 2))
+        if self.machine_type == 'EC0121':
+            # EC0121-C000：A 取 TAPER 型腔最小直径 m_D
+            self.parameters['A'] = str(m_D)
+        else:
+            T_max = 0
+            try:
+                params = tube_df_params.to_dict(orient='list')
+                params_dict = dict(zip(params['参数'], params['值']))
+                Tx = {k: float(v) for k, v in params_dict.items()
+                      if k.startswith('T') and k not in ('TL',)}
+                if Tx:
+                    T_max = max(Tx.values())
+            except Exception:
+                pass
+            self.parameters['A'] = str(round(D - 2 * T_max - 0.2, 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -360,7 +366,8 @@ class J000:
         self.parameters['模具名称'] = self.Chinese_name
         self.parameters['图号'] = external_params['图号']
         self.parameters['A'] = str(D)
-        self.parameters['件数'] = external_params.get('件数', 1)
+        default_count = 2 if self.machine_type == 'EC0121' else 1
+        self.parameters['件数'] = external_params.get('件数', default_count)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
         self.parameters['日期'] = str(date.today())
@@ -398,8 +405,8 @@ class E000:
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['B'] = str(D)
-        self.parameters['D'] = str(D)
+        self.parameters['B'] = str(round(D + 0.1, 2))
+        self.parameters['D'] = str(round(D + 0.2, 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -435,20 +442,10 @@ class I000:
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         BL, D, TL, m_D, B_D = _get_taper_params(self, tube_df_params)
-        T_max = 0
-        try:
-            params = tube_df_params.to_dict(orient='list')
-            params_dict = dict(zip(params['参数'], params['值']))
-            Tx = {k: float(v) for k, v in params_dict.items()
-                  if k.startswith('T') and k not in ('TL',)}
-            if Tx:
-                T_max = max(Tx.values())
-        except Exception:
-            pass
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['B'] = str(round(D - 2 * T_max, 2))
+        self.parameters['B'] = str(D)
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']
@@ -484,20 +481,10 @@ class H000:
 
     def set_params(self, tube_df_params, external_params, normal_add=False):
         BL, D, TL, m_D, B_D = _get_taper_params(self, tube_df_params)
-        T_max = 0
-        try:
-            params = tube_df_params.to_dict(orient='list')
-            params_dict = dict(zip(params['参数'], params['值']))
-            Tx = {k: float(v) for k, v in params_dict.items()
-                  if k.startswith('T') and k not in ('TL',)}
-            if Tx:
-                T_max = max(Tx.values())
-        except Exception:
-            pass
         self.parameters['模具名称'] = self.Chinese_name
         self.machine_type = external_params['图号'].split('-')[0]
         self.parameters['图号'] = external_params['图号']
-        self.parameters['B'] = str(round(D - 2 * T_max - 1, 2))
+        self.parameters['B'] = str(round(23.2 + (D - 27.2), 2))
         self.parameters['件数'] = external_params.get('件数', 1)
         self.parameters['车种规格'] = external_params['车种规格']
         self.parameters['设计者'] = external_params['设计者']

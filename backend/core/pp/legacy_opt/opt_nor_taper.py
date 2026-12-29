@@ -116,7 +116,7 @@ class OPT_Nor_Taper(LegacyOptCommonMixin):
                     if blank_d0 >= self.dD[index]:
                         self.L1 = length
                         break
-            self.L3 = max(0, self.L - self.L1)
+            self.L3 = max(0, self.L - self.L1 - self.L4)
             return self.L1, self.L3
 
         # 方案保存时 D2 记为 D1，壁厚缩放与该直径一致。L3 随 D0 变，迭代到稳定。

@@ -348,7 +348,7 @@ _TAPER_CREATE_SQL = {
         'B000': """CREATE TABLE IF NOT EXISTS B000 (
             图号 INTEGER PRIMARY KEY AUTOINCREMENT,
             '%%CD' TEXT NOT NULL, '%%CA' TEXT NOT NULL, '%%CB' TEXT NOT NULL,
-            L TEXT NOT NULL, L_m TEXT NOT NULL,
+            L TEXT NOT NULL, L_m TEXT NOT NULL, P TEXT,
             line1 TEXT NOT NULL, line2 TEXT NOT NULL, line3 TEXT NOT NULL,
             line4 TEXT NOT NULL, line5 TEXT NOT NULL, line6 TEXT NOT NULL,
             line7 TEXT NOT NULL, line8 TEXT NOT NULL, line9 TEXT NOT NULL,
@@ -630,10 +630,13 @@ class MoldDB:
             base = {'件数': '件数', '日期': '日期', '模具名称': '模具名称',
                     '设计者': '设计者', '车种规格': '车种规格'}
             if table_name == 'B000':
-                return {'%%CD': '%%CD', '%%CA': '%%CA', '%%CB': '%%CB',
-                        'L': 'L', 'L_m': 'L_m',
-                        **{f'line{i}': f'line{i}' for i in range(1, 18)},
-                        **base}
+                mapping = {'%%CD': '%%CD', '%%CA': '%%CA', '%%CB': '%%CB',
+                           'L': 'L', 'L_m': 'L_m',
+                           **{f'line{i}': f'line{i}' for i in range(1, 18)},
+                           **base}
+                if machine_type == 'EC0121':
+                    mapping['P'] = 'P'
+                return mapping
             if table_name in ('C000', 'J000'):
                 return {'A': 'A', **base}
             if table_name == 'E000':

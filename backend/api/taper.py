@@ -105,9 +105,15 @@ def load_design():
         'params_table': params_table,
         'centerline_perimeter_data': design.get('centerline_perimeter_data') or [],
     }
+    profile_params = list(params_table)
+    try:
+        l4 = float((design.get('params') or {}).get('L4') or 0)
+    except (TypeError, ValueError):
+        l4 = 0.0
+    profile_params.append({'参数': 'L4', '值': l4})
     payload.update(_profile_payload(
         payload['centerline_perimeter_data'],
-        params_table,
+        profile_params,
     ))
     return jsonify(payload)
 

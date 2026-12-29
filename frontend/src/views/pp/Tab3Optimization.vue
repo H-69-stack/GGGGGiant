@@ -518,7 +518,7 @@
             </div>
             <div class="meta-item">
               <div class="meta-label">是否将 Taper 段壁厚处理成过渡段</div>
-              <el-switch v-model="taperThick" @change="refreshPreview" />
+              <el-switch v-model="taperThick" active-text="是" @change="refreshPreview" />
             </div>
           </div>
         </div>
@@ -1653,7 +1653,10 @@ async function refreshPreview() {
       previewSections.value = res.data.sections || []
       modifiedWtData.value = res.data.modified_wt_data || []
       previewSegments2.value = res.data.segments2 || {}
-      allDataRows.value = res.data.all_data || []
+      allDataRows.value = (res.data.all_data || []).map((row) => ({
+        ...row,
+        值: row['值'] === '' || row['值'] == null ? null : row['值'],
+      }))
       if (res.data.modified_wt_area_check_enabled !== undefined) {
         modifiedWtAreaCheckEnabled.value = !!res.data.modified_wt_area_check_enabled
       }

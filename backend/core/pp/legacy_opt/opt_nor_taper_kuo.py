@@ -125,7 +125,7 @@ class OPT_Nor_Taper_Kuo(LegacyOptCommonMixin):
                     self.L1 = length
                     break
         L1 = self.L1
-        self.L3 = max(0, self.L - L1)
+        self.L3 = max(0, self.L - L1 - self.L4)
         L3 = self.L3
         if 'T0' in individual and individual['T0'] is not None:
             T0 = round(float(individual['T0']), self.t_precision)

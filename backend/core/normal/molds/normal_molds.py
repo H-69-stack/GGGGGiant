@@ -296,10 +296,12 @@ class DC0124_SS01(BaseMoldClass):
             self.change = False
             return
         d_cd = D - 2 * t_max - 0.3
-        self.parameters['%%CD'] = str(round(d_cd, 1))
+        cd_text = str(round(d_cd, 1))
+        self.parameters['%%CD'] = cd_text
         self.parameters['M螺纹'] = 'M36' if d_cd > 36 else 'M20'
-        self.parameters['%%CA'] = '/'
-        self.parameters['L'] = '/'
+        ca, hole_l = relief_hole_values([cd_text])
+        self.parameters['%%CA'] = ca
+        self.parameters['L'] = hole_l
         # LT
         if L + 320 < 1060:
             self.parameters['LT'] = '1060'
@@ -336,10 +338,12 @@ class DC0121_SS01(BaseMoldClass):
             self.change = False
             return
         d_cd = D - 2 * t_max - 0.3
-        self.parameters['%%CD'] = str(round(d_cd, 1))
+        cd_text = str(round(d_cd, 1))
+        self.parameters['%%CD'] = cd_text
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
-        self.parameters['%%CA'] = '/'
-        self.parameters['L'] = '/'
+        ca, hole_l = relief_hole_values([cd_text])
+        self.parameters['%%CA'] = ca
+        self.parameters['L'] = hole_l
         if L + 320 < 1060:
             self.parameters['LT'] = '1060'
         else:
@@ -375,10 +379,12 @@ class DC0125_SS01(BaseMoldClass):
             self.change = False
             return
         d_cd = D - 2 * t_max - 0.3
-        self.parameters['%%CD'] = str(round(d_cd, 1))
+        cd_text = str(round(d_cd, 1))
+        self.parameters['%%CD'] = cd_text
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
-        self.parameters['%%CA'] = '/'
-        self.parameters['L'] = '/'
+        ca, hole_l = relief_hole_values([cd_text])
+        self.parameters['%%CA'] = ca
+        self.parameters['L'] = hole_l
         if L + 320 < 1060:
             self.parameters['LT'] = '1060'
         else:
@@ -586,10 +592,12 @@ class DC0125_SS01(BaseMoldClass):
             self.change = False
             return
         d_cd = D - 2 * t_max - 0.3
-        self.parameters['%%CD'] = str(round(d_cd, 1))
+        cd_text = str(round(d_cd, 1))
+        self.parameters['%%CD'] = cd_text
         self.parameters['M螺纹'] = 'M36' if d_cd < 36 else 'M20'
-        self.parameters['%%CA'] = '/'
-        self.parameters['L'] = '/'
+        ca, hole_l = relief_hole_values([cd_text])
+        self.parameters['%%CA'] = ca
+        self.parameters['L'] = hole_l
         if L + 320 < 1060:
             self.parameters['LT'] = '1060'
         else:

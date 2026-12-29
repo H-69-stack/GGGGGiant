@@ -141,6 +141,8 @@ def test_forming_mandrel_and_unload_use_max_positive_thickness():
     mandrel = DC0124_SS01()
     mandrel.set_params(tube, _EXT, normal_add=True)
     assert mandrel.parameters["%%CD"] == "35.7"
+    assert mandrel.parameters["%%CA"] == "0"
+    assert mandrel.parameters["L"] == "0"
 
     unload = DC0124_AD02()
     unload.set_params(tube, _EXT, normal_add=True)
@@ -153,6 +155,17 @@ def test_forming_mandrel_and_unload_use_max_positive_thickness():
     mandrel_125 = DC0125_SS01()
     mandrel_125.set_params(tube, _EXT, normal_add=True)
     assert mandrel_125.parameters["%%CD"] == "35.7"
+    assert mandrel_125.parameters["%%CA"] == "0"
+    assert mandrel_125.parameters["L"] == "0"
+
+    large = DC0124_SS01()
+    large.set_params(_tube(D=60, T1=2, T2=1.5, T3=1.2, T4=1), {**_EXT, "图号": "DC0124-SS010001"}, normal_add=True)
+    assert large.parameters["%%CD"] == "55.7"
+    assert large.parameters["%%CA"] == "30"
+    assert large.parameters["L"] == "400"
+    large.modify_dxf()
+    assert _value_above(large, "%%CA") == "30"
+    assert _value_above(large, "L") == "400"
 
     unload_121 = DC0121_AD02()
     unload_121.set_params(tube, _EXT, normal_add=True)
