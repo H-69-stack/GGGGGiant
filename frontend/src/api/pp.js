@@ -154,8 +154,8 @@ export const ppApi = {
     const qs = params.toString()
     return api.get(`/api/pp/tubes${qs ? `?${qs}` : ''}`)
   },
-  loadTube(id) {
-    return api.post('/api/pp/tubes/load', { tube_id: id })
+  loadTube(id, options = {}) {
+    return api.post('/api/pp/tubes/load', { tube_id: id, ...options })
   },
   deleteTubes(ids) {
     return api.post('/api/pp/tubes/delete', { ids })

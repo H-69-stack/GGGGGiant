@@ -14,6 +14,7 @@
         text
         type="primary"
         class="gpu-toggle-btn"
+        data-press-only="true"
         @click.stop="expanded = !expanded"
       >
         {{ expanded ? '收起' : '切换 / 详情' }}
@@ -45,7 +46,7 @@
           :loading="probing"
           @click="refresh(true)"
         >
-          刷新检测
+          {{ probing ? '检测中...' : '刷新检测' }}
         </el-button>
       </div>
       <div class="gpu-meta">
@@ -310,24 +311,35 @@ function applyStatus(gpu) {
   emit('change', { ...status })
 }
 
-async function refresh(probe = true) {
+let lastRefreshAt = 0
+let refreshInFlight = null
+
+async function refresh(probe = true, force = false) {
+  const now = Date.now()
+  if (!force && refreshInFlight) return refreshInFlight
+  if (!force && now - lastRefreshAt < 800 && status.active_backend) return
   probing.value = true
   loadError.value = ''
-  try {
-    const res = await api.get(`${API_PREFIX}/gpu-status`, {
-      params: { probe: probe ? '1' : '0' },
-      timeout: 8000,
-    })
-    if (res.data?.success && res.data.gpu) {
-      applyStatus(res.data.gpu)
-    } else if (res.data?.message) {
-      loadError.value = res.data.message
+  refreshInFlight = (async () => {
+    try {
+      const res = await api.get(`${API_PREFIX}/gpu-status`, {
+        params: { probe: probe ? '1' : '0' },
+        timeout: 8000,
+      })
+      if (res.data?.success && res.data.gpu) {
+        applyStatus(res.data.gpu)
+        lastRefreshAt = Date.now()
+      } else if (res.data?.message) {
+        loadError.value = res.data.message
+      }
+    } catch (e) {
+      loadError.value = e?.response?.data?.message || e?.message || '状态获取失败'
+    } finally {
+      probing.value = false
+      refreshInFlight = null
     }
-  } catch (e) {
-    loadError.value = e?.response?.data?.message || e?.message || '状态获取失败'
-  } finally {
-    probing.value = false
-  }
+  })()
+  return refreshInFlight
 }
 
 async function onModeChange(next) {
@@ -358,8 +370,8 @@ async function onModeChange(next) {
   }
 }
 
-onMounted(() => refresh(true))
-onActivated(() => refresh(false))
+onMounted(() => refresh(true, true))
+onActivated(() => refresh(false, false))
 
 defineExpose({ refresh, status })
 </script>

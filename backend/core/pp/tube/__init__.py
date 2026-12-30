@@ -175,6 +175,7 @@ def _analyze_stp_with_gpu(
     straight_span_mm,
     skip_start_end_treatment: bool = False,
     compute_backend: Optional[str] = None,
+    on_gpu_dispatch: Optional[Callable[[], None]] = None,
 ) -> tuple[Optional[dict], Optional[str]]:
     """Cloud GPU 切管插件调用（仅当解析出的后端为 ``cloud_gpu``）。
 
@@ -204,6 +205,11 @@ def _analyze_stp_with_gpu(
                 return None, reason
             raise RuntimeError("GPU 切管服务不可用，且已禁用回退")
 
+        if on_gpu_dispatch is not None:
+            try:
+                on_gpu_dispatch()
+            except Exception:  # noqa: BLE001
+                logger.debug("on_gpu_dispatch 回调异常（忽略）", exc_info=True)
         result = plugin.analyze_stp(
             file_path,
             # 云端插件沿用旧协议：其 algorithm="A" 表示 PCA 中心线法向。
@@ -302,6 +308,8 @@ def _analyze_tube_impl(
     trim_large_straight: bool = True,
     profile_reference: str = "shorter",
     compute_backend: Optional[str] = None,
+    on_aligned_shape: Optional[Callable[[object], None]] = None,
+    on_cloud_gpu_dispatch: Optional[Callable[[], None]] = None,
 ):
     """Dispatch to the correct engine (with canonical preprocessing & straight-end trim).
 
@@ -356,6 +364,7 @@ def _analyze_tube_impl(
         return {"error": str(exc)}
 
     canon_info = None
+    aligned_shape = None
     work_path = file_path
     if preprocess_canonical and file_path and os.path.isfile(file_path):
         try:
@@ -365,7 +374,13 @@ def _analyze_tube_impl(
                 output_path=canonical_output_path,
                 progress_callback=progress_callback,
             )
+            aligned_shape = canon_info.pop("_aligned_shape", None)
             work_path = canon_info["canonical_path"]
+            if aligned_shape is not None and on_aligned_shape is not None:
+                try:
+                    on_aligned_shape(aligned_shape)
+                except Exception:  # noqa: BLE001
+                    logger.debug("on_aligned_shape 回调异常（忽略）", exc_info=True)
         except Exception as exc:  # noqa: BLE001
             logger.exception("导入坐标系预处理失败: %s", file_path)
             return {"error": f"导入坐标系预处理失败：{exc}"}
@@ -391,6 +406,8 @@ def _analyze_tube_impl(
                         work_path, sparse_step_mm=sparse_step_mm,
                         progress_callback=progress_callback, use_gpu=use_gpu,
                         compute_backend=resolved_backend,
+                        preloaded_shape=aligned_shape,
+                        on_gpu_dispatch=on_cloud_gpu_dispatch,
                     )
                 except Exception as exc:  # noqa: BLE001
                     result = {"error": f"算法 B 适用性校验或测量失败：{exc}"}
@@ -432,7 +449,7 @@ def _analyze_tube_impl(
             from .brep_sections import read_shape
 
             try:
-                full_shape = read_shape(work_path)
+                full_shape = aligned_shape if aligned_shape is not None else read_shape(work_path)
                 detect_info = detect_end_straight_segments(full_shape)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("端直管段识别失败（将按完整实体继续测量）：%s", exc)
@@ -473,6 +490,8 @@ def _analyze_tube_impl(
                 use_gpu=use_gpu,
                 profile_reference=profile_reference,
                 compute_backend=resolved_backend,
+                preloaded_shape=(aligned_shape if body_path == work_path else None),
+                on_gpu_dispatch=on_cloud_gpu_dispatch,
             )
             if straight_rows is not None and full_shape is not None and not (isinstance(result, dict) and result.get("error")):
                 result = merge_straight_and_body_payload(
@@ -503,6 +522,7 @@ def _analyze_tube_impl(
                 straight_span_mm=straight_span_mm,
                 skip_start_end_treatment=True,
                 compute_backend=resolved_backend,
+                on_gpu_dispatch=on_cloud_gpu_dispatch,
             )
             if body_result is None:
                 body_result = analyze_stp_tube(
@@ -544,6 +564,7 @@ def _analyze_tube_impl(
             straight_end_mm=straight_end_mm,
             straight_span_mm=straight_span_mm,
             compute_backend=resolved_backend,
+            on_gpu_dispatch=on_cloud_gpu_dispatch,
         )
         if gpu_result is not None:
             gpu_result = _attach_end_straight_meta(gpu_result, detect_info)

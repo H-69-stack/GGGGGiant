@@ -264,8 +264,8 @@
                       <span class="db-row-time">{{ tube.创建时间 || '' }}</span>
                     </div>
                     <div class="db-row-actions" @click.stop>
-                      <button type="button" class="db-row-btn" title="重命名" @click="handleRenameTube(tube)">✎</button>
-                      <button type="button" class="db-row-btn danger" title="删除" @click="handleDeleteTube(tube)">✕</button>
+                      <button type="button" class="db-row-btn db-text-btn" title="重命名" @click="handleRenameTube(tube)">重命名</button>
+                      <button type="button" class="db-row-btn db-text-btn danger" title="直接删除数据库记录" @click="handleDeleteTube(tube)">删除</button>
                     </div>
                   </div>
                 </div>
@@ -677,8 +677,8 @@
                   <p v-if="lengthHint" class="manual-hint">{{ lengthHint }}</p>
                   <div v-if="needsTrimSide" class="side-choice">
                     <p class="manual-hint">两端截面尺寸接近，请确认截短/补长方向：</p>
-                    <button type="button" class="seg-btn" @click="handleConfirmWallLength('start')">起点端</button>
-                    <button type="button" class="seg-btn" @click="handleConfirmWallLength('end')">终点端</button>
+                    <button type="button" class="seg-btn" data-secondary-action="true" @click="handleConfirmWallLength('start')">起点端</button>
+                    <button type="button" class="seg-btn" data-secondary-action="true" @click="handleConfirmWallLength('end')">终点端</button>
                   </div>
                 </div>
 
@@ -753,8 +753,8 @@
                     <span class="thk-tag">大径端修正</span>
                     <input type="text" class="thk-input tabular-nums" :value="fmtSigned(largeEndCorrection)" disabled>
                   </div>
-                  <button type="button" class="seg-btn active" :disabled="lengthBusy" @click="handleApplySplitCorrection">
-                    按分配修正形线
+                  <button type="button" class="seg-btn active" data-primary-action="true" :disabled="lengthBusy" @click="handleApplySplitCorrection">
+                    {{ lengthBusy ? '修正中...' : '按分配修正形线' }}
                   </button>
                 </div>
               </div>
@@ -801,8 +801,8 @@
                   <span class="thk-tag">预计位置</span>
                   <input type="number" class="thk-input tabular-nums" v-model.number="keyExpectedS" min="0" step="0.1" placeholder="mm" :disabled="!lengthReady">
                 </div>
-                <button type="button" class="seg-btn active" :disabled="keyBusy || !lengthReady" @click="handleSearchKeySection">查找可能位置</button>
-                <button type="button" class="seg-btn" :disabled="!lengthReady" @click="resetKeyInputs">新增关键截面</button>
+                <button type="button" class="seg-btn active" data-primary-action="true" :disabled="keyBusy || !lengthReady" @click="handleSearchKeySection">{{ keyBusy ? '查找中...' : '查找可能位置' }}</button>
+                <button type="button" class="seg-btn" data-secondary-action="true" :disabled="!lengthReady" @click="resetKeyInputs">新增关键截面</button>
               </div>
               <el-alert
                 v-if="!lengthReady"
@@ -866,7 +866,7 @@
                 style="max-width:220px"
                 :disabled="keyBusy"
                 @click="handleSaveKeySection"
-              >保存校验记录</button>
+              >{{ keyBusy ? '保存中...' : '保存校验记录' }}</button>
 
               <div class="sub-card-title">已保存关键截面校验记录</div>
               <el-empty v-if="!keyRecords.length" description="尚未保存记录" :image-size="48" />
@@ -941,8 +941,9 @@
               placeholder="余量"
             />
             <span class="grind-unit">mm</span>
-            <span class="save-bar-hint">壁厚增加该余量，外径周长按直径增加两倍余量，内径不变</span>
+            <span class="save-bar-hint">壁厚增加该余量，外径周长保持不变（自动/人工形线均同步叠加壁厚）</span>
           </template>
+          <span v-else-if="savedGrindAllowanceMm > 0" class="save-bar-hint">当前记录已含研磨余量 +{{ savedGrindAllowanceMm.toFixed(3) }} mm（避免重复累加）</span>
           <span v-else class="save-bar-hint">确认壁厚分段与形线来源后保存</span>
         </div>
         <button type="button" class="action-btn primary save-submit-btn" @click="handleSaveToDb">保存到数据库</button>
@@ -1012,6 +1013,7 @@ const isDragOver = ref(false)
 const analyzing = ref(false)
 const grindAllowanceOn = ref(false)
 const grindAllowanceMm = ref(0.2)
+const savedGrindAllowanceMm = ref(0)
 const sessionId = ref('')
 const progressPct = ref(0)
 const progressMsg = ref('')
@@ -1637,6 +1639,9 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
     }
     needsTrimSide.value = !!res.data.needs_side
     applyQaPayload(res.data.qa)
+    if (res.data.analysis_quality !== undefined) {
+      analysisQuality.value = res.data.analysis_quality || null
+    }
     const drawn = Number(
       res.data.centerline_length
       || res.data.qa?.centerline_length_mm
@@ -1647,8 +1652,21 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
     try {
       const info = await ppApi.sessionInfo(sessionId.value)
       if (info.data?.success) {
-        if (sectionsFull.value.length) applyPreparedWallCurve(sectionsFull.value, info.data.wall_curve)
-        else if (info.data.sections_full?.length) applyPreparedWallCurve(info.data.sections_full, info.data.wall_curve)
+        const nextSecs = info.data.sections_full || []
+        let baseSecs = sectionsFull.value
+        if (nextSecs.length) {
+          if (baseSecs.length === nextSecs.length) {
+            baseSecs = baseSecs.map((sec, idx) => ({
+              ...sec,
+              cumulative_length: nextSecs[idx]?.cumulative_length ?? sec.cumulative_length,
+              perimeter: nextSecs[idx]?.perimeter ?? sec.perimeter,
+              position: nextSecs[idx]?.position ?? sec.position,
+            }))
+          } else {
+            baseSecs = nextSecs
+          }
+        }
+        if (baseSecs.length) applyPreparedWallCurve(baseSecs, info.data.wall_curve)
         if (info.data.wall_recommendations || info.data.wall_recommendations_by_count) {
           applyWallRecommendations(
             info.data.wall_recommendations,
@@ -1658,6 +1676,9 @@ async function handleConfirmWallLength(correctionSide = null, applySplit = false
         }
         if (Number(info.data.centerline_length) > 0) {
           centerlineLength.value = Number(info.data.centerline_length)
+        }
+        if (info.data.analysis_quality !== undefined) {
+          analysisQuality.value = info.data.analysis_quality || null
         }
       }
     } catch (_) { /* keep QA drawing length already applied */ }
@@ -2045,6 +2066,8 @@ function resetWorkspace() {
   sectionsFull.value = []
   thicknessStats.value = null
   analysisQuality.value = null
+  grindAllowanceOn.value = false
+  savedGrindAllowanceMm.value = 0
   hoveredSectionIdx.value = -1
   sectionTableExpanded.value = false
   manualSegmentCount.value = 1
@@ -2553,6 +2576,8 @@ async function loadSessionInfo() {
       d.wall_recommendations_by_count,
     )
     analysisQuality.value = d.analysis_quality || null
+    savedGrindAllowanceMm.value = Number(d.grind_allowance_mm || 0)
+    grindAllowanceOn.value = false
 
     // Restore DB-saved manual_segments when available; backfill missing
     // lengths (or fresh uploads) from recommendations for the active count.
@@ -3241,14 +3266,62 @@ async function handleLoadTube(tube) {
   }
 }
 
+function formatDefaultSaveName(rawName, algo) {
+  const base = String(rawName || '').trim().replace(/\.(stp|step|stl)$/i, '').trim()
+  const code = String(algo || 'A').trim().toUpperCase()
+  if (!base) return ''
+  if (/\[[A-Z]算法\]\s*$/.test(base)) return base
+  return `${base} [${code}算法]`
+}
+
+async function fetchAllTubeNames() {
+  try {
+    const res = await ppApi.listTubes('')
+    if (res.data?.success && Array.isArray(res.data.tubes)) {
+      return res.data.tubes.map((t) => ({
+        id: Number(t.ID),
+        name: String(t.显示名称 || t.文件名 || '').trim(),
+      }))
+    }
+  } catch (_) {
+    // 网络异常时回退到当前已加载列表，后端保存/重命名仍做全库强校验
+  }
+  return dbTubes.value.map((t) => ({
+    id: Number(t.ID),
+    name: String(t.显示名称 || t.文件名 || '').trim(),
+  }))
+}
+
+function tubeNameExists(name, excludeId = null, list = null) {
+  const norm = String(name || '').trim()
+  if (!norm) return false
+  if (Array.isArray(list)) {
+    return list.some((t) => {
+      if (excludeId != null && Number(t.id) === Number(excludeId)) return false
+      return t.name === norm
+    })
+  }
+  return dbTubes.value.some((t) => {
+    if (excludeId != null && Number(t.ID) === Number(excludeId)) return false
+    const existing = String(t.显示名称 || t.文件名 || '').trim()
+    return existing === norm
+  })
+}
+
 async function handleRenameTube(tube) {
   if (!tube) return
   try {
-    const { value } = await ElMessageBox.prompt('新名称', '重命名', {
+    const allTubes = await fetchAllTubeNames()
+    const { value } = await ElMessageBox.prompt('新名称（不能与已有记录重名）', '重命名', {
       confirmButtonText: '保存',
       cancelButtonText: '取消',
       inputValue: tube.显示名称 || tube.文件名 || '',
-      inputValidator: (v) => (v && v.trim().length > 0) || '名称不能为空',
+      inputValidator: (v) => {
+        const norm = (v || '').trim()
+        if (!norm) return '名称不能为空'
+        if (tubeNameExists(norm, tube.ID, allTubes)) return `名称「${norm}」已存在，请更换名称`
+        return true
+      },
     })
     const res = await ppApi.renameTube(tube.ID, value.trim())
     if (res.data.success) {
@@ -3258,7 +3331,9 @@ async function handleRenameTube(tube) {
       ElMessage.error(res.data.message || '重命名失败')
     }
   } catch (e) {
-    if (e !== 'cancel' && e !== 'close') ElMessage.error('重命名失败')
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.message || '重命名失败')
+    }
   }
 }
 
@@ -3266,20 +3341,30 @@ async function handleDeleteTube(tube) {
   if (!tube) return
   try {
     await ElMessageBox.confirm(
-      `确定删除「${tube.显示名称 || tube.文件名}」？此操作不可撤销。`,
+      `确定彻底删除数据库记录「${tube.显示名称 || tube.文件名}」？此操作会直接删除库中数据，不可撤销。`,
       '删除确认',
       { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
     )
     const res = await ppApi.deleteTubes([tube.ID])
     if (res.data.success) {
-      ElMessage.success('已删除')
-      await loadTubes()
+      ElMessage.success('已从数据库删除')
       if (selectedDbId.value === tube.ID) selectedDbId.value = null
+      if (sessionId.value === `db_${tube.ID}`) {
+        try {
+          if (sessionStorage.getItem('pp_session_id') === `db_${tube.ID}`) {
+            sessionStorage.removeItem('pp_session_id')
+          }
+        } catch (_) {}
+        resetWorkspace()
+      }
+      await loadTubes()
     } else {
       ElMessage.error(res.data.message || '删除失败')
     }
   } catch (e) {
-    if (e !== 'cancel' && e !== 'close') ElMessage.error('删除失败')
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.message || '删除失败')
+    }
   }
 }
 
@@ -3291,15 +3376,22 @@ async function handleSaveToDb() {
     return
   }
   try {
-    const defaultName = fileName.value || (selectedFile.value && selectedFile.value.name) || ''
+    const allTubes = await fetchAllTubeNames()
+    const rawName = fileName.value || (selectedFile.value && selectedFile.value.name) || ''
+    const defaultName = formatDefaultSaveName(rawName, algorithm.value)
     let displayName = defaultName
     try {
-      const { value } = await ElMessageBox.prompt('为本次分析记录起一个名字（用于数据库加载列表）', '保存到数据库', {
+      const { value } = await ElMessageBox.prompt('为本次分析记录起一个唯一名字（默认已附带算法名称，禁止重名）', '保存到数据库', {
         confirmButtonText: '保存',
         cancelButtonText: '取消',
         inputValue: defaultName,
-        inputPlaceholder: '例如：H0A2Z3-DT 演示',
-        inputValidator: (v) => (v && v.trim().length > 0) || '名称不能为空',
+        inputPlaceholder: '例如：H0A2Z3-DT [A算法]',
+        inputValidator: (v) => {
+          const norm = (v || '').trim()
+          if (!norm) return '名称不能为空'
+          if (tubeNameExists(norm, null, allTubes)) return `名称「${norm}」已存在，请更换名称或先删除旧记录`
+          return true
+        },
       })
       displayName = (value || '').trim()
     } catch (e) {
@@ -3321,6 +3413,10 @@ async function handleSaveToDb() {
     }
     const res = await ppApi.saveTube(sessionId.value, displayName, buildManualSegmentsPayload(), choice, grindAllowance)
     if (res.data && res.data.success) {
+      if (grindAllowance && grindAllowance > 0) {
+        savedGrindAllowanceMm.value = Number((savedGrindAllowanceMm.value + grindAllowance).toFixed(3))
+        grindAllowanceOn.value = false
+      }
       ElMessage.success('保存成功')
       await loadTubes()
     } else {
@@ -3910,6 +4006,9 @@ watch(
 }
 .db-row-btn:hover { background: #f5f7fa; color: #1478ff; border-color: #1478ff; }
 .db-row-btn.danger:hover { color: #f56c6c; border-color: #f56c6c; }
+.db-row-btn.db-text-btn { width: auto; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.db-row-btn.db-text-btn.danger { color: #f56c6c; border-color: #fbc4c4; background: #fef0f0; }
+.db-row-btn.db-text-btn.danger:hover { color: #fff; background: #f56c6c; border-color: #f56c6c; }
 
 /* Metrics & section table in left panel */
 .metrics { display: grid; gap: 8px; font-size: 12px; color: #606266; }

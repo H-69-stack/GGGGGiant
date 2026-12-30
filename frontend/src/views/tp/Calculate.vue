@@ -23,7 +23,7 @@
             若确认只是测量噪声，可人工放行后继续。
           </span>
           <el-button type="warning" size="small" :loading="qaAckLoading" @click="ackReview">
-            确认放行并继续
+            {{ qaAckLoading ? '放行处理中...' : '确认放行并继续' }}
           </el-button>
         </div>
       </el-alert>
@@ -92,7 +92,7 @@
             :on-change="handleStlChange"
           >
             <template #trigger>
-              <el-button type="primary" :loading="loadingProfile">上传STL并分析形线</el-button>
+              <el-button type="primary" :loading="loadingProfile">{{ loadingProfile ? '分析形线中...' : '上传STL并分析形线' }}</el-button>
             </template>
             <template #tip>
               <div class="el-upload__tip">DXF路径需上传STL提取形线（与老程序一致）</div>
@@ -122,17 +122,17 @@
           <h4>3D套模预览</h4>
           <p class="tip-text">基于管件外径轮廓数据生成的抽套模（旋转体），直接导出为STEP文件供CAD使用</p>
           <el-button type="primary" :loading="loadingViz3d" @click="generateMold">
-            生成套模
+            {{ loadingViz3d ? '套模生成中...' : '生成套模' }}
           </el-button>
           <div v-if="moldPreviewUrl" class="viz3d-container" style="margin-top:12px;">
             <StlViewer :url="moldPreviewUrl" :key="moldSessionId" height="500" color="#5B8DEE" />
           </div>
           <div v-if="moldSessionId" style="margin-top:8px; display:flex; gap:8px;">
             <el-button type="success" size="small" :loading="loadingMoldDownload" @click="downloadMold('step')">
-              下载 STEP
+              {{ loadingMoldDownload ? '下载中...' : '下载 STEP' }}
             </el-button>
             <el-button type="info" size="small" :loading="loadingMoldDownload" @click="downloadMold('stl')">
-              下载 STL
+              {{ loadingMoldDownload ? '下载中...' : '下载 STL' }}
             </el-button>
           </div>
         </div>
@@ -149,8 +149,8 @@
         </div>
 
         <el-form-item>
-          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="form.loadMode === 'dxf' ? !selectedFile : !selectedDesignId">加载管件</el-button>
-          <el-button type="success" @click="handleCalculate" :loading="loadingCalc" :disabled="tubeParams.length === 0 || !profileReady">计算</el-button>
+          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="form.loadMode === 'dxf' ? !selectedFile : !selectedDesignId">{{ loadingLoad ? '加载中...' : '加载管件' }}</el-button>
+          <el-button type="success" @click="handleCalculate" :loading="loadingCalc" :disabled="tubeParams.length === 0 || !profileReady">{{ loadingCalc ? '计算中...' : '计算' }}</el-button>
         </el-form-item>
       </el-form>
     </el-card>
@@ -160,8 +160,8 @@
         <div class="card-header">
           <span>计算结果</span>
           <div>
-            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">保存到模具数据库</el-button>
-            <el-button type="warning" size="small" @click="handleExport" :loading="loadingExport">导出ZIP</el-button>
+            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">{{ loadingSave ? '保存中...' : '保存到模具数据库' }}</el-button>
+            <el-button type="warning" size="small" @click="handleExport" :loading="loadingExport">{{ loadingExport ? '导出中...' : '导出ZIP' }}</el-button>
           </div>
         </div>
       </template>

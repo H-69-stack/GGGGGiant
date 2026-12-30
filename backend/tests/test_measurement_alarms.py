@@ -262,5 +262,64 @@ class CoverageGateTests(unittest.TestCase):
         self.assertIn("算法 A 或 C", str(ctx.exception))
 
 
+class ManualWallConfirmationClearTests(unittest.TestCase):
+    def test_confirm_wall_clears_wall_jump_alarm_and_resets_review(self):
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+
+        payload = {
+            "algorithm": "A",
+            "analysis_quality": {"warnings": ["既有提示"], "requires_review": False},
+            "sections_full": [row(0, 1.2439), row(1, 0.9000)],
+        }
+        attach_measurement_alarms(payload)
+        self.assertEqual(len(payload["analysis_quality"]["alarms"]), 1)
+        self.assertTrue(payload["analysis_quality"]["requires_review"])
+
+        payload["qa"] = {
+            "wall_thickness": {
+                "values": {"T1": 1.2, "TL1": 100.0},
+                "confirmed_at": "2026-12-29T15:30:00",
+            }
+        }
+        sync_wall_jump_alarms_with_manual_confirmation(payload)
+        self.assertEqual(payload["analysis_quality"]["alarms"], [])
+        self.assertEqual(payload["analysis_quality"]["warnings"], ["既有提示"])
+        self.assertFalse(payload["analysis_quality"]["requires_review"])
+        self.assertTrue(payload["analysis_quality"]["wall_jump_resolved_by_manual_confirm"])
+
+    def test_preserves_b_end_face_alarm_when_clearing_wall_jump(self):
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+
+        diag = fake_end_diagnostics(small_angle=0.0, large_angle=6.133)
+        payload = {
+            "algorithm": "B",
+            "analysis_quality": {"warnings": [], "requires_review": False, "end_face_diagnostics": diag},
+            "sections_full": [row(0, 1.2439), row(1, 0.9000)],
+            "qa": {"wall_thickness": {"values": {"T1": 1.2, "TL1": 100.0}}},
+        }
+        attach_measurement_alarms(payload)
+        sync_wall_jump_alarms_with_manual_confirmation(payload)
+        codes = [a["code"] for a in payload["analysis_quality"]["alarms"]]
+        self.assertEqual(codes, [CODE_B_END_FACE_TILT])
+        self.assertTrue(payload["analysis_quality"]["requires_review"])
+        self.assertEqual(len(payload["analysis_quality"]["warnings"]), 1)
+        self.assertIn("端面倾斜", payload["analysis_quality"]["warnings"][0])
+
+    def test_legacy_manual_segments_also_suppress_wall_jump_alarm(self):
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+
+        payload = {
+            "algorithm": "C",
+            "analysis_quality": {"warnings": [], "requires_review": False},
+            "sections_full": [row(0, 1.2), row(1, 0.85)],
+            "manual_segments": {"segments": [{"length": 100, "thickness": 1.2}]},
+        }
+        attach_measurement_alarms(payload)
+        sync_wall_jump_alarms_with_manual_confirmation(payload)
+        self.assertEqual(payload["analysis_quality"]["alarms"], [])
+        self.assertEqual(payload["analysis_quality"]["warnings"], [])
+        self.assertFalse(payload["analysis_quality"]["requires_review"])
+
+
 if __name__ == "__main__":
     unittest.main()

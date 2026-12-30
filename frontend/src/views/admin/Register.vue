@@ -83,7 +83,7 @@
         <el-form-item>
           <el-button type="primary" @click="handleRegister" :loading="loading"
             :disabled="!licenseValid" style="width: 100%;">
-            注册
+            {{ loading ? '注册中...' : '注册' }}
           </el-button>
         </el-form-item>
       </el-form>

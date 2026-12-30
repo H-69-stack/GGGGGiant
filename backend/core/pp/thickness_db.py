@@ -100,6 +100,7 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
                 ('source_file_path', 'TEXT'),
                 ('source_file_type', 'TEXT'),
                 ('analysis_payload', 'BLOB'),
+                ('summary_payload', 'BLOB'),
                 ('sections_count', 'INTEGER'),
                 ('algorithm', 'TEXT'),
                 # 来源：'pp' = 「管件模型分析」页保存的分析；'entity' = 一体化流水线
@@ -229,6 +230,7 @@ def init_database(db_path=DEFAULT_DB_PATH):
                 source_file_path TEXT,
                 source_file_type TEXT,
                 analysis_payload BLOB,
+                summary_payload BLOB,
                 sections_count INTEGER,
                 algorithm TEXT,
                 origin TEXT DEFAULT 'pp',
@@ -383,25 +385,63 @@ def delete_tube_data(tube_id, db_path=DEFAULT_DB_PATH):
         return False
 
 
+def tube_display_name_exists(
+    display_name: str,
+    *,
+    exclude_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> bool:
+    """检查 tube_analysis 表中是否已存在相同显示名称（忽略首尾空格）。"""
+    norm_name = str(display_name or '').strip()
+    if not norm_name:
+        return False
+    conn = init_database(db_path)
+    try:
+        cursor = conn.cursor()
+        if exclude_id is not None:
+            cursor.execute(
+                "SELECT 1 FROM tube_analysis "
+                "WHERE TRIM(COALESCE(display_name, file_name)) = ? AND id != ? LIMIT 1",
+                (norm_name, int(exclude_id)),
+            )
+        else:
+            cursor.execute(
+                "SELECT 1 FROM tube_analysis "
+                "WHERE TRIM(COALESCE(display_name, file_name)) = ? LIMIT 1",
+                (norm_name,),
+            )
+        return cursor.fetchone() is not None
+    finally:
+        conn.close()
+
+
 def delete_multiple_tube_data(tube_ids, db_path=DEFAULT_DB_PATH):
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
         deleted_count = 0
-        paths_to_remove: list[str] = []
+        paths_to_check: set[str] = set()
         for tube_id in tube_ids:
             cursor.execute(
                 "SELECT source_file_path FROM tube_analysis WHERE id = ?", (tube_id,)
             )
             row = cursor.fetchone()
             if row and row[0]:
-                paths_to_remove.append(row[0])
+                paths_to_check.add(row[0])
             cursor.execute("DELETE FROM tube_analysis WHERE id = ?", (tube_id,))
             if cursor.rowcount > 0:
                 deleted_count += 1
         conn.commit()
+        # 仅当没有其他记录共用同一源文件时，才删除磁盘上的源文件副本
+        paths_to_remove: list[str] = []
+        for p in paths_to_check:
+            cursor.execute(
+                "SELECT COUNT(1) FROM tube_analysis WHERE source_file_path = ?", (p,)
+            )
+            cnt_row = cursor.fetchone()
+            if not cnt_row or int(cnt_row[0] or 0) == 0:
+                paths_to_remove.append(p)
         conn.close()
-        # Best-effort cleanup of saved source files
         for p in paths_to_remove:
             try:
                 if p and os.path.exists(p):
@@ -499,6 +539,64 @@ def find_tubes_by_display_name(display_name, db_path=DEFAULT_DB_PATH):
         return []
 
 
+_SUMMARY_STRIP_KEYS = ('outer_2d', 'inner_2d', 'outline_3d', 'inner_outline_3d', 'outline')
+
+
+def compact_sections_for_summary(sections_full, *, keep_max_outer_2d: int = 8) -> list:
+    """精简截面列表：剔除大体积 2D/3D 轮廓点云，仅保留最大周长前 N 站与首尾站的 outer_2d。"""
+    if not isinstance(sections_full, list) or not sections_full:
+        return []
+    keep_idx: set[int] = set()
+    if keep_max_outer_2d > 0:
+        keep_idx.add(0)
+        keep_idx.add(len(sections_full) - 1)
+        ranked = []
+        for idx, row in enumerate(sections_full):
+            if not isinstance(row, dict) or row.get('end_straight_segment') or not row.get('outer_2d'):
+                continue
+            try:
+                per = float(row.get('perimeter') or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if per > 0:
+                ranked.append((per, idx))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        for _per, idx in ranked[: int(keep_max_outer_2d)]:
+            keep_idx.add(idx)
+
+    out = []
+    for idx, row in enumerate(sections_full):
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        if idx in keep_idx:
+            out.append({k: v for k, v in row.items() if k not in ('inner_2d', 'outline_3d', 'inner_outline_3d', 'outline')})
+        else:
+            out.append({k: v for k, v in row.items() if k not in _SUMMARY_STRIP_KEYS})
+    return out
+
+
+_SUMMARY_VERSION = 2
+
+
+def build_summary_payload(payload: dict) -> dict:
+    """构造供工艺优化/扩口/压扁/压弯秒读的轻量摘要（~300–900 KB）。"""
+    if not isinstance(payload, dict):
+        return {}
+    summary = dict(payload)
+    summary['mesh_data'] = None
+    summary.pop('sections_dense', None)
+    summary.pop('stp_sections', None)
+    summary.pop('sections', None)
+    summary['sections_full'] = compact_sections_for_summary(payload.get('sections_full') or [], keep_max_outer_2d=8)
+    for extra_key in ('stp_sections_full', 'measured_sections_full'):
+        if isinstance(payload.get(extra_key), list):
+            summary[extra_key] = compact_sections_for_summary(payload[extra_key], keep_max_outer_2d=8)
+    summary['is_summary_payload'] = True
+    summary['summary_version'] = _SUMMARY_VERSION
+    return summary
+
+
 def save_full_analysis(
     file_name: str,
     display_name: str,
@@ -521,12 +619,17 @@ def save_full_analysis(
       - ``(row_id, None)`` on success (row_id > 0)
       - ``(-1, str)`` on failure with a concise, user-facing error message
     """
+    norm_display_name = str(display_name or file_name or '').strip()
+    if norm_display_name and tube_display_name_exists(norm_display_name, db_path=db_path):
+        return -1, f'名称「{norm_display_name}」已存在，请更换名称或先删除旧记录'
+
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
 
         try:
-            blob = pickle.dumps(payload)
+            blob = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+            summary_blob = pickle.dumps(build_summary_payload(payload), protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as exc:
             logger.exception("序列化 payload 失败")
             return -1, f'序列化数据失败：{type(exc).__name__}: {exc}'
@@ -548,15 +651,15 @@ def save_full_analysis(
             INSERT INTO tube_analysis
                 (file_name, file_hash, centerline_length, actual_z_length,
                  segments, volume, display_name, source_file_path,
-                 source_file_type, analysis_payload, sections_count, algorithm,
+                 source_file_type, analysis_payload, summary_payload, sections_count, algorithm,
                  origin, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 file_name, file_hash, centerline_length, actual_z_length,
                 json.dumps(segments, ensure_ascii=False) if segments else None,
-                volume, display_name, source_file_path, source_file_type,
-                blob, sections_count, algorithm,
+                volume, norm_display_name or display_name, source_file_path, source_file_type,
+                blob, summary_blob, sections_count, algorithm,
                 str(origin or 'pp'), _now_local_sql(),
             ),
         )
@@ -622,6 +725,68 @@ def get_full_analysis(tube_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | No
         return None
 
 
+def get_summary_analysis(tube_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | None:
+    """读取轻量摘要分析记录（< 15 ms）；历史记录缺失摘要时自动回填。"""
+    try:
+        conn = init_database(db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, file_name, COALESCE(display_name, file_name), "
+            "source_file_path, source_file_type, summary_payload, "
+            "centerline_length, actual_z_length, volume, segments, created_at "
+            "FROM tube_analysis WHERE id = ?",
+            (tube_id,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return None
+
+        (id_, file_name, display_name, source_path, source_type, summary_blob,
+         centerline_length, actual_z_length, volume, segments_json, created_at) = row
+
+        if summary_blob is not None:
+            try:
+                results = pickle.loads(summary_blob)
+                if isinstance(results, dict) and int(results.get('summary_version') or 0) >= _SUMMARY_VERSION:
+                    return {
+                        'id': int(id_),
+                        'file_name': file_name,
+                        'display_name': display_name,
+                        'source_file_path': source_path,
+                        'source_file_type': source_type,
+                        'centerline_length': centerline_length or 0.0,
+                        'actual_z_length': actual_z_length or 0.0,
+                        'volume': volume or 0.0,
+                        'segments': json.loads(segments_json) if segments_json else {},
+                        'created_at': created_at,
+                        'results': results,
+                    }
+            except Exception as exc:
+                logger.warning("解 pickle summary_payload 失败，回退全量读取: %s", exc)
+
+        # 历史记录无 summary_payload：读一次全量并顺手回填
+        full = get_full_analysis(tube_id, db_path)
+        if full is None:
+            return None
+        full_results = full.get('results')
+        if isinstance(full_results, dict):
+            summary = build_summary_payload(full_results)
+            try:
+                s_blob = pickle.dumps(summary, protocol=pickle.HIGHEST_PROTOCOL)
+                conn2 = init_database(db_path)
+                conn2.execute("UPDATE tube_analysis SET summary_payload = ? WHERE id = ?", (s_blob, tube_id))
+                conn2.commit()
+                conn2.close()
+            except Exception as bf_exc:  # noqa: BLE001
+                logger.debug("回填 summary_payload 失败 tube_id=%s: %s", tube_id, bf_exc)
+            full['results'] = summary
+        return full
+    except Exception as exc:
+        logger.error("get_summary_analysis 失败: %s", exc)
+        return None
+
+
 def acknowledge_review(tube_id: int, *, note: str = "", db_path: str = DEFAULT_DB_PATH) -> bool:
     """Mark a stored measurement's minor review flags as human-acknowledged.
 
@@ -645,9 +810,10 @@ def acknowledge_review(tube_id: int, *, note: str = "", db_path: str = DEFAULT_D
         if note:
             quality['review_acknowledged_note'] = str(note)[:500]
         payload['analysis_quality'] = quality
+        summary_blob = pickle.dumps(build_summary_payload(payload), protocol=pickle.HIGHEST_PROTOCOL)
         cursor.execute(
-            "UPDATE tube_analysis SET analysis_payload = ? WHERE id = ?",
-            (pickle.dumps(payload), tube_id),
+            "UPDATE tube_analysis SET analysis_payload = ?, summary_payload = ? WHERE id = ?",
+            (pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL), summary_blob, tube_id),
         )
         conn.commit()
         conn.close()
@@ -658,15 +824,18 @@ def acknowledge_review(tube_id: int, *, note: str = "", db_path: str = DEFAULT_D
 
 
 def rename_tube(tube_id: int, new_display_name: str, db_path: str = DEFAULT_DB_PATH) -> bool:
-    """Update the display_name column for a saved tube."""
-    if not new_display_name:
+    """Update the display_name column for a saved tube (forbids duplicates)."""
+    norm_name = str(new_display_name or '').strip()
+    if not norm_name:
         return False
+    if tube_display_name_exists(norm_name, exclude_id=int(tube_id), db_path=db_path):
+        raise ValueError(f'名称「{norm_name}」已存在，请更换名称')
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE tube_analysis SET display_name = ? WHERE id = ?",
-            (new_display_name.strip(), tube_id),
+            (norm_name, int(tube_id)),
         )
         ok = cursor.rowcount > 0
         conn.commit()

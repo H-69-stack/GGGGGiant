@@ -115,8 +115,8 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleUpdate" :loading="updating">确认</el-button>
+        <el-button data-press-only="true" @click="editDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="handleUpdate" :loading="updating">{{ updating ? '提交中...' : '确认' }}</el-button>
       </template>
     </el-dialog>
   </div>

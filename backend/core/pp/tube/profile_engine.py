@@ -428,6 +428,8 @@ def analyze_profile_tube(
     use_gpu: Optional[bool] = None,
     profile_reference: str = "shorter",
     compute_backend: Optional[str] = None,
+    preloaded_shape=None,
+    on_gpu_dispatch: Optional[Callable[[], None]] = None,
 ) -> dict:
     """独立算法 A 主入口：沿 xOy 交线中选定基准型线（默认较短，可选上/下）的法向截面测得完整管件数据。"""
     started = time.monotonic()
@@ -441,7 +443,7 @@ def analyze_profile_tube(
 
     ref_mode = normalize_profile_reference(profile_reference)
     _progress(progress_callback, 3, "算法 A：提取 xOy 交线上/下型线...")
-    shape = read_shape(file_path)
+    shape = preloaded_shape if preloaded_shape is not None else read_shape(file_path)
     plines = extract_xoy_profile_lines(shape, profile_reference=ref_mode)
     ref_side = plines["reference_side"]
     ref_pts = np.asarray(plines[ref_side]["points"], dtype=float)
@@ -481,6 +483,7 @@ def analyze_profile_tube(
         compute_backend=compute_backend,
         progress_callback=progress_callback, progress_lo=12.0, progress_hi=90.0,
         label="算法A截面测量",
+        on_gpu_dispatch=on_gpu_dispatch,
     )
     from . import backend_state
     resolved_backend, _backend_source = backend_state.resolve_compute_backend(

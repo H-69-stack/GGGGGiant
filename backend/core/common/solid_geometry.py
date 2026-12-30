@@ -21,6 +21,7 @@ from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeRevol
 from OCP.Bnd import Bnd_Box
 from OCP.GC import GC_MakeSegment
 from OCP.GProp import GProp_GProps
+from OCP.Geom import Geom_BSplineCurve
 from OCP.GeomAPI import GeomAPI_Interpolate, GeomAPI_PointsToBSpline
 from OCP.GeomAbs import GeomAbs_C2
 from OCP.IFSelect import IFSelect_RetDone
@@ -376,6 +377,139 @@ def _densify_flare_segment(z_seg, r_seg, axis_key):
         z_dense[-1], r_dense[-1] = float(z_arr[-1]), float(r_arr[-1])
         return z_dense, r_dense
     return z_arr, r_arr
+
+
+def revolve_curve_to_solid(curve, axis='x'):
+    """将给定的轴向母线曲线绕指定坐标轴完整回转 2π，生成严格 3 面闭合实体。"""
+    axis_key = str(axis or 'x').strip().lower()
+    if axis_key not in ('x', 'z'):
+        raise ValueError('回转轴向仅支持 x 或 z')
+
+    u0 = float(curve.FirstParameter())
+    u1 = float(curve.LastParameter())
+    p_outer_start = curve.Value(u0)
+    p_outer_end = curve.Value(u1)
+
+    if axis_key == 'x':
+        x_start, r_start = float(p_outer_start.X()), float(p_outer_start.Z())
+        x_end, r_end = float(p_outer_end.X()), float(p_outer_end.Z())
+    else:
+        x_start, r_start = float(p_outer_start.Z()), float(p_outer_start.X())
+        x_end, r_end = float(p_outer_end.Z()), float(p_outer_end.X())
+
+    if (
+        not np.isfinite(x_start)
+        or not np.isfinite(x_end)
+        or not np.isfinite(r_start)
+        or not np.isfinite(r_end)
+        or r_start <= 0.0
+        or r_end <= 0.0
+    ):
+        raise ValueError('壁厚过大，芯轴半径必须大于零')
+    if abs(x_end - x_start) <= 1e-8:
+        raise ValueError('回转母线轴向长度不足')
+
+    e_outer = BRepBuilderAPI_MakeEdge(curve).Edge()
+    p_ax_start = _axial_pnt(x_start, 0.0, axis_key)
+    p_ax_end = _axial_pnt(x_end, 0.0, axis_key)
+
+    wire = BRepBuilderAPI_MakeWire()
+    wire.Add(e_outer)
+    wire.Add(BRepBuilderAPI_MakeEdge(p_outer_end, p_ax_end).Edge())
+    wire.Add(BRepBuilderAPI_MakeEdge(p_ax_end, p_ax_start).Edge())
+    wire.Add(BRepBuilderAPI_MakeEdge(p_ax_start, p_outer_start).Edge())
+    if not wire.IsDone():
+        raise ValueError('芯轴回转截面线框闭合失败')
+
+    face = BRepBuilderAPI_MakeFace(wire.Wire(), True)
+    if not face.IsDone():
+        raise ValueError('芯轴回转截面成面失败')
+    rev_axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0) if axis_key == 'x' else gp_Dir(0, 0, 1))
+    builder = BRepPrimAPI_MakeRevol(face.Face(), rev_axis)
+    return valid_solid(builder.Shape())
+
+
+def sample_axial_curve_radii(curve, x_vals, axis='x'):
+    """在回转母线上密集采样并插值求取指定轴向坐标处的精确几何半径。"""
+    axis_key = str(axis or 'x').strip().lower()
+    if axis_key not in ('x', 'z'):
+        raise ValueError('回转轴向仅支持 x 或 z')
+    xs_target = np.asarray(x_vals, dtype=float)
+    if xs_target.ndim != 1 or len(xs_target) == 0:
+        raise ValueError('轴向采样坐标无效')
+
+    u0 = float(curve.FirstParameter())
+    u1 = float(curve.LastParameter())
+    n_samples = max(401, int(len(xs_target)) * 4)
+    us = np.linspace(u0, u1, n_samples)
+    xs = np.empty(n_samples, dtype=float)
+    rs = np.empty(n_samples, dtype=float)
+    for idx, u_val in enumerate(us):
+        pt = curve.Value(float(u_val))
+        if axis_key == 'x':
+            xs[idx] = float(pt.X())
+            rs[idx] = float(pt.Z())
+        else:
+            xs[idx] = float(pt.Z())
+            rs[idx] = float(pt.X())
+
+    order = np.argsort(xs)
+    xs = xs[order]
+    rs = rs[order]
+    out = np.interp(xs_target, xs, rs)
+    # 严格锁定首尾端点精确值
+    p0 = curve.Value(u0)
+    p1 = curve.Value(u1)
+    x0, r0 = (float(p0.X()), float(p0.Z())) if axis_key == 'x' else (float(p0.Z()), float(p0.X()))
+    x1, r1 = (float(p1.X()), float(p1.Z())) if axis_key == 'x' else (float(p1.Z()), float(p1.X()))
+    if x1 < x0:
+        x0, r0, x1, r1 = x1, r1, x0, r0
+    out = np.where(np.isclose(xs_target, x0, atol=1e-9, rtol=0.0), r0, out)
+    out = np.where(np.isclose(xs_target, x1, atol=1e-9, rtol=0.0), r1, out)
+    return out
+
+
+def offset_axial_curve_radius(curve, delta_r, axis='x'):
+    """将轴向回转母线沿径向统一平移 delta_r（常数壁厚时严格满足 R_m(x) = R_c(x) + delta_r）。"""
+    axis_key = str(axis or 'x').strip().lower()
+    if axis_key not in ('x', 'z'):
+        raise ValueError('回转轴向仅支持 x 或 z')
+    shift = float(delta_r)
+    if not np.isfinite(shift):
+        raise ValueError('径向偏置量必须是有限数值')
+
+    u0 = float(curve.FirstParameter())
+    u1 = float(curve.LastParameter())
+    if isinstance(curve, Geom_BSplineCurve):
+        bs_copy = curve.Copy()
+        for i in range(1, bs_copy.NbPoles() + 1):
+            pt = bs_copy.Pole(i)
+            if axis_key == 'x':
+                new_r = float(pt.Z()) + shift
+                bs_copy.SetPole(i, gp_Pnt(float(pt.X()), float(pt.Y()), new_r))
+            else:
+                new_r = float(pt.X()) + shift
+                bs_copy.SetPole(i, gp_Pnt(new_r, float(pt.Y()), float(pt.Z())))
+        result_curve = bs_copy
+    else:
+        p0 = curve.Value(u0)
+        p1 = curve.Value(u1)
+        if axis_key == 'x':
+            np0 = gp_Pnt(float(p0.X()), float(p0.Y()), float(p0.Z()) + shift)
+            np1 = gp_Pnt(float(p1.X()), float(p1.Y()), float(p1.Z()) + shift)
+        else:
+            np0 = gp_Pnt(float(p0.X()) + shift, float(p0.Y()), float(p0.Z()))
+            np1 = gp_Pnt(float(p1.X()) + shift, float(p1.Y()), float(p1.Z()))
+        result_curve = GC_MakeSegment(np0, np1).Value()
+
+    # 检查密集采样半径与所有 B 样条控制点（预防控制点或曲线段越过回转轴）
+    sample_us = np.linspace(float(result_curve.FirstParameter()), float(result_curve.LastParameter()), 257)
+    for u_val in sample_us:
+        pt = result_curve.Value(float(u_val))
+        rad = float(pt.Z()) if axis_key == 'x' else float(pt.X())
+        if not np.isfinite(rad) or rad <= 0.0:
+            raise ValueError('壁厚过大，芯轴半径必须大于零')
+    return result_curve
 
 
 def revolve_smooth_mandrel(flare_z, flare_r, ext_before=None, ext_after=None, fillet_mm=4.0, axis='x', return_info=False):

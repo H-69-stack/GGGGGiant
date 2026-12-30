@@ -1,7 +1,8 @@
-"""把读取到的壁厚和外周长改成预留研磨后的值。
+"""把生效的壁厚数据叠加预留研磨余量（外径周长保持不变）。
 
-内径不变：壁厚加上余量，外径增加两倍余量。
-保存的仍是外径周长，等于 π ×（原直径 + 2×余量）。
+研磨余量只增加壁厚：壁厚 = 原壁厚 + 余量；外径周长不修改。
+自动读取形线与人工测量形线保存后的生效数据均统一叠加壁厚，并记录
+``grind_allowance_mm`` 防止重新加载后再保存时重复累加。
 """
 import math
 
@@ -15,29 +16,22 @@ def _positive_number(value):
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
         return None
     return number
 
 
 def apply_grind_allowance(results: dict, allowance_mm) -> None:
-    """就地修改即将保存并传给后续工艺的周长和壁厚。字段名不变。"""
+    """就地为即将保存并传给后续工艺的壁厚叠加余量（外径周长不变）。"""
     allowance = _positive_number(allowance_mm)
     if allowance is None or not isinstance(results, dict):
         return
-    delta_perimeter = 2.0 * math.pi * allowance
 
     def thicker(value):
         number = _positive_number(value)
         if number is None:
             return value
         return round(number + allowance, 3)
-
-    def wider(value):
-        number = _positive_number(value)
-        if number is None:
-            return value
-        return round(number + delta_perimeter, 3)
 
     seen = set()
     for key in ('wall_thickness_data', 'centerline_perimeter_data'):
@@ -50,8 +44,6 @@ def apply_grind_allowance(results: dict, allowance_mm) -> None:
                 continue
             if '壁厚(mm)' in row:
                 row['壁厚(mm)'] = thicker(row.get('壁厚(mm)'))
-            if '外径周长(mm)' in row:
-                row['外径周长(mm)'] = wider(row.get('外径周长(mm)'))
 
     manual = results.get('manual_segments')
     if isinstance(manual, dict):
@@ -62,12 +54,8 @@ def apply_grind_allowance(results: dict, allowance_mm) -> None:
             if isinstance(point, dict) and 'wall_thickness' in point:
                 point['wall_thickness'] = thicker(point.get('wall_thickness'))
         for point in manual.get('perimeter_curve') or []:
-            if not isinstance(point, dict):
-                continue
-            if 'wall_thickness' in point:
+            if isinstance(point, dict) and 'wall_thickness' in point:
                 point['wall_thickness'] = thicker(point.get('wall_thickness'))
-            if 'perimeter' in point:
-                point['perimeter'] = wider(point.get('perimeter'))
 
     qa = results.get('qa')
     wall_info = qa.get('wall_thickness') if isinstance(qa, dict) else None
@@ -79,3 +67,12 @@ def apply_grind_allowance(results: dict, allowance_mm) -> None:
             for key in _THICKNESS_KEYS:
                 if key in data:
                     data[key] = thicker(data.get(key))
+
+    segments = results.get('segments')
+    if isinstance(segments, dict):
+        for key in _THICKNESS_KEYS:
+            if key in segments:
+                segments[key] = thicker(segments.get(key))
+
+    prev = _positive_number(results.get('grind_allowance_mm')) or 0.0
+    results['grind_allowance_mm'] = round(prev + allowance, 3)

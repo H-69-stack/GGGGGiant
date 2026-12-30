@@ -3,10 +3,10 @@
     <div class="toolbar">
       <div class="tb-group">
         <span class="tb-label">视角</span>
-        <el-button size="small" @click="setCamera('iso')">3D 等轴测</el-button>
-        <el-button size="small" @click="setCamera('xoy')">xOy 正视</el-button>
-        <el-button size="small" @click="setCamera('xoz')">xOz 俯视</el-button>
-        <el-button size="small" @click="setCamera('yoz')">yOz 端视</el-button>
+        <el-button size="small" data-press-only="true" @click="setCamera('iso')">3D 等轴测</el-button>
+        <el-button size="small" data-press-only="true" @click="setCamera('xoy')">xOy 正视</el-button>
+        <el-button size="small" data-press-only="true" @click="setCamera('xoz')">xOz 俯视</el-button>
+        <el-button size="small" data-press-only="true" @click="setCamera('yoz')">yOz 端视</el-button>
       </div>
       <div class="tb-group">
         <el-checkbox v-if="hasPartingLines" v-model="splitWalls" size="small">分色外壁</el-checkbox>

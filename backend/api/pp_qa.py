@@ -315,12 +315,15 @@ def qa_confirm_wall_length():
             confirmed_by=data.get("confirmed_by") or "",
         )
         _store(sess, qa)
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+        sync_wall_jump_alarms_with_manual_confirmation(sess["results"])
         payload = {
             "success": True,
             "qa": qa,
             "summary": qa_summary(qa),
             "length_validation": qa.get("length_validation"),
             "centerline_length": process_length(sess["results"]),
+            "analysis_quality": sess["results"].get("analysis_quality"),
         }
         if (qa.get("length_validation") or {}).get("status") == "ambiguous_end":
             payload["needs_side"] = True

@@ -482,6 +482,9 @@ def build_mandrel_solid(
     alignment_info: Optional[dict[str, Any]] = None,
     progress: Optional[Callable[[str], None]] = None,
     include_preview: bool = False,
+    pool: Any = None,
+    preloaded_tube: Any = None,
+    pre_extracted_bore: Optional[dict[str, Any]] = None,
 ) -> MandrelResult:
     """从原始 STEP 空心管件提取内腔并重建 3 面整面芯轴（默认对齐至外径型腔标准坐标系）。"""
     from .continuous_wall import fit_continuous_wall, verify_fit
@@ -496,14 +499,35 @@ def build_mandrel_solid(
 
     emit = lambda msg: _emit(progress, msg)
     try:
-        emit("正在读取管件并识别贯通内腔…")
-        raw_bytes = path.read_bytes()
-        tube = read_solid(raw_bytes)
-        bore, rims, axis, cap_types, inner_faces = extract_bore(tube, emit)
+        raw_bytes = None
+        if pre_extracted_bore is not None:
+            bore = pre_extracted_bore["bore_solid"]
+            rims = pre_extracted_bore["rims"]
+            axis = pre_extracted_bore["axis"]
+            cap_types = pre_extracted_bore["cap_types"]
+            inner_faces = pre_extracted_bore["inner_faces"]
+            pre_submitted = pre_extracted_bore.get("pre_submitted")
+        else:
+            if preloaded_tube is not None:
+                tube = preloaded_tube
+            else:
+                emit("正在读取管件并识别贯通内腔…")
+                raw_bytes = path.read_bytes()
+                tube = read_solid(raw_bytes)
+            bore, rims, axis, cap_types, inner_faces = extract_bore(tube, emit)
+            pre_submitted = None
         fit = None
         solid = bore
+        bore_brep_path = pre_submitted.get("bore_brep_path") if isinstance(pre_submitted, dict) else None
         if inner_faces != 1 or len(list(subshapes(bore, TopAbs_FACE))) != 3:
-            fit = fit_continuous_wall(bore, rims, axis, emit)
+            fit = fit_continuous_wall(
+                bore,
+                rims,
+                axis,
+                emit,
+                pool=pool,
+                pre_submitted_slices=pre_submitted,
+            )
             solid = fit[0]
 
         resolved_alignment = alignment_info
@@ -513,6 +537,8 @@ def build_mandrel_solid(
             if alignment_trsf is None:
                 from core.rfm.outer_envelope import compute_tube_alignment
 
+                if raw_bytes is None:
+                    raw_bytes = path.read_bytes()
                 alignment_trsf, resolved_alignment = compute_tube_alignment(raw_bytes, progress=emit)
             if alignment_trsf is not None:
                 active_trsf = alignment_trsf
@@ -547,7 +573,13 @@ def build_mandrel_solid(
                 if len(restored_solids) != 1:
                     raise MandrelError("芯轴拟合偏差核对逆变换失败。")
                 verify_solid = TopoDS.Solid_s(restored_solids[0])
-            metrics = verify_fit(verify_solid, fit, emit)
+            metrics = verify_fit(
+                verify_solid,
+                fit,
+                emit,
+                pool=pool,
+                bore_brep_path=bore_brep_path,
+            )
 
         preview_data = build_mandrel_preview_payload(reloaded) if include_preview else None
         edge_count = len(list(subshapes(reloaded, TopAbs_EDGE)))

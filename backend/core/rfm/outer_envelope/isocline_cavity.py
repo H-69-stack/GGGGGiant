@@ -184,22 +184,63 @@ def trace_isoclines(solid):
                    "isocline_cell_count": (spline.NbUKnots() - 1) * (spline.NbVKnots() - 1)}
 
 
-def build_cavity(solid, progress=None):
+def build_cavity(solid, progress=None, *, pool=None, env_brep_path=None):
     caps = terminal_data(solid)
     left, right = [cap[0] for cap in caps]
     ends = np.array([.0005, .0015, .003, .006, .01, .014, .02, .024, .029, .035, .04, .046,
                      .052, .058, .067, .076, .085, .095])
     stations = np.unique(np.r_[np.linspace(0., 1., 97), ends, 1 - ends])
-    rings = []
+    rings = [None] * len(stations)
+
+    interior_tasks = []
     for i, t in enumerate(stations):
-        if i % 12 == 0 and progress is not None:
-            progress(f"正在沿原外壁构造三面型腔（{i + 1}/{len(stations)} 个截面）…")
         plane = (1 - t) * left + t * right
         if t in (0., 1.):
             profile = outer_loop(caps[int(t)][1], .00012)
+            ring = sample_ring(profile, 384)
+            ring[:, 0] = plane[0] + ring[:, 1:] @ plane[1:]
+            rings[i] = ring
         else:
+            interior_tasks.append((i, plane))
+
+    used_parallel = False
+    if pool is not None and getattr(pool, "enabled", False) and interior_tasks:
+        try:
+            from core.rfm.shaping_parallel import _worker_outer_slices, dump_brep_file
+
+            brep_path = env_brep_path or pool.temp_path("outer_envelope.binbrep")
+            if not env_brep_path:
+                dump_brep_file(solid, brep_path)
+            if progress is not None:
+                progress(f"正在并行沿原外壁构造三面型腔（{len(interior_tasks)} 个内站，{pool.workers} 进程）…")
+            futures = pool.submit_chunked(
+                _worker_outer_slices,
+                (brep_path,),
+                interior_tasks,
+                multiplier=2,
+            )
+            done = 0
+            for fut in futures:
+                chunk_out = fut.result()
+                for idx, ring in chunk_out:
+                    rings[idx] = ring
+                    done += 1
+                if progress is not None:
+                    progress(f"正在沿原外壁构造三面型腔（{done + 2}/{len(stations)} 个截面）…")
+            used_parallel = all(r is not None for r in rings)
+        except Exception as exc:  # noqa: BLE001 - 并行异常自动回退串行
+            pool.disable(f"外径切片并行失败：{exc}")
+            used_parallel = False
+
+    if not used_parallel:
+        for seq, (i, plane) in enumerate(interior_tasks):
+            if rings[i] is not None:
+                continue
+            if seq % 12 == 0 and progress is not None:
+                progress(f"正在沿原外壁构造三面型腔（{i + 1}/{len(stations)} 个截面）…")
             profile = cut_profile(solid, plane, .00012)
-        ring = sample_ring(profile, 384)
-        ring[:, 0] = plane[0] + ring[:, 1:] @ plane[1:]
-        rings.append(ring)
+            ring = sample_ring(profile, 384)
+            ring[:, 0] = plane[0] + ring[:, 1:] @ plane[1:]
+            rings[i] = ring
+
     return cap_wall(periodic_wall(np.array(rings), stations), caps)

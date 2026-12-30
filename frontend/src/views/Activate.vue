@@ -60,7 +60,7 @@
           style="width: 100%"
           @click="handleActivate"
         >
-          激活并进入软件
+          {{ loading ? '激活中...' : '激活并进入软件' }}
         </el-button>
       </el-form>
     </div>

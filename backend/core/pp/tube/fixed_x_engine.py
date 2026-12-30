@@ -47,6 +47,7 @@ def measure_custom_planes(
     progress_lo: float = 12.0,
     progress_hi: float = 88.0,
     label: str = "自定义平面切面",
+    on_gpu_dispatch: Optional[Callable[[], None]] = None,
 ):
     """Cut all requested planes on the resolved compute backend.
 
@@ -100,6 +101,11 @@ def measure_custom_planes(
                     raise RuntimeError("GPU 切管服务不可用，且已禁用回退")
                 fallback_reason = "GPU 自定义切面服务不可用，已回退本地多进程 OCP"
             else:
+                if on_gpu_dispatch is not None:
+                    try:
+                        on_gpu_dispatch()
+                    except Exception:  # noqa: BLE001
+                        logger.debug("on_gpu_dispatch 回调异常（忽略）", exc_info=True)
                 payload = plugin.section_planes_stp(
                     file_path, requests, progress_callback=progress_callback
                 )
@@ -344,9 +350,11 @@ def analyze_fixed_x_tube(
     progress_callback: Optional[Callable[[int, str], None]] = None,
     use_gpu: Optional[bool] = None,
     compute_backend: Optional[str] = None,
+    preloaded_shape=None,
+    on_gpu_dispatch: Optional[Callable[[], None]] = None,
 ) -> dict:
     started = time.monotonic()
-    shape = read_shape(file_path)
+    shape = preloaded_shape if preloaded_shape is not None else read_shape(file_path)
     # End-face suitability is no longer a hard precondition: a non-standard
     # or tilted end is measured with fixed-X stations as reference data and
     # reported as a red alarm after the measurement completes.  The diagnostic
@@ -368,6 +376,7 @@ def analyze_fixed_x_tube(
         file_path, shape, planes, stations=(x_max - xs).tolist(), use_gpu=use_gpu,
         compute_backend=compute_backend,
         progress_callback=progress_callback, label="算法B固定X切面",
+        on_gpu_dispatch=on_gpu_dispatch,
     )
     from . import backend_state
     resolved_backend, _backend_source = backend_state.resolve_compute_backend(

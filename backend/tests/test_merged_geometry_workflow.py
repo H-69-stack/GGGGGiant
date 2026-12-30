@@ -67,10 +67,15 @@ def test_save_confirmed_qa_and_wall_curve_preserves_measured_sections(tmp_path, 
     assert response.status_code == 200, response.json
     saved = get_full_analysis(response.json['tube_id'], api.PP_TUBE_DB)['results']
     assert saved['sections_full'] == sections
+    # 权威外径周长来自 qa.final_profile，不被 manual_segments.perimeter_curve 覆写；
+    # 壁厚采用确认后的 manual_segments.final_curve，并分区留存第一套与第二套数据。
     assert saved['wall_thickness_data'][0]['壁厚(mm)'] == 1.8
     assert saved['wall_thickness_data'][0]['x_length'] > 29.9
     assert saved['wall_thickness_data'][0]['y_length'] > 19.9
-    assert saved['wall_thickness_data'][0]['外径周长(mm)'] > sections[0]['perimeter']
+    assert saved['wall_thickness_data'][0]['外径周长(mm)'] == pytest.approx(cp[0]['外径周长(mm)'], abs=1e-3)
+    assert saved['raw_measurement']['wall_thickness_data'][0]['壁厚(mm)'] == cp[0]['壁厚(mm)']
+    assert saved['saved_process_data']['wall_thickness_data'][0]['壁厚(mm)'] == 1.8
+    assert saved['saved_process_data']['centerline_perimeter_data'][0]['外径周长(mm)'] == pytest.approx(cp[0]['外径周长(mm)'], abs=1e-3)
 
 
 def test_upstream_tp_dn_mapping_remains_in_effect():

@@ -34,7 +34,7 @@
           :on-change="onShapingStepPick"
         >
           <el-button type="primary" plain size="small" :loading="shapingUploading">
-            {{ shapingUploadName || rfmStore.hasSession ? '上传 / 覆盖源 STEP' : '选择 .stp / .step 文件' }}
+            {{ shapingUploading ? '上传解析中...' : (shapingUploadName || rfmStore.hasSession ? '上传 / 覆盖源 STEP' : '选择 .stp / .step 文件') }}
           </el-button>
         </el-upload>
         <el-tag v-if="shapingUploadName" type="success" size="small">
@@ -42,6 +42,9 @@
         </el-tag>
         <el-tag v-else-if="rfmStore.hasSession && designSourceName" type="info" size="small">
           当前关联源文件：{{ designSourceName }}
+        </el-tag>
+        <el-tag v-if="shapingCacheTag" :type="shapingCacheTag.type" size="small" effect="plain">
+          {{ shapingCacheTag.text }}
         </el-tag>
         <span class="entity-route-hint">
           直接基于原始 STEP 管件外壁提取与分型重建；若当前设计未关联原始 STEP 或原件为 STL，请在本页直接上传 .stp / .step 文件。
@@ -128,11 +131,11 @@
       />
       <MoldOutputOptions :config="config" />
       <div style="margin-top:12px; display:flex; gap:8px">
-        <el-button type="primary" @click="handleGenerate" :loading="generating" :disabled="generateBlocked">
-          {{ props.operation === 'belling' ? '生成芯轴与型腔' : props.operation === 'shaping' ? '生成外径型腔与芯轴' : '生成模型' }}
+        <el-button type="primary" @click="handleGenerate(false)" :loading="generating" :disabled="generateBlocked">
+          {{ generating ? '模型生成中...' : (props.operation === 'belling' ? '生成芯轴与型腔' : props.operation === 'shaping' ? '生成外径型腔与芯轴' : '生成模型') }}
         </el-button>
         <el-button v-if="sessionReady" @click="regenerate" :loading="generating" :disabled="generateBlocked">
-          重新生成
+          {{ generating ? '重新生成中...' : '重新生成' }}
         </el-button>
       </div>
     </el-card>
@@ -279,7 +282,7 @@
       </div>
       <div v-else-if="props.operation === 'belling'">
         <p v-if="mandrelInfo && activePreviewTab === 'mandrel'">
-          芯轴：型线区间 {{ mandrelInfo.profile_interval_mm[0].toFixed(3) }}～{{ mandrelInfo.profile_interval_mm[1].toFixed(3) }} mm；实际长度 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm<template v-if="mandrelInfo.large_end_straight_mm > 0">；已剔除大端直管段 {{ mandrelInfo.large_end_straight_mm.toFixed(3) }} mm</template><template v-if="mandrelInfo.transition_length_mm > 0">；交界圆角 {{ mandrelInfo.transition_length_mm.toFixed(1) }} mm</template>。
+          芯轴：有效全长 {{ mandrelInfo.model_length_mm.toFixed(3) }} mm（基于扩口型腔等长生成）；首端直径 {{ mandrelInfo.diameters_mm[0].toFixed(3) }} mm；末端直径 {{ mandrelInfo.diameters_mm.at(-1).toFixed(3) }} mm；壁厚模式：{{ mandrelInfo.wall_thickness_source === 'constant' ? '扩口工作段统一壁厚' : '逐站壁厚数据（图1来源）' }}<template v-if="mandrelInfo.large_end_straight_mm > 0">；已剔除大端直管段 {{ mandrelInfo.large_end_straight_mm.toFixed(3) }} mm</template><template v-if="mandrelInfo.wall_thickness_validation?.regularization_available">；壁厚平台只读校验：最大偏差 {{ Number(mandrelInfo.wall_thickness_validation.max_abs_diff_mm || 0).toFixed(3) }} mm（未改写建模壁厚）</template>。
         </p>
         <el-tag v-if="entityMandrelInfo?.applied && activePreviewTab === 'mandrel'" type="success" size="small" style="margin-bottom:6px">
           <template v-if="entityMandrelInfo.route === 'native'">
@@ -322,7 +325,7 @@
       </div>
 
       <div v-if="!configChanged" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px">
-        <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
+        <el-button type="primary" @click="handleSave" :loading="saving">{{ saving ? '保存中...' : '保存' }}</el-button>
         <el-button type="warning" @click="handleDownload">{{ primaryDownloadText }}</el-button>
         <el-button
           v-if="hasMandrel && (resultInfo.model_kind === 'mold' || props.operation === 'shaping')"
@@ -369,6 +372,7 @@ const analysisAlarms = ref([])
 const flatteningDefaults = ref({ valid: true, warning: '', qa_warning: '' })
 const flatteningDefaultsLoading = ref(false)
 const flatteningDefaultsError = ref('')
+const flatteningDefaultsSyncedForDesignId = ref(null)
 let flatteningDefaultsTimer = null
 let flatteningDefaultsSeq = 0
 const previewKey = ref(0)
@@ -454,8 +458,35 @@ const envelopePreviewData = ref(null)
 const mandrelPreviewData = ref(null)
 const shapingMandrelError = ref('')
 const shapingSourceError = ref('')
+const shapingCacheStatus = ref(null)
+let shapingCacheTimer = null
+let shapingCachePolling = false
+let shapingGenPollTimer = null
+let shapingGenPolling = false
 const canOperate = computed(() => rfmStore.hasSession || (props.operation === 'shaping' && Boolean(shapingUploadId.value)))
 const designSourceName = computed(() => rfmStore.designRecord?.source_file_name || rfmStore.designRecord?.display_name || '')
+const shapingCacheTag = computed(() => {
+  if (props.operation !== 'shaping' || !shapingCacheStatus.value) return null
+  const st = shapingCacheStatus.value
+  if (st.status === 'ready') {
+    const secs = st.elapsed_seconds ? ` · 上次耗时 ${Number(st.elapsed_seconds).toFixed(1)}s` : ''
+    return { type: 'success', text: `成型缓存已就绪（点击生成可秒出${secs}）` }
+  }
+  if (st.status === 'running') {
+    const pct = Math.max(0, Math.min(99, Number(st.progress) || 0))
+    return { type: 'primary', text: `后台预生成中 ${pct}%${st.message ? ` · ${st.message}` : ''}` }
+  }
+  if (st.status === 'queued') {
+    return { type: 'info', text: st.message || '已排队等待测量结束后自动预生成' }
+  }
+  if (st.status === 'none') {
+    return { type: 'info', text: '尚未缓存（首次生成后自动持久化复用）' }
+  }
+  if (st.status === 'error') {
+    return { type: 'warning', text: '后台预生成未完成，点击生成将直接重算' }
+  }
+  return null
+})
 const shapingMandrelDetail = computed(() => {
   const m = entityMandrelInfo.value
   if (!m) return ''
@@ -572,11 +603,13 @@ watch(
     shapingMandrelError.value = ''
     shapingSourceError.value = ''
     entityRoute.value = defaultEntityRoute()
+    if (props.operation === 'shaping') refreshShapingCacheStatus({ schedule: true })
     generatedRoute.value = defaultEntityRoute()
     analysisWarnings.value = ''
     analysisAlarms.value = []
     flatteningDefaults.value = { valid: true, warning: '', qa_warning: '' }
     flatteningDefaultsError.value = ''
+    flatteningDefaultsSyncedForDesignId.value = null
     if (flatteningDefaultsTimer) {
       clearTimeout(flatteningDefaultsTimer)
       flatteningDefaultsTimer = null
@@ -589,20 +622,28 @@ watch(
       config.parting_topology = 'three'
       config.parting_angle = 45.0
     } else if (props.operation === 'belling') {
-      config.belling_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, rfmStore.centerlineLength || 200)
-      config.match_cavity_length = false
-      config.exclude_large_end_straight = true
-      config.length_allowance = 0
-      config.wall_thickness = rfmStore.T3 > 0 ? rfmStore.T3 : 2.0
-      const hasDataWall = Array.isArray(rfmStore.wallThicknessData) && rfmStore.wallThicknessData.length > 0 && rfmStore.wallThicknessData.every((r) => Number(r?.['壁厚(mm)']) > 0)
+      config.exclude_large_end_straight = false
+      const rowsData = Array.isArray(rfmStore.wallThicknessData) ? rfmStore.wallThicknessData : []
+      const hasDataWall = rowsData.length > 0 && rowsData.every((r) => Number(r?.['壁厚(mm)']) > 0)
       config.wall_thickness_source = hasDataWall ? 'data' : 'constant'
+      // 统一壁厚前端初值：图1大径端首站壁厚 -> T1 -> T3 -> 2.0（后端 init 后精确同步）
+      let defaultWall = 0
+      if (hasDataWall) {
+        const firstP = Number(rowsData[0]?.['外径周长(mm)']) || 0
+        const lastP = Number(rowsData[rowsData.length - 1]?.['外径周长(mm)']) || 0
+        const bigRow = lastP > firstP ? rowsData[rowsData.length - 1] : rowsData[0]
+        const w = Number(bigRow?.['壁厚(mm)'])
+        if (Number.isFinite(w) && w > 0) defaultWall = Math.round(w * 1000) / 1000
+      }
+      if (!(defaultWall > 0) && rfmStore.T1 > 0) defaultWall = Math.round(rfmStore.T1 * 1000) / 1000
+      if (!(defaultWall > 0) && rfmStore.T3 > 0) defaultWall = Math.round(rfmStore.T3 * 1000) / 1000
+      config.wall_thickness = defaultWall > 0 ? defaultWall : 2.0
     } else if (props.operation === 'flattening') {
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
-      config.exclude_large_end_straight = true
+      config.exclude_large_end_straight = false
       config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)
       config.flattening_allowance = 0
       config.total_length = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : undefined
-      config.transition_length = Math.min(150.0, Math.max(0, maxLen - config.flattening_length))
       config.num_sections = 200
       config.flattening_ratio = 1.0
       config.press_axis = 'y'
@@ -612,14 +653,13 @@ watch(
       const maxLen = rfmStore.centerlineLength > 0 ? rfmStore.centerlineLength : 200
       config.bending_reference_mode = 'centerline'
       config.bending_profile_side = 'auto'
-      config.exclude_large_end_straight = true
+      config.exclude_large_end_straight = false
       config.trim_non_monotonic_bend = false
       config.smooth_large_end_isocline = true
       config.bend_percent = 100
       config.num_sections = 152
       config.flattening_executed = false
       config.flattening_length = Math.min(rfmStore.L1 > 0 ? rfmStore.L1 : 200, maxLen)
-      config.transition_length = Math.min(150.0, Math.max(0, maxLen - config.flattening_length))
       config.flattening_allowance = 0
       config.flattening_ratio = 1.0
       config.press_axis = 'y'
@@ -627,7 +667,7 @@ watch(
       config.canonical_align = true
       const previous = rfmStore.processConfigs.flattening
       if (previous) {
-        for (const key of ['flattening_length', 'transition_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'perimeter_offset_mm', 'total_length', 'num_sections', 'exclude_large_end_straight']) {
+        for (const key of ['flattening_length', 'flattening_allowance', 'flattening_ratio', 'press_axis', 'perimeter_offset_mm', 'total_length', 'num_sections', 'exclude_large_end_straight']) {
           if (previous[key] !== undefined) config[key] = previous[key]
         }
       }
@@ -647,7 +687,7 @@ watch(
     }
     if (props.operation === 'flattening' || props.operation === 'bending') {
       if (config.exclude_large_end_straight === undefined || config.exclude_large_end_straight === null) {
-        config.exclude_large_end_straight = true
+        config.exclude_large_end_straight = false
       }
       if (config.perimeter_offset_mm === undefined || config.perimeter_offset_mm === null) config.perimeter_offset_mm = 2.0
       if (config.flattening_allowance === undefined || config.flattening_allowance === null) config.flattening_allowance = 0
@@ -659,6 +699,7 @@ watch(
 watch(
   [
     () => config.perimeter_offset_mm,
+    () => config.flattening_length,
     () => config.flattening_executed,
     () => config.exclude_large_end_straight,
     () => rfmStore.designRecord?.id,
@@ -672,7 +713,89 @@ onActivated(() => {
   if (props.operation === 'bending') {
     config.flattening_executed = false
   }
+  if (props.operation === 'shaping') {
+    refreshShapingCacheStatus({ schedule: true })
+  }
 })
+
+function stopShapingCachePolling() {
+  shapingCachePolling = false
+  if (shapingCacheTimer) {
+    clearTimeout(shapingCacheTimer)
+    shapingCacheTimer = null
+  }
+}
+
+function stopShapingGenPolling() {
+  shapingGenPolling = false
+  if (shapingGenPollTimer) {
+    clearTimeout(shapingGenPollTimer)
+    shapingGenPollTimer = null
+  }
+}
+
+function currentShapingCacheParams() {
+  if (shapingUploadId.value) return { upload_id: shapingUploadId.value }
+  if (rfmStore.designRecord?.id) return { design_id: rfmStore.designRecord.id }
+  if (shapingSessionId.value) return { session_id: shapingSessionId.value }
+  return null
+}
+
+async function refreshShapingCacheStatus({ schedule = true } = {}) {
+  if (props.operation !== 'shaping') return
+  const params = currentShapingCacheParams()
+  if (!params) {
+    shapingCacheStatus.value = null
+    stopShapingCachePolling()
+    return
+  }
+  stopShapingCachePolling()
+  shapingCachePolling = schedule
+  let keepPolling = false
+  try {
+    const res = await rfmApi.shapingCacheStatus(params)
+    const data = res.data || {}
+    shapingCacheStatus.value = data
+    keepPolling = Boolean(schedule && shapingCachePolling && (data.status === 'running' || data.status === 'queued'))
+  } catch {
+    keepPolling = false
+  } finally {
+    if (keepPolling && shapingCachePolling) {
+      shapingCacheTimer = setTimeout(() => {
+        refreshShapingCacheStatus({ schedule: true })
+      }, 2000)
+    } else {
+      stopShapingCachePolling()
+    }
+  }
+}
+
+function startShapingGenPolling(pollParams) {
+  stopShapingGenPolling()
+  if (!pollParams) return
+  shapingGenPolling = true
+  const tick = async () => {
+    if (!shapingGenPolling || !generating.value) return
+    try {
+      const stRes = await rfmApi.shapingCacheStatus(pollParams)
+      const st = stRes.data || {}
+      shapingCacheStatus.value = st
+      if (st.status === 'running' && st.message) {
+        generatingStage.value = `正在等待后台预生成完成（${Math.round(Number(st.progress) || 0)}%）· ${st.message}`
+      }
+      if (st.status === 'ready' || st.status === 'error') {
+        stopShapingGenPolling()
+        return
+      }
+    } catch {
+      /* ignore transient poll errors */
+    }
+    if (shapingGenPolling && generating.value) {
+      shapingGenPollTimer = setTimeout(tick, 1800)
+    }
+  }
+  shapingGenPollTimer = setTimeout(tick, 1800)
+}
 
 function stopV1Polling() {
   if (v1Timer) {
@@ -790,11 +913,14 @@ async function refreshFlatteningDefaults() {
   const seq = ++flatteningDefaultsSeq
   flatteningDefaultsLoading.value = true
   try {
+    const isFirstSync = flatteningDefaultsSyncedForDesignId.value !== designId
+    const hasSavedConfig = Boolean(rfmStore.processConfigs[props.operation])
     const res = await rfmApi.flatteningDefaults(
       designId,
       config.perimeter_offset_mm ?? 2.0,
       '',
-      config.exclude_large_end_straight !== false,
+      Boolean(config.exclude_large_end_straight),
+      isFirstSync && !hasSavedConfig ? null : (config.flattening_length ?? null),
     )
     if (seq !== flatteningDefaultsSeq) return
     const data = res.data || {}
@@ -803,16 +929,46 @@ async function refreshFlatteningDefaults() {
     const oldDefaultK = Number(previous.default_k)
     const oldEffectiveLen = Number(previous.effective_length_mm)
     const currentK = Number(config.flattening_ratio)
-    if (props.operation === 'flattening' && Number.isFinite(Number(data.effective_length_mm))) {
-      const curTotal = Number(config.total_length)
+    const floor2 = (v) => Math.floor(Number(v) * 100 + 1e-9) / 100
+    const effLen = Number(data.effective_length_mm)
+    if (Number.isFinite(effLen) && effLen > 0) {
+      const recTotal = Number.isFinite(Number(data.recommended_total_length_mm))
+        ? Number(data.recommended_total_length_mm)
+        : floor2(effLen)
+      const recFl = Number.isFinite(Number(data.recommended_flattening_length_mm))
+        ? Number(data.recommended_flattening_length_mm)
+        : floor2(Math.min(Number(rfmStore.L1) > 0 ? Number(rfmStore.L1) : 200, recTotal))
       const prevSrc = Number(data.source_length_mm)
-      const shouldSyncTotal = !Number.isFinite(curTotal)
-        || curTotal <= 0
-        || (Number.isFinite(oldEffectiveLen) && Math.abs(curTotal - oldEffectiveLen) <= 0.1)
-        || (Number.isFinite(prevSrc) && Math.abs(curTotal - prevSrc) <= 0.1)
-      if (shouldSyncTotal) {
-        config.total_length = Number(data.effective_length_mm)
+
+      if (props.operation === 'flattening') {
+        if (isFirstSync && !hasSavedConfig) {
+          config.total_length = recTotal
+          config.flattening_length = recFl
+        } else {
+          const curTotal = Number(config.total_length)
+          const shouldSyncTotal = !Number.isFinite(curTotal)
+            || curTotal <= 0
+            || (Number.isFinite(oldEffectiveLen) && Math.abs(curTotal - oldEffectiveLen) <= 0.25)
+            || (Number.isFinite(prevSrc) && Math.abs(curTotal - prevSrc) <= 0.25)
+            || curTotal > recTotal
+          if (shouldSyncTotal) {
+            config.total_length = recTotal
+          }
+          const capLen = Number(config.total_length) > 0
+            ? Math.min(Number(config.total_length), recTotal)
+            : recTotal
+          if (Number(config.flattening_length) > capLen) {
+            config.flattening_length = capLen
+          }
+        }
+      } else if (props.operation === 'bending' && config.flattening_executed) {
+        if (isFirstSync && !hasSavedConfig && !rfmStore.processConfigs.flattening) {
+          config.flattening_length = recFl
+        } else if (Number(config.flattening_length) > recTotal) {
+          config.flattening_length = recTotal
+        }
       }
+      flatteningDefaultsSyncedForDesignId.value = designId
     }
     if (data.valid && Number.isFinite(Number(data.default_k))) {
       const kMin = Number(data.k_min)
@@ -859,6 +1015,8 @@ function scheduleFlatteningDefaults(immediate = false) {
 
 onBeforeUnmount(() => {
   stopV1Polling()
+  stopShapingCachePolling()
+  stopShapingGenPolling()
   if (flatteningDefaultsTimer) clearTimeout(flatteningDefaultsTimer)
 })
 
@@ -872,6 +1030,7 @@ async function onShapingStepPick(uploadFile) {
     shapingUploadId.value = res.data.upload_id
     shapingUploadName.value = res.data.source_step_name || raw.name
     shapingSessionId.value = res.data.session_id
+    shapingCacheStatus.value = res.data.cache_status || null
     if (!config.parting_mode) {
       config.parting_mode = 'ab'
       config.parting_topology = 'three'
@@ -882,6 +1041,7 @@ async function onShapingStepPick(uploadFile) {
     mandrelPreviewData.value = null
     shapingMandrelError.value = ''
     shapingSourceError.value = ''
+    refreshShapingCacheStatus({ schedule: true })
     ElMessage.success(`已就绪源 STEP：${shapingUploadName.value}`)
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || 'STEP 上传校验失败')
@@ -890,7 +1050,8 @@ async function onShapingStepPick(uploadFile) {
   }
 }
 
-async function handleGenerate() {
+async function handleGenerate(forceRefresh = false) {
+  const force = forceRefresh === true
   if (!canOperate.value) {
     ElMessage.warning(props.operation === 'shaping' ? '请先加载数据或在本页上传原始 STEP 文件' : '请先加载数据')
     return
@@ -922,6 +1083,12 @@ async function handleGenerate() {
       sid = initRes.data.session_id
       baseConfig = initRes.data.config || {}
       sourcePart.value = initRes.data.source_part || ''
+      if (props.operation === 'belling' && initRes.data.default_working_wall_thickness > 0) {
+        const savedBell = rfmStore.processConfigs.belling
+        if (!savedBell || savedBell.wall_thickness === undefined) {
+          config.wall_thickness = Number(initRes.data.default_working_wall_thickness)
+        }
+      }
       if (!userPickedRoute.value && initRes.data.default_entity_route) {
         entityRoute.value = initRes.data.default_entity_route
       }
@@ -946,6 +1113,12 @@ async function handleGenerate() {
 
     generatingStage.value = '正在应用操作参数…'
     const effectiveConfig = { ...baseConfig, ...config }
+    if (props.operation === 'belling') {
+      // 剔除旧会话缓存中可能残留的长度截断/延长字段，确保后端走全长等长口径
+      delete effectiveConfig.belling_length
+      delete effectiveConfig.match_cavity_length
+      delete effectiveConfig.length_allowance
+    }
     if (!effectiveConfig.total_length && baseConfig.total_length) {
       effectiveConfig.total_length = baseConfig.total_length
     }
@@ -958,6 +1131,13 @@ async function handleGenerate() {
       effectiveConfig.perimeter_offset_mm = config.perimeter_offset_mm
       effectiveConfig.flattening_ratio = config.flattening_ratio
       effectiveConfig.press_axis = config.press_axis
+      effectiveConfig.exclude_large_end_straight = config.exclude_large_end_straight
+      effectiveConfig.flattening_length = config.flattening_length
+      // 清理旧会话缓存中可能残留的 transition_length，确保统一走两段式黑箱
+      delete effectiveConfig.transition_length
+      if (props.operation === 'flattening') {
+        effectiveConfig.total_length = config.total_length
+      }
     }
     const processRes = await rfmApi.process(sid, effectiveConfig)
     if (!processRes.data.success) throw new Error(processRes.data.message || '参数保存失败')
@@ -966,13 +1146,22 @@ async function handleGenerate() {
       await ensureCaliber(sid, entityRoute.value)
     }
     generatingStage.value = props.operation === 'shaping'
-      ? '正在提取外壁分型实体并生成 3 面整面芯轴…'
+      ? (shapingCacheStatus.value?.status === 'ready' && !force
+        ? '命中持久化缓存，正在秒级加载外径型腔与成型芯轴…'
+        : '正在提取外壁分型实体并生成 3 面整面芯轴…')
       : '正在生成模型并实体化（复杂管件可能需要数分钟，请勿关闭页面）…'
     const genPayload = { entity_route: entityRoute.value }
-    if (props.operation === 'shaping' && shapingUploadId.value) {
-      genPayload.shaping_upload_id = shapingUploadId.value
+    if (props.operation === 'shaping') {
+      stopShapingCachePolling()
+      if (shapingUploadId.value) genPayload.shaping_upload_id = shapingUploadId.value
+      if (force) genPayload.force = true
+      const alreadyReady = shapingCacheStatus.value?.status === 'ready'
+      if (!force && !alreadyReady) {
+        startShapingGenPolling(currentShapingCacheParams())
+      }
     }
     const genRes = await rfmApi.generate(sid, genPayload)
+    stopShapingGenPolling()
     if (!genRes.data.success) {
       ElMessage.error(genRes.data.message || '生成失败')
       return
@@ -1064,24 +1253,31 @@ async function handleGenerate() {
     generatedConfig.value = JSON.stringify(config)
     generatedRoute.value = entityRoute.value
     emit('generated')
+    if (props.operation === 'shaping') {
+      refreshShapingCacheStatus({ schedule: false })
+    }
     ElMessage.success(
       props.operation === 'belling'
         ? '扩口芯轴与型腔已生成'
         : props.operation === 'shaping'
           ? (hasMandrel.value
-            ? (genRes.data.model_kind === 'mold' ? '反切模具与成型芯轴已生成' : '外径型腔与成型芯轴已生成')
+            ? (genRes.data.cache_hit
+              ? (genRes.data.model_kind === 'mold' ? '已复用缓存并生成反切模具与成型芯轴' : '已复用预生成缓存，外径型腔与成型芯轴已就绪')
+              : (genRes.data.model_kind === 'mold' ? '反切模具与成型芯轴已生成' : `外径型腔与成型芯轴已生成（${Number(genRes.data.elapsed_seconds || 0).toFixed(1)}s）`))
             : '外径型腔已生成（芯轴未生成，请查看芯轴页提示）')
           : genRes.data.model_kind === 'mold'
             ? '反切模具生成成功'
             : '模型生成成功',
     )
   } catch (e) {
+    stopShapingGenPolling()
     const msg = e.response?.data?.message || e.message || '生成失败'
     if (props.operation === 'shaping' && msg.includes('STEP')) {
       shapingSourceError.value = msg
     }
     ElMessage.error(msg)
   } finally {
+    stopShapingGenPolling()
     generating.value = false
     generatingStage.value = '正在生成模型，请稍候…'
   }
@@ -1090,7 +1286,7 @@ async function handleGenerate() {
 async function regenerate() {
   sessionReady.value = false
   hasCavityModel.value = false
-  await handleGenerate()
+  await handleGenerate(props.operation === 'shaping')
 }
 
 async function handleSave() {

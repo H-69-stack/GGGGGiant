@@ -16,8 +16,8 @@ export const rfmApi = {
     return api.post('/api/rfm/process', { session_id: sessionId, config })
   },
 
-  /** 预计算压扁/先压扁的压弯默认长轴、默认 K 与等效圆报警 */
-  flatteningDefaults(designId, perimeterOffsetMm, sessionId = '', excludeLargeEndStraight = true) {
+  /** 预计算压扁/先压扁的压弯默认长轴、默认 K、扩口陡增区提示与等效圆报警 */
+  flatteningDefaults(designId, perimeterOffsetMm, sessionId = '', excludeLargeEndStraight = false, flatteningLength = null) {
     const body = {}
     if (sessionId) body.session_id = sessionId
     else if (designId !== undefined && designId !== null && designId !== '') body.design_id = designId
@@ -27,12 +27,20 @@ export const rfmApi = {
     if (excludeLargeEndStraight !== undefined && excludeLargeEndStraight !== null) {
       body.exclude_large_end_straight = Boolean(excludeLargeEndStraight)
     }
+    if (flatteningLength !== undefined && flatteningLength !== null && flatteningLength !== '' && Number(flatteningLength) > 0) {
+      body.flattening_length = Number(flatteningLength)
+    }
     return api.post('/api/rfm/flattening-defaults', body)
   },
 
   /** Generate 3D model */
   generate(sessionId, extra = {}) {
     return api.post('/api/rfm/generate', { session_id: sessionId, ...extra }, { timeout: 300000 })
+  },
+
+  /** Query shaping pre-generation / persistent cache status */
+  shapingCacheStatus(params = {}) {
+    return api.get('/api/rfm/shaping/cache-status', { params })
   },
 
   /** Upload STEP directly for shaping outer envelope */

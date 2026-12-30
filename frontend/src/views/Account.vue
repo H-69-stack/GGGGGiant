@@ -58,7 +58,7 @@
             </el-form-item>
             <el-form-item>
               <el-button type="primary" @click="handleChangePassword" :loading="loadingPassword">
-                确认修改密码
+                {{ loadingPassword ? '修改中...' : '确认修改密码' }}
               </el-button>
             </el-form-item>
           </el-form>

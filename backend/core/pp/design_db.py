@@ -207,6 +207,34 @@ def build_params_dict(
     return params
 
 
+def design_display_name_exists(
+    display_name: str,
+    *,
+    exclude_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> bool:
+    """检查 pp_design 表中是否已存在相同设计名称（忽略首尾空格）。"""
+    norm_name = str(display_name or '').strip()
+    if not norm_name:
+        return False
+    conn = init_database(db_path)
+    try:
+        cursor = conn.cursor()
+        if exclude_id is not None:
+            cursor.execute(
+                "SELECT 1 FROM pp_design WHERE TRIM(COALESCE(display_name, '')) = ? AND id != ? LIMIT 1",
+                (norm_name, int(exclude_id)),
+            )
+        else:
+            cursor.execute(
+                "SELECT 1 FROM pp_design WHERE TRIM(COALESCE(display_name, '')) = ? LIMIT 1",
+                (norm_name,),
+            )
+        return cursor.fetchone() is not None
+    finally:
+        conn.close()
+
+
 def save_design(
     *,
     display_name: str,
@@ -224,7 +252,11 @@ def save_design(
     extra_params: Optional[dict] = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> int:
-    """落库保存一条工艺设计。返回新行 id（失败返回 -1）。"""
+    """落库保存一条工艺设计。返回新行 (id, error_message)（失败返回 (-1, msg)）。"""
+    norm_name = str(display_name or '').strip()
+    if norm_name and design_display_name_exists(norm_name, db_path=db_path):
+        return -1, f'设计名称「{norm_name}」已存在，请更换名称或先删除旧设计'
+
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
@@ -268,7 +300,7 @@ def save_design(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
-                display_name or '',
+                norm_name or '',
                 vehicle_spec or '',
                 tube_number or '',
                 pp_method or '',
@@ -413,14 +445,17 @@ def get_design(design_id: int, db_path: str = DEFAULT_DB_PATH) -> Optional[dict]
 
 
 def rename_design(design_id: int, new_name: str, db_path: str = DEFAULT_DB_PATH) -> bool:
-    if not new_name:
+    norm_name = str(new_name or '').strip()
+    if not norm_name:
         return False
+    if design_display_name_exists(norm_name, exclude_id=int(design_id), db_path=db_path):
+        raise ValueError(f'设计名称「{norm_name}」已存在，请更换名称')
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE pp_design SET display_name = ? WHERE id = ?",
-            (new_name.strip(), int(design_id)),
+            (norm_name, int(design_id)),
         )
         ok = cursor.rowcount > 0
         conn.commit()

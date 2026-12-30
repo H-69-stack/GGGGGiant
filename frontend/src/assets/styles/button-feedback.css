@@ -1,0 +1,700 @@
+/* 全局按钮分层交互反馈
+ * Tier 1（蓝/绿/橙/灰实心主按钮、primary plain、原生蓝主按钮）：
+ *   按压深色下沉波纹 -> 同色系斜向流光 -> 1.2s完成瞬态+角标 -> 柔和浅底+绿勾已操作常驻态（悬停恢复饱和实色）
+ * Tier 2（默认白按钮、非 primary plain/link/text、原生白操作按钮）：
+ *   按压下沉波纹 -> 异步流光 -> 1.2s绿框绿勾瞬态（随后恢复原样）
+ * Tier 3（danger 危险、圆形图标、视图/导航/切换控件）：
+ *   仅按压下沉 + 轻波纹（绝不打绿勾、不留常驻态）
+ */
+
+:root {
+  /* 成功完成色 */
+  --gt-btn-ok-bg: #16a34a;
+  --gt-btn-ok-border: #15803d;
+  --gt-btn-ok-shadow: rgba(22, 163, 74, 0.34);
+
+  /* 蓝系（primary） */
+  --gt-btn-active-bg: #0050b3;
+  --gt-btn-active-border: #003eb3;
+  --gt-btn-acted-bg: #edf6ff;
+  --gt-btn-acted-border: #69b1ff;
+  --gt-btn-acted-text: #0958d9;
+
+  /* 绿系（success） */
+  --gt-btn-success-active-bg: #237804;
+  --gt-btn-success-active-border: #135200;
+  --gt-btn-success-acted-bg: #f0fdf4;
+  --gt-btn-success-acted-border: #86efac;
+  --gt-btn-success-acted-text: #15803d;
+
+  /* 橙系（warning） */
+  --gt-btn-warning-active-bg: #ad6800;
+  --gt-btn-warning-active-border: #874d00;
+  --gt-btn-warning-acted-bg: #fffbeb;
+  --gt-btn-warning-acted-border: #fcd34d;
+  --gt-btn-warning-acted-text: #b45309;
+
+  /* 灰系（info） */
+  --gt-btn-info-active-bg: #525866;
+  --gt-btn-info-active-border: #3d424d;
+  --gt-btn-info-acted-bg: #f4f4f5;
+  --gt-btn-info-acted-border: #c8c9cc;
+  --gt-btn-info-acted-text: #606266;
+
+  /* 红系（danger） */
+  --gt-btn-danger-active-bg: #a8071a;
+  --gt-btn-danger-active-border: #820014;
+
+  /* 波纹色 */
+  --gt-btn-ripple-light: rgba(255, 255, 255, 0.45);
+  --gt-btn-ripple-blue: rgba(24, 144, 255, 0.24);
+  --gt-btn-ripple-danger: rgba(245, 108, 108, 0.24);
+
+  /* Crisp inline SVG 勾号角标 */
+  --gt-btn-check-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.4 6.2L4.9 8.7L9.6 3.5' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --gt-btn-check-green-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.4 6.2L4.9 8.7L9.6 3.5' stroke='%2316a34a' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+/* ═══════════ 通用基础定位与过渡 ═══════════ */
+.el-button:not(.is-link):not(.is-text),
+button.action-btn,
+button.analyze-btn,
+button.guide-start-btn,
+button.guide-secondary-btn,
+button.btn-primary,
+button.rec-reset-btn,
+button.vp-preset-btn,
+button.vp-tool-btn,
+button.algo-card,
+button.seg-mini-btn,
+button.seg-btn,
+button.step-nav-item,
+button.collapse-card-btn,
+button.db-list-toggle,
+button.table-toggle-btn,
+button.panel-icon-btn,
+button.cs-close,
+button.db-row-btn,
+button.design-pill,
+button.step,
+button[data-primary-action='true'],
+button[data-secondary-action='true'] {
+  position: relative;
+  overflow: hidden;
+  transition:
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    transform 0.12s ease,
+    box-shadow 0.2s ease;
+}
+
+.el-button.is-link,
+.el-button.is-text {
+  position: relative;
+  transition: color 0.18s ease, transform 0.12s ease, background-color 0.18s ease;
+}
+
+/* ═══════════ Tier 1 实心彩色主按钮投影增强 ═══════════ */
+.el-button.el-button--primary:not(.is-link):not(.is-text):not(.is-plain),
+button.action-btn.primary,
+button.analyze-btn,
+button.guide-start-btn,
+button.btn-primary,
+button[data-primary-action='true'] {
+  box-shadow: 0 2px 6px rgba(24, 144, 255, 0.22);
+}
+
+.el-button.el-button--primary:not(.is-link):not(.is-text):not(.is-plain):hover:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn.primary:hover:not(:disabled):not(.is-disabled),
+button.analyze-btn:hover:not(:disabled):not(.is-disabled),
+button.guide-start-btn:hover:not(:disabled):not(.is-disabled),
+button.btn-primary:hover:not(:disabled):not(.is-disabled),
+button[data-primary-action='true']:hover:not(:disabled):not(.is-disabled) {
+  box-shadow: 0 4px 12px rgba(24, 144, 255, 0.34);
+}
+
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain) {
+  box-shadow: 0 2px 6px rgba(103, 194, 58, 0.22);
+}
+
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain):hover:not(:disabled):not(.is-disabled):not(.is-loading) {
+  box-shadow: 0 4px 12px rgba(103, 194, 58, 0.34);
+}
+
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain) {
+  box-shadow: 0 2px 6px rgba(230, 162, 60, 0.24);
+}
+
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain):hover:not(:disabled):not(.is-disabled):not(.is-loading) {
+  box-shadow: 0 4px 12px rgba(230, 162, 60, 0.36);
+}
+
+/* ═══════════ 第一段：按下瞬间 —— 明显深色变色 + 微下沉缩放 ═══════════ */
+/* 实心蓝 + 原生蓝 */
+.el-button.el-button--primary:not(.is-link):not(.is-text):not(.is-plain):active:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn.primary:active:not(:disabled):not(.is-disabled),
+button.analyze-btn:active:not(:disabled):not(.is-disabled),
+button.guide-start-btn:active:not(:disabled):not(.is-disabled),
+button.btn-primary:active:not(:disabled):not(.is-disabled),
+button[data-primary-action='true']:active:not(:disabled):not(.is-disabled) {
+  background-color: var(--gt-btn-active-bg) !important;
+  border-color: var(--gt-btn-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 5px rgba(0, 39, 102, 0.32) !important;
+}
+
+/* 浅蓝 plain 按钮 */
+.el-button.el-button--primary.is-plain:active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: #1677ff !important;
+  border-color: #0958d9 !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 4px rgba(0, 39, 102, 0.25) !important;
+}
+
+/* 实心绿 */
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain):active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-success-active-bg) !important;
+  border-color: var(--gt-btn-success-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 5px rgba(19, 82, 0, 0.3) !important;
+}
+
+/* 实心橙 */
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain):active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-warning-active-bg) !important;
+  border-color: var(--gt-btn-warning-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 5px rgba(135, 77, 0, 0.3) !important;
+}
+
+/* 实心灰 */
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain):active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-info-active-bg) !important;
+  border-color: var(--gt-btn-info-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.28) !important;
+}
+
+/* 实心红 & 浅红 plain */
+.el-button.el-button--danger:not(.is-link):not(.is-text):not(.is-plain):active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-danger-active-bg) !important;
+  border-color: var(--gt-btn-danger-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 2px 5px rgba(130, 0, 20, 0.32) !important;
+}
+
+.el-button.el-button--danger.is-plain:active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: #fee2e2 !important;
+  border-color: #ef4444 !important;
+  color: #b91c1c !important;
+  transform: translateY(1px) scale(0.975);
+}
+
+/* 默认白色 el-button 与原生白色业务操作按钮 */
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):not(.is-link):not(.is-text):not(.is-circle):active:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn:not(.primary):active:not(:disabled):not(.is-disabled),
+button.rec-reset-btn:active:not(:disabled):not(.is-disabled),
+button.guide-secondary-btn:active:not(:disabled):not(.is-disabled),
+button[data-secondary-action='true']:active:not(:disabled):not(.is-disabled) {
+  background-color: #e6f0ff !important;
+  border-color: #1890ff !important;
+  color: #0958d9 !important;
+  transform: translateY(1px) scale(0.975);
+  box-shadow: inset 0 1px 3px rgba(24, 144, 255, 0.2) !important;
+}
+
+/* 其余非 primary 的 plain、link/text、圆形按钮、Tier 3 工具/切换/导航按钮轻下沉 */
+.el-button.is-plain:not(.el-button--primary):not(.el-button--danger):active:not(:disabled):not(.is-disabled):not(.is-loading),
+.el-button.is-link:active:not(:disabled):not(.is-disabled),
+.el-button.is-text:active:not(:disabled):not(.is-disabled),
+.el-button.is-circle:active:not(:disabled):not(.is-disabled),
+button.vp-preset-btn:active:not(:disabled):not(.is-disabled),
+button.vp-tool-btn:active:not(:disabled):not(.is-disabled),
+button.algo-card:active:not(:disabled):not(.is-disabled),
+button.seg-mini-btn:active:not(:disabled):not(.is-disabled),
+button.seg-btn:not([data-primary-action='true']):not([data-secondary-action='true']):active:not(:disabled):not(.is-disabled),
+button.step-nav-item:active:not(:disabled):not(.is-disabled),
+button.collapse-card-btn:active:not(:disabled):not(.is-disabled),
+button.db-list-toggle:active:not(:disabled):not(.is-disabled),
+button.table-toggle-btn:active:not(:disabled):not(.is-disabled),
+button.panel-icon-btn:active:not(:disabled):not(.is-disabled),
+button.cs-close:active:not(:disabled):not(.is-disabled),
+button.db-row-btn:active:not(:disabled):not(.is-disabled),
+button.design-pill:active:not(:disabled):not(.is-disabled),
+button.step:active:not(:disabled):not(.is-disabled) {
+  transform: translateY(1px) scale(0.97);
+}
+
+/* 清晰键盘焦点环 */
+.el-button:not(.is-link):not(.is-text):focus-visible,
+button.action-btn:focus-visible,
+button.analyze-btn:focus-visible,
+button.guide-start-btn:focus-visible,
+button.guide-secondary-btn:focus-visible,
+button.btn-primary:focus-visible,
+button[data-primary-action='true']:focus-visible,
+button[data-secondary-action='true']:focus-visible {
+  outline: 2px solid rgba(24, 144, 255, 0.55);
+  outline-offset: 2px;
+}
+
+/* ═══════════ 点击坐标水波纹 ═══════════ */
+.gt-btn-ripple {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  background-color: var(--gt-btn-ripple-light);
+  transform: translate(-50%, -50%) scale(0);
+  animation: gt-ripple-expand 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  z-index: 2;
+}
+
+/* 浅底/白底/工具按钮使用浅蓝波纹 */
+.el-button.is-plain .gt-btn-ripple,
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info) .gt-btn-ripple,
+button.action-btn:not(.primary) .gt-btn-ripple,
+button.rec-reset-btn .gt-btn-ripple,
+button.guide-secondary-btn .gt-btn-ripple,
+button.vp-preset-btn:not(.active) .gt-btn-ripple,
+button.vp-tool-btn .gt-btn-ripple,
+button.algo-card .gt-btn-ripple,
+button.seg-mini-btn:not(.active) .gt-btn-ripple,
+button.seg-btn:not(.active):not([data-primary-action='true']) .gt-btn-ripple,
+button.step-nav-item .gt-btn-ripple,
+button.collapse-card-btn .gt-btn-ripple,
+button.db-list-toggle .gt-btn-ripple,
+button.table-toggle-btn .gt-btn-ripple,
+button.panel-icon-btn .gt-btn-ripple,
+button.cs-close .gt-btn-ripple,
+button.db-row-btn .gt-btn-ripple,
+button.design-pill .gt-btn-ripple,
+button.step .gt-btn-ripple,
+button[data-secondary-action='true'] .gt-btn-ripple {
+  background-color: var(--gt-btn-ripple-blue);
+}
+
+.el-button--danger.is-plain .gt-btn-ripple,
+button.db-row-btn.danger .gt-btn-ripple {
+  background-color: var(--gt-btn-ripple-danger);
+}
+
+@keyframes gt-ripple-expand {
+  0% {
+    transform: translate(-50%, -50%) scale(0);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.4);
+    opacity: 0;
+  }
+}
+
+/* ═══════════ 第二段：执行中同色系斜向流光加载态 ═══════════ */
+/* 降低 Element Plus 默认过白的 loading ::before 蒙层，防止彩色按钮文字发灰 */
+.el-button.el-button--primary.is-loading::before,
+.el-button.el-button--success.is-loading::before,
+.el-button.el-button--warning.is-loading::before,
+.el-button.el-button--info.is-loading::before,
+.el-button.el-button--danger.is-loading::before {
+  background-color: rgba(255, 255, 255, 0.12) !important;
+}
+
+/* 修复 ModelUpload.vue 忙态原生按钮被 :disabled { opacity: 0.48/0.55 } 洗灰 */
+button.analyze-btn.gt-btn-busy,
+button.action-btn.primary.gt-btn-busy,
+button.guide-start-btn.gt-btn-busy,
+button.btn-primary.gt-btn-busy,
+button[data-primary-action='true'].gt-btn-busy,
+button.action-btn:not(.primary).gt-btn-busy,
+button[data-secondary-action='true'].gt-btn-busy {
+  opacity: 1 !important;
+  cursor: progress !important;
+}
+
+/* 蓝系流光（含 primary plain） */
+.el-button.el-button--primary:not(.is-link):not(.is-text).is-loading,
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-busy,
+button.action-btn.primary.gt-btn-busy,
+button.analyze-btn.gt-btn-busy,
+button.guide-start-btn.gt-btn-busy,
+button.btn-primary.gt-btn-busy,
+button[data-primary-action='true'].gt-btn-busy {
+  background-image: linear-gradient(
+    110deg,
+    #1890ff 28%,
+    #40a9ff 46%,
+    #69c0ff 50%,
+    #40a9ff 54%,
+    #1890ff 72%
+  ) !important;
+  background-size: 220% 100% !important;
+  border-color: #1677ff !important;
+  color: #ffffff !important;
+  animation: gt-btn-shimmer 1.35s linear infinite;
+  box-shadow: 0 2px 10px rgba(24, 144, 255, 0.32) !important;
+}
+
+/* 绿系流光 */
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).is-loading,
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-busy {
+  background-image: linear-gradient(
+    110deg,
+    #52c41a 28%,
+    #73d13d 46%,
+    #95de64 50%,
+    #73d13d 54%,
+    #52c41a 72%
+  ) !important;
+  background-size: 220% 100% !important;
+  border-color: #389e0d !important;
+  color: #ffffff !important;
+  animation: gt-btn-shimmer 1.35s linear infinite;
+  box-shadow: 0 2px 10px rgba(82, 196, 26, 0.32) !important;
+}
+
+/* 橙系流光 */
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).is-loading,
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-busy {
+  background-image: linear-gradient(
+    110deg,
+    #e6a23c 28%,
+    #f0b95c 46%,
+    #f8d288 50%,
+    #f0b95c 54%,
+    #e6a23c 72%
+  ) !important;
+  background-size: 220% 100% !important;
+  border-color: #d48806 !important;
+  color: #ffffff !important;
+  animation: gt-btn-shimmer 1.35s linear infinite;
+  box-shadow: 0 2px 10px rgba(230, 162, 60, 0.34) !important;
+}
+
+/* 灰系流光 */
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).is-loading,
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-busy {
+  background-image: linear-gradient(
+    110deg,
+    #7a828c 28%,
+    #959da6 46%,
+    #b5bcc4 50%,
+    #959da6 54%,
+    #7a828c 72%
+  ) !important;
+  background-size: 220% 100% !important;
+  border-color: #6b7280 !important;
+  color: #ffffff !important;
+  animation: gt-btn-shimmer 1.35s linear infinite;
+  box-shadow: 0 2px 10px rgba(107, 114, 128, 0.28) !important;
+}
+
+/* 默认白色按钮流光（重新生成、刷新、刷新表格等） */
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):not(.is-link):not(.is-text):not(.is-circle).is-loading,
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):not(.is-link):not(.is-text):not(.is-circle).gt-btn-busy,
+button.action-btn:not(.primary).gt-btn-busy,
+button[data-secondary-action='true'].gt-btn-busy {
+  background-image: linear-gradient(
+    110deg,
+    #f5f9ff 28%,
+    #dbeafe 48%,
+    #f5f9ff 72%
+  ) !important;
+  background-size: 220% 100% !important;
+  border-color: #69b1ff !important;
+  color: #0958d9 !important;
+  animation: gt-btn-shimmer 1.35s linear infinite;
+}
+
+@keyframes gt-btn-shimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -40% 0;
+  }
+}
+
+/* ═══════════ 第三段 A：1.2 秒完成瞬态 ═══════════ */
+/* 实心蓝 / primary plain / 实心橙 / 实心灰 / 原生蓝：翡翠绿实底 + 白底绿勾角标 */
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-flash-ok,
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok,
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok,
+button.action-btn.primary.gt-btn-flash-ok,
+button.analyze-btn.gt-btn-flash-ok,
+button.guide-start-btn.gt-btn-flash-ok,
+button.btn-primary.gt-btn-flash-ok,
+button[data-primary-action='true'].gt-btn-flash-ok {
+  background-color: var(--gt-btn-ok-bg) !important;
+  background-image: none !important;
+  border-color: var(--gt-btn-ok-border) !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 10px var(--gt-btn-ok-shadow) !important;
+}
+
+/* 实心绿：深翠绿实底 + 脉冲光晕，与原浅绿色明显区分 */
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok {
+  background-color: #15803d !important;
+  background-image: none !important;
+  border-color: #166534 !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.25), 0 2px 10px rgba(22, 163, 74, 0.38) !important;
+}
+
+/* Tier 1 完成瞬态角标（白底绿勾） */
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-flash-ok::after,
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok::after,
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok::after,
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-flash-ok::after,
+button.action-btn.primary.gt-btn-flash-ok::after,
+button.analyze-btn.gt-btn-flash-ok::after,
+button.guide-start-btn.gt-btn-flash-ok::after,
+button.btn-primary.gt-btn-flash-ok::after,
+button[data-primary-action='true'].gt-btn-flash-ok::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background-color: #ffffff;
+  background-image: var(--gt-btn-check-green-svg);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 9px 9px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  z-index: 3;
+  animation: gt-badge-pop 0.24s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+/* Tier 2 默认白按钮 / 原生白操作按钮 / 非 primary plain：浅绿底 + 绿框 + 绿底白勾角标 */
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):not(.is-link):not(.is-text):not(.is-circle).gt-btn-flash-ok,
+.el-button.is-plain:not(.el-button--primary):not(.el-button--danger).gt-btn-flash-ok,
+button.action-btn:not(.primary).gt-btn-flash-ok,
+button.rec-reset-btn.gt-btn-flash-ok,
+button.guide-secondary-btn.gt-btn-flash-ok,
+button[data-secondary-action='true'].gt-btn-flash-ok {
+  background-color: #f0fdf4 !important;
+  background-image: none !important;
+  border-color: #22c55e !important;
+  color: #15803d !important;
+  box-shadow: 0 2px 8px rgba(34, 197, 94, 0.22) !important;
+}
+
+.el-button:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):not(.is-link):not(.is-text):not(.is-circle).gt-btn-flash-ok::after,
+.el-button.is-plain:not(.el-button--primary):not(.el-button--danger).gt-btn-flash-ok::after,
+button.action-btn:not(.primary).gt-btn-flash-ok::after,
+button.rec-reset-btn.gt-btn-flash-ok::after,
+button.guide-secondary-btn.gt-btn-flash-ok::after,
+button[data-secondary-action='true'].gt-btn-flash-ok::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background-color: var(--gt-btn-ok-bg);
+  background-image: var(--gt-btn-check-svg);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 8.5px 8.5px;
+  box-shadow: 0 1px 2px rgba(22, 163, 74, 0.3);
+  pointer-events: none;
+  z-index: 3;
+  animation: gt-badge-pop 0.24s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+/* link/text 按钮 1.2s 切绿 */
+.el-button.is-link:not(.el-button--danger).gt-btn-flash-ok,
+.el-button.is-text:not(.el-button--danger).gt-btn-flash-ok {
+  color: #15803d !important;
+}
+
+/* ═══════════ 第三段 B：柔和“已操作”常驻态（仅 Tier 1 按钮） ═══════════ */
+/* 通用右上角绿底白勾角标 */
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+button.action-btn.primary.gt-btn-acted:not(:disabled):not(.is-disabled)::after,
+button.analyze-btn.gt-btn-acted:not(:disabled):not(.is-disabled)::after,
+button.guide-start-btn.gt-btn-acted:not(:disabled):not(.is-disabled)::after,
+button.btn-primary.gt-btn-acted:not(:disabled):not(.is-disabled)::after,
+button[data-primary-action='true'].gt-btn-acted:not(:disabled):not(.is-disabled)::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background-color: var(--gt-btn-ok-bg);
+  background-image: var(--gt-btn-check-svg);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 8.5px 8.5px;
+  box-shadow: 0 1px 2px rgba(22, 163, 74, 0.35);
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+/* 悬停“已操作”态隐藏角标 */
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading)::after,
+button.action-btn.primary.gt-btn-acted:hover:not(:disabled):not(.is-disabled)::after,
+button.analyze-btn.gt-btn-acted:hover:not(:disabled):not(.is-disabled)::after,
+button.guide-start-btn.gt-btn-acted:hover:not(:disabled):not(.is-disabled)::after,
+button.btn-primary.gt-btn-acted:hover:not(:disabled):not(.is-disabled)::after,
+button[data-primary-action='true'].gt-btn-acted:hover:not(:disabled):not(.is-disabled)::after {
+  opacity: 0;
+  transform: scale(0.6);
+}
+
+/* 蓝系“已操作”态 */
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn.primary.gt-btn-acted:not(:disabled):not(.is-disabled),
+button.analyze-btn.gt-btn-acted:not(:disabled):not(.is-disabled),
+button.guide-start-btn.gt-btn-acted:not(:disabled):not(.is-disabled),
+button.btn-primary.gt-btn-acted:not(:disabled):not(.is-disabled),
+button[data-primary-action='true'].gt-btn-acted:not(:disabled):not(.is-disabled) {
+  background-color: var(--gt-btn-acted-bg) !important;
+  background-image: none !important;
+  border-color: var(--gt-btn-acted-border) !important;
+  color: var(--gt-btn-acted-text) !important;
+  box-shadow: inset 0 0 0 1px rgba(24, 144, 255, 0.08) !important;
+}
+
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn.primary.gt-btn-acted:hover:not(:disabled):not(.is-disabled),
+button.analyze-btn.gt-btn-acted:hover:not(:disabled):not(.is-disabled),
+button.guide-start-btn.gt-btn-acted:hover:not(:disabled):not(.is-disabled),
+button.btn-primary.gt-btn-acted:hover:not(:disabled):not(.is-disabled),
+button[data-primary-action='true'].gt-btn-acted:hover:not(:disabled):not(.is-disabled) {
+  background-color: #1890ff !important;
+  border-color: #1890ff !important;
+  color: #ffffff !important;
+  box-shadow: 0 4px 12px rgba(24, 144, 255, 0.32) !important;
+}
+
+.el-button.el-button--primary:not(.is-link):not(.is-text).gt-btn-acted:active:not(:disabled):not(.is-disabled):not(.is-loading),
+button.action-btn.primary.gt-btn-acted:active:not(:disabled):not(.is-disabled),
+button.analyze-btn.gt-btn-acted:active:not(:disabled):not(.is-disabled),
+button.guide-start-btn.gt-btn-acted:active:not(:disabled):not(.is-disabled),
+button.btn-primary.gt-btn-acted:active:not(:disabled):not(.is-disabled),
+button[data-primary-action='true'].gt-btn-acted:active:not(:disabled):not(.is-disabled) {
+  background-color: var(--gt-btn-active-bg) !important;
+  border-color: var(--gt-btn-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+}
+
+/* 绿系“已操作”态 */
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-success-acted-bg) !important;
+  background-image: none !important;
+  border-color: var(--gt-btn-success-acted-border) !important;
+  color: var(--gt-btn-success-acted-text) !important;
+  box-shadow: inset 0 0 0 1px rgba(22, 163, 74, 0.08) !important;
+}
+
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: #67c23a !important;
+  border-color: #67c23a !important;
+  color: #ffffff !important;
+  box-shadow: 0 4px 12px rgba(103, 194, 58, 0.34) !important;
+}
+
+.el-button.el-button--success:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-success-active-bg) !important;
+  border-color: var(--gt-btn-success-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+}
+
+/* 橙系“已操作”态 */
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-warning-acted-bg) !important;
+  background-image: none !important;
+  border-color: var(--gt-btn-warning-acted-border) !important;
+  color: var(--gt-btn-warning-acted-text) !important;
+  box-shadow: inset 0 0 0 1px rgba(230, 162, 60, 0.1) !important;
+}
+
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: #e6a23c !important;
+  border-color: #e6a23c !important;
+  color: #ffffff !important;
+  box-shadow: 0 4px 12px rgba(230, 162, 60, 0.36) !important;
+}
+
+.el-button.el-button--warning:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-warning-active-bg) !important;
+  border-color: var(--gt-btn-warning-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+}
+
+/* 灰系“已操作”态 */
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-info-acted-bg) !important;
+  background-image: none !important;
+  border-color: var(--gt-btn-info-acted-border) !important;
+  color: var(--gt-btn-info-acted-text) !important;
+  box-shadow: inset 0 0 0 1px rgba(144, 147, 153, 0.1) !important;
+}
+
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:hover:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: #909399 !important;
+  border-color: #909399 !important;
+  color: #ffffff !important;
+  box-shadow: 0 4px 10px rgba(144, 147, 153, 0.3) !important;
+}
+
+.el-button.el-button--info:not(.is-link):not(.is-text):not(.is-plain).gt-btn-acted:active:not(:disabled):not(.is-disabled):not(.is-loading) {
+  background-color: var(--gt-btn-info-active-bg) !important;
+  border-color: var(--gt-btn-info-active-border) !important;
+  color: #ffffff !important;
+  transform: translateY(1px) scale(0.975);
+}
+
+@keyframes gt-badge-pop {
+  0% {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* 减少动画偏好降级 */
+@media (prefers-reduced-motion: reduce) {
+  .gt-btn-ripple {
+    display: none !important;
+  }
+  .el-button.is-loading,
+  .el-button.gt-btn-busy,
+  button.gt-btn-busy,
+  .el-button::after,
+  button::after {
+    animation: none !important;
+  }
+  .el-button,
+  button {
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease !important;
+    transform: none !important;
+  }
+}

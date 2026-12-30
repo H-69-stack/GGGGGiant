@@ -81,7 +81,7 @@
             :on-change="handleStlChange"
           >
             <template #trigger>
-              <el-button type="primary" :loading="loadingProfile">上传STL并分析形线</el-button>
+              <el-button type="primary" :loading="loadingProfile">{{ loadingProfile ? '分析形线中...' : '上传STL并分析形线' }}</el-button>
             </template>
             <template #tip>
               <div class="el-upload__tip">DXF路径需上传STL提取形线（与老程序一致）</div>
@@ -107,8 +107,8 @@
         </div>
 
         <el-form-item>
-          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="form.loadMode === 'dxf' ? !selectedFile : !selectedDesignId">加载管件</el-button>
-          <el-button type="success" @click="handleCalculate" :loading="loadingCalc" :disabled="tubeParams.length === 0 || !profileReady">计算</el-button>
+          <el-button type="primary" @click="handleLoad" :loading="loadingLoad" :disabled="form.loadMode === 'dxf' ? !selectedFile : !selectedDesignId">{{ loadingLoad ? '加载中...' : '加载管件' }}</el-button>
+          <el-button type="success" @click="handleCalculate" :loading="loadingCalc" :disabled="tubeParams.length === 0 || !profileReady">{{ loadingCalc ? '计算中...' : '计算' }}</el-button>
         </el-form-item>
       </el-form>
     </el-card>
@@ -118,8 +118,8 @@
         <div class="card-header">
           <span>计算结果</span>
           <div>
-            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">保存到模具数据库</el-button>
-            <el-button type="warning" size="small" @click="handleExport" :loading="loadingExport">导出ZIP</el-button>
+            <el-button type="primary" size="small" @click="handleSave" :loading="loadingSave">{{ loadingSave ? '保存中...' : '保存到模具数据库' }}</el-button>
+            <el-button type="warning" size="small" @click="handleExport" :loading="loadingExport">{{ loadingExport ? '导出中...' : '导出ZIP' }}</el-button>
           </div>
         </div>
       </template>

@@ -141,10 +141,10 @@
         ｜ 当前选择：{{ choiceLabel }}
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px">
-        <el-button :type="qa.profile_choice === 'auto' ? 'primary' : 'default'" :disabled="!autoReady" @click="handleSelectProfile('auto')">
+        <el-button data-flash-only="true" :type="qa.profile_choice === 'auto' ? 'primary' : 'default'" :disabled="!autoReady" @click="handleSelectProfile('auto')">
           采用自动读取形线
         </el-button>
-        <el-button :type="qa.profile_choice === 'manual' ? 'primary' : 'default'" :disabled="!manualReady" @click="handleSelectProfile('manual')">
+        <el-button data-flash-only="true" :type="qa.profile_choice === 'manual' ? 'primary' : 'default'" :disabled="!manualReady" @click="handleSelectProfile('manual')">
           采用人工测量形线
         </el-button>
       </div>
@@ -241,23 +241,40 @@ function publish() {
   emit('display', { showRaw: qaShowRaw.value, showPreview: qaShowPreview.value })
 }
 
-async function loadQa() {
-  if (!props.sessionId) {
+let qaInFlight = null
+let qaLastSid = ''
+let qaLastAt = 0
+
+async function loadQa(force = false) {
+  const sid = props.sessionId
+  if (!sid) {
     qa.value = null
+    qaLastSid = ''
+    qaLastAt = 0
     publish()
     return
   }
-  try {
-    const res = await ppApi.qa(props.sessionId)
-    if (res.data.success) {
-      qa.value = res.data.qa || null
-      xlsxErrors.value = qa.value?.details || qa.value?.xlsx_errors || []
-      if (qa.value?.processed_profile) qaShowPreview.value = true
+  const now = Date.now()
+  if (!force && qaInFlight && qaLastSid === sid) return qaInFlight
+  if (!force && qaLastSid === sid && qa.value && now - qaLastAt < 800) return
+  qaLastSid = sid
+  qaInFlight = (async () => {
+    try {
+      const res = await ppApi.qa(sid)
+      if (res.data.success && props.sessionId === sid) {
+        qa.value = res.data.qa || null
+        xlsxErrors.value = qa.value?.details || qa.value?.xlsx_errors || []
+        if (qa.value?.processed_profile) qaShowPreview.value = true
+        qaLastAt = Date.now()
+      }
+    } catch {
+      if (props.sessionId === sid) qa.value = null
+    } finally {
+      qaInFlight = null
     }
-  } catch {
-    qa.value = null
-  }
-  publish()
+    publish()
+  })()
+  return qaInFlight
 }
 
 function applyQa(next) {

@@ -68,7 +68,7 @@
           :disabled="!activationCodeText.trim()"
           @click="submitActivationCode"
         >
-          安装授权码
+          {{ uploading ? '安装中...' : '安装授权码' }}
         </el-button>
 
         <el-divider>或上传 license.dat</el-divider>
@@ -91,7 +91,7 @@
           style="margin-top: 12px;"
           @click="uploadLicense"
         >
-          安装许可证
+          {{ uploading ? '安装中...' : '安装许可证' }}
         </el-button>
       </div>
 
@@ -153,7 +153,7 @@
         </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="savingNetwork" @click="saveNetwork">
-            保存网络配置
+            {{ savingNetwork ? '保存中...' : '保存网络配置' }}
           </el-button>
         </el-form-item>
       </el-form>

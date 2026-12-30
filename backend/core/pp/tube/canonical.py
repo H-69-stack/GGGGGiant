@@ -313,7 +313,7 @@ def _coarse_step_centerline(shape, progress_callback=None) -> tuple[np.ndarray, 
                 valid_p.append(float(sec["perimeter"]))
         return valid_t, valid_c, valid_p
 
-    n_coarse = int(np.clip(np.ceil(span / 20.0) + 1, 12, 32))
+    n_coarse = int(np.clip(np.ceil(span / 35.0) + 1, 10, 20))
     valid_t, valid_c, valid_p = _sample_coarse(n_coarse)
     if len(valid_c) < 4:
         valid_t, valid_c, valid_p = _sample_coarse(48)
@@ -338,34 +338,43 @@ def _coarse_step_centerline(shape, progress_callback=None) -> tuple[np.ndarray, 
     planes = planar_end_faces(shape, axis)
     start_t, end_t = float(ts[0]), float(ts[-1])
 
-    # 向首尾端各做轻量步进探测（1 mm 步长），贴近真实端面
-    def _probe_side(boundary_t: float, limit_t: float, side: int):
-        best_t = boundary_t
-        best_c = None
-        best_p = None
-        cursor = boundary_t + side * 1.0
-        steps = 0
-        while (cursor - limit_t) * side > 0 and steps < 40:
-            sec = section_shape(shape, spline(cursor), spline(cursor, 1), details=False, deflection=0.02)
-            if not sec["valid"]:
-                break
-            best_t = float(cursor)
-            best_c = np.asarray(sec["center"], dtype=float)
-            best_p = float(sec["perimeter"])
-            cursor += side * 1.0
-            steps += 1
-        return best_t, best_c, best_p
-
-    s_t, s_c, s_p = _probe_side(start_t, lo, -1)
-    e_t, e_c, e_p = _probe_side(end_t, hi, 1)
-
     records = list(zip(valid_t, valid_c, valid_p))
-    if s_c is not None:
-        records.insert(0, (s_t, s_c, s_p))
-        start_t = s_t
-    if e_c is not None:
-        records.append((e_t, e_c, e_p))
-        end_t = e_t
+    has_two_planes = planes is not None and len(planes) == 2
+
+    if not has_two_planes:
+        # 仅非平面端面才向首尾端做 1 mm 步进探测贴近真实端面；平面端面直接用面积质心，省去最多 80 次切面
+        def _probe_side(boundary_t: float, limit_t: float, side: int):
+            best_t = boundary_t
+            best_c = None
+            best_p = None
+            cursor = boundary_t + side * 1.0
+            steps = 0
+            while (cursor - limit_t) * side > 0 and steps < 40:
+                sec = section_shape(shape, spline(cursor), spline(cursor, 1), details=False, deflection=0.02)
+                if not sec["valid"]:
+                    break
+                best_t = float(cursor)
+                best_c = np.asarray(sec["center"], dtype=float)
+                best_p = float(sec["perimeter"])
+                cursor += side * 1.0
+                steps += 1
+            return best_t, best_c, best_p
+
+        s_t, s_c, s_p = _probe_side(start_t, lo, -1)
+        e_t, e_c, e_p = _probe_side(end_t, hi, 1)
+
+        if s_c is not None:
+            records.insert(0, (s_t, s_c, s_p))
+            start_t = s_t
+        if e_c is not None:
+            records.append((e_t, e_c, e_p))
+            end_t = e_t
+    else:
+        # 直接按两环形端面在主轴上的投影范围确定两端 2 / 4.5 mm 窗口参考点
+        proj_head = float(np.dot(np.asarray(planes[0]["point"], dtype=float) - origin_pts, axis))
+        proj_tail = float(np.dot(np.asarray(planes[-1]["point"], dtype=float) - origin_pts, axis))
+        start_t = min(proj_head, proj_tail)
+        end_t = max(proj_head, proj_tail)
 
     # 补充两端 2 mm / 4.5 mm 窗口截面用于可靠识别大小头
     for probe_t in (start_t + 2.0, start_t + 4.5, end_t - 4.5, end_t - 2.0):
@@ -444,6 +453,7 @@ def canonicalize_step_file(
         if dst != src:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+        aligned_shape = shape
         bbox = shape_bounding_box(shape)
     else:
         _progress(progress_callback, 2, "坐标系预处理：刚体变换实体至规范坐标系...")
@@ -472,6 +482,7 @@ def canonicalize_step_file(
         "coarse_centerline": canon_centers.tolist(),
         "method": "coarse_sections_xoy",
         "convention": "small_end_yoz_origin_inward_normal_pos_x_bend_xoy_pos_y",
+        "_aligned_shape": aligned_shape,
     }
 
 

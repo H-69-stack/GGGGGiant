@@ -5,6 +5,7 @@ FULL axes, not radii. Every exported model is a checked CAD solid; the display
 mesh is tessellated from that very solid.
 """
 import logging
+import math
 
 import numpy as np
 from scipy.special import ellipe
@@ -12,10 +13,17 @@ from scipy.optimize import brentq
 from core.common.solid_geometry import (
     ellipse_wire, parting_wire, contour_wire, loft, mesh_from_shape, step_bytes,
     revolve_profile, revolve_smooth_mandrel, revolve_smooth_cavity_three_face,
-    revolve_smooth_cavity_four_face,
+    revolve_smooth_cavity_four_face, revolve_curve_to_solid,
+    offset_axial_curve_radius, sample_axial_curve_radii, _curve_for_segment,
 )
 
 logger = logging.getLogger(__name__)
+
+FLATTENING_LENGTH_ROUNDING_TOL_MM = 0.15
+
+
+def _floor2(value: float) -> float:
+    return math.floor(float(value) * 100.0 + 1e-9) / 100.0
 
 
 def perimeter_series(rows):
@@ -279,7 +287,7 @@ def extract_belling_outer_profile(
     *,
     sections_full=None,
     end_straight_segments=None,
-    exclude_large_end_straight=True,
+    exclude_large_end_straight=False,
     smooth_perimeter=True,
 ):
     """与 BellingProcessor._build(mandrel=False) 同源的扩口外径低节点 C² 母线提取函数。
@@ -651,6 +659,8 @@ def flattening_defaults_from_sections(
     s_qa,
     p_qa,
     perimeter_offset_mm=2.0,
+    *,
+    flattening_length=None,
 ):
     """锁定最大截面单截面长轴并反解默认扁度 K_default。
 
@@ -723,10 +733,41 @@ def flattening_defaults_from_sections(
     equiv_circle_diameter = max_perimeter_adjusted / np.pi
     if max_dy >= max_dz:
         major_axis, press_axis = 'y', 'z'
+        max_section_span = max_dy
         fixed_major_axis = max_dy + 4.0
     else:
         major_axis, press_axis = 'z', 'y'
+        max_section_span = max_dz
         fixed_major_axis = max_dz + 4.0
+
+    detected_flare_len, rec_flare_fl = detect_flattening_flare_length(s_arr, p_arr)
+
+    if small_end == 'end':
+        x_ord = np.sort(float(s_arr[-1]) - s_arr)
+        p_ord = p_arr[::-1]
+    else:
+        x_ord = s_arr - float(s_arr[0])
+        p_ord = p_arr.copy()
+    total_len = float(x_ord[-1])
+    if flattening_length is not None and np.isfinite(float(flattening_length)) and float(flattening_length) > 0:
+        fl_ref = min(total_len, float(flattening_length))
+    else:
+        fl_ref = rec_flare_fl if rec_flare_fl > 0 else min(200.0, 0.5 * total_len)
+    x0_ref = max(0.0, total_len - fl_ref)
+    d0_ref = (float(np.interp(x0_ref, x_ord, p_ord)) + offset) / np.pi
+
+    flare_length_warning = ''
+    if (
+        flattening_length is not None
+        and np.isfinite(float(flattening_length))
+        and detected_flare_len > 5.0
+        and float(flattening_length) < detected_flare_len - 2.0
+    ):
+        flare_length_warning = (
+            f'提示：当前压扁段长度 ({float(flattening_length):.1f} mm) 小于大径端周长陡增区长度 '
+            f'({detected_flare_len:.1f} mm)，圆截面与压扁段交界处可能出现较明显折角；'
+            f'建议调至 {rec_flare_fl:.1f} mm 及以上以保证短轴平滑递减、长轴平滑递增。'
+        )
 
     result = {
         'valid': True,
@@ -735,16 +776,22 @@ def flattening_defaults_from_sections(
         'press_axis': press_axis,
         'max_section_dy_mm': max_dy,
         'max_section_dz_mm': max_dz,
+        'max_section_span_mm': max_section_span,
         'max_perimeter_qa_mm': max_perimeter_qa,
         'perimeter_offset_mm': offset,
         'max_perimeter_adjusted_mm': max_perimeter_adjusted,
         'equiv_circle_diameter_mm': equiv_circle_diameter,
         'fixed_major_axis_mm': fixed_major_axis,
+        'default_major_axis_mm': None,
         'default_minor_axis_mm': None,
         'default_k': None,
         'k_min': None,
         'k_max': None,
         'k_step': 0.05,
+        'detected_flare_length_mm': detected_flare_len,
+        'recommended_flare_flattening_mm': rec_flare_fl,
+        'start_circle_diameter_mm': d0_ref,
+        'flare_length_warning': flare_length_warning,
     }
     if fixed_major_axis < equiv_circle_diameter:
         result.update({
@@ -768,23 +815,324 @@ def flattening_defaults_from_sections(
         })
         return result
 
+    p_solve = max_perimeter_adjusted
     a0 = fixed_major_axis / 2.0
-    if abs(max_perimeter_adjusted - np.pi * fixed_major_axis) <= 1e-6:
+    if abs(p_solve - np.pi * fixed_major_axis) <= 1e-6:
         b0 = a0
     else:
         b0 = brentq(
-            lambda b: ellipse_perimeter(a0, b) - max_perimeter_adjusted,
+            lambda b: ellipse_perimeter(a0, b) - p_solve,
             1e-9, a0, xtol=1e-14, rtol=1e-13,
         )
-    default_minor_axis = 2.0 * b0
-    default_k = max(1.0, fixed_major_axis / default_minor_axis)
+    k_base = max(1.0, fixed_major_axis / (2.0 * b0))
+
+    # 长轴下界约束：A_end >= min_major
+    min_major = max(equiv_circle_diameter + 1e-3, min(fixed_major_axis, max_section_span + 1.0))
+    if 2.0 * min_major < p_solve - 1e-6 and min_major > equiv_circle_diameter:
+        b_m = brentq(
+            lambda b: ellipse_perimeter(min_major / 2.0, b) - p_solve,
+            1e-9, min_major / 2.0, xtol=1e-14, rtol=1e-13,
+        )
+        k_major_min = max(1.0, (min_major / 2.0) / b_m)
+    else:
+        k_major_min = 1.0
+
+    # 短轴严格递减下界约束：B_end < d0_ref
+    k_minor_min = 1.0
+    if d0_ref < equiv_circle_diameter + 1e-6 and d0_ref > 1.0:
+        b_max_target = min(equiv_circle_diameter - 1e-3, d0_ref - min(0.4, 0.015 * d0_ref))
+        if b_max_target > 0.15 * equiv_circle_diameter:
+            a_m, b_m = ellipse_params_from_perimeter(p_solve, b_max_target)
+            k_minor_min = max(1.0, a_m / b_m)
+
+    default_k = max(k_base, k_minor_min)
+    default_major_axis, default_minor_axis = ellipse_axes_from_ratio(p_solve, default_k)
+
+    # 物理扁度上界：避免极端薄扁截面
+    b_min_phys = max(0.5, 0.08 * equiv_circle_diameter)
+    if b_min_phys < equiv_circle_diameter - 1e-3:
+        a_p, b_p = ellipse_params_from_perimeter(p_solve, b_min_phys)
+        k_phys_max = min(10.0, max(default_k, a_p / b_p))
+    else:
+        k_phys_max = 10.0
+
+    k_min = min(default_k, max(1.0, k_major_min, k_minor_min, default_k - 0.3))
+    k_max = min(k_phys_max, default_k + 0.3)
+
     result.update({
+        'default_major_axis_mm': default_major_axis,
         'default_minor_axis_mm': default_minor_axis,
         'default_k': default_k,
-        'k_min': max(1.0, default_k - 0.3),
-        'k_max': default_k + 0.3,
+        'k_min': k_min,
+        'k_max': k_max,
     })
     return result
+
+
+def detect_flattening_flare_length(s_qa, p_qa):
+    """自动识别 1D 数据库周长在大径端的扩口陡增区长度及带缓冲的推荐压扁段长度。
+
+    返回 ``(detected_flare_length_mm, recommended_flare_flattening_mm)``；
+    若无明显扩口陡增区（或整管均匀大锥度），返回 ``(0.0, 0.0)``。
+    """
+    s_arr = np.asarray(s_qa, float).ravel()
+    p_arr = np.asarray(p_qa, float).ravel()
+    if s_arr.size < 6 or p_arr.size != s_arr.size:
+        return 0.0, 0.0
+    order = np.argsort(s_arr)
+    s_arr, p_arr = s_arr[order], p_arr[order]
+    small_end = identify_small_end_side(s_arr, p_arr)
+    if small_end == 'end':
+        x = np.sort(float(s_arr[-1]) - s_arr)
+        p = p_arr[::-1]
+    else:
+        x = s_arr - float(s_arr[0])
+        p = p_arr.copy()
+    total_len = float(x[-1])
+    if total_len < 20.0 or np.any(np.diff(x) <= 0):
+        return 0.0, 0.0
+
+    d_eq = p / np.pi
+    g = np.gradient(d_eq, x)
+    mask_body = x <= 0.65 * total_len
+    if not np.any(mask_body):
+        return 0.0, 0.0
+    g_body = max(0.0, float(np.median(g[mask_body])))
+    g_thresh = max(0.035, 2.5 * g_body + 0.012)
+
+    valid_idx = np.where((x >= 0.15 * total_len) & (g > g_thresh))[0]
+    if valid_idx.size == 0:
+        return 0.0, 0.0
+
+    # 从最后一个陡增站位向左回溯，忽略 <= 15 mm 的局部平缓小段（如末端收口）
+    idx_cur = int(valid_idx[-1])
+    idx_knee = idx_cur
+    flat_start_x = None
+    while idx_cur > 0 and x[idx_cur] >= 0.15 * total_len:
+        if g[idx_cur] > g_thresh:
+            idx_knee = idx_cur
+            flat_start_x = None
+        else:
+            if flat_start_x is None:
+                flat_start_x = float(x[idx_cur])
+            if flat_start_x - float(x[idx_cur]) >= 15.0:
+                break
+        idx_cur -= 1
+
+    flare_len = float(total_len - float(x[idx_knee]))
+    if flare_len < 5.0 or flare_len >= 0.85 * total_len:
+        return 0.0, 0.0
+    lead = min(40.0, max(20.0, 0.35 * flare_len))
+    rec_flare_fl = min(total_len, math.ceil((flare_len + lead) / 5.0 - 1e-9) * 5.0)
+    return round(flare_len, 2), round(rec_flare_fl, 2)
+
+
+def _solve_major_for_perimeter_and_minor(perimeter_val, minor_full):
+    """给定目标周长与短全轴，数值反解满足椭圆周长的长全轴。"""
+    b = float(minor_full) / 2.0
+    p_val = float(perimeter_val)
+    if 2.0 * np.pi * b >= p_val - 1e-9:
+        return float(minor_full)
+    a = brentq(
+        lambda av: ellipse_perimeter(av, b) - p_val,
+        b, p_val / 2.0, xtol=1e-12, rtol=1e-12,
+    )
+    return 2.0 * a
+
+
+def compute_blackbox_flattening_axes(
+    grid_x,
+    perimeters_qa,
+    *,
+    total_length,
+    flattening_length,
+    perimeter_offset_mm=2.0,
+    ratio=1.0,
+):
+    """两段式黑箱压扁截面求解器（返回 ``(dims_half, meta)``）。
+
+    全管按 ``x0 = max(0, total_length - flattening_length)`` 分为两段：
+    1) 圆截面段 ``[0, x0]``：严格正圆（``a == b``），并在 ``x0`` 前做微领口零折角平滑衔接；
+    2) 压扁段 ``[x0, total_length]``：短轴 ``B(x)`` 严格单调递减、长轴 ``A(x)`` 经带解析梯度
+       QP 光顺严格单调递增，且全管每站椭圆周长严格 ``>= P_db(x) + perimeter_offset_mm``。
+    """
+    from scipy.optimize import Bounds, LinearConstraint, minimize
+
+    gx = np.asarray(grid_x, dtype=float).ravel()
+    p_qa = np.asarray(perimeters_qa, dtype=float).ravel()
+    if gx.size < 2 or p_qa.size != gx.size:
+        raise ValueError('压扁黑箱需要至少 2 个站位')
+    total = float(total_length)
+    fl = float(flattening_length)
+    offset = float(perimeter_offset_mm)
+    chosen_k = max(1.0, float(ratio))
+
+    p_min = p_qa + offset
+    d_eq = p_min / np.pi
+    a_end, b_end = ellipse_axes_from_ratio(float(p_min[-1]), chosen_k)
+
+    x0 = max(0.0, total - fl)
+    idx0 = int(np.argmin(np.abs(gx - x0)))
+
+    delta_d0 = 0.0
+    if idx0 > 0 and x0 > 1e-6:
+        k_l = max(0, int(np.searchsorted(gx, x0 - 5.0)))
+        k_r = min(len(gx) - 1, int(np.searchsorted(gx, x0 + 5.0)))
+        if k_r <= k_l:
+            k_l = max(0, idx0 - 1)
+            k_r = min(len(gx) - 1, idx0 + 1)
+        m0 = max(0.0, float((d_eq[k_r] - d_eq[k_l]) / max(1e-6, gx[k_r] - gx[k_l])))
+        kappa_est = max(1e-4, 2.0 * max(1.0, a_end - float(d_eq[idx0])) / max(1.0, fl ** 2))
+        if m0 > 1e-6 and a_end > float(d_eq[idx0]) + 0.5:
+            delta_d0 = min(0.6, 1.5 * (m0 ** 2) / kappa_est + 0.02 * m0 * min(30.0, 0.25 * fl))
+            if b_end < float(d_eq[idx0]) - 0.1:
+                delta_d0 = min(delta_d0, 0.5 * (a_end - float(d_eq[idx0])))
+        d0 = float(d_eq[idx0]) + delta_d0
+
+        # 极端退化防线：确保末端短轴严格小于起点圆直径
+        if b_end >= d0 - 0.05:
+            b_target = min(d0 - min(0.3, 0.01 * d0), float(p_min[-1]) / np.pi - 1e-3)
+            if b_target > 0.15 * (float(p_min[-1]) / np.pi):
+                a_h, b_h = ellipse_params_from_perimeter(float(p_min[-1]), b_target)
+                a_end, b_end = 2.0 * a_h, 2.0 * b_h
+
+        # 圆截面段 [0, x0] 微领口零折角 Hermite 衔接
+        d_circ = d_eq[:idx0 + 1].copy()
+        if m0 > 1e-6 and x0 > 2.0 and idx0 >= 2:
+            w = min(x0, max(25.0, min(60.0, 0.4 * fl)))
+            mask_w = gx[:idx0 + 1] >= (x0 - w)
+            if int(np.sum(mask_w)) >= 2:
+                xw = gx[:idx0 + 1][mask_w]
+                span_w = max(1e-6, float(xw[-1] - xw[0]))
+                tau = (xw - float(xw[0])) / span_w
+                iw0 = int(np.where(mask_w)[0][0])
+                d_s = float(d_circ[iw0])
+                ir_s = min(idx0, iw0 + 2)
+                il_s = max(0, iw0 - 1)
+                m_s = max(0.0, float((d_circ[ir_s] - d_circ[il_s]) / max(1e-6, gx[ir_s] - gx[il_s])))
+                h00 = 2.0 * tau ** 3 - 3.0 * tau ** 2 + 1.0
+                h10 = tau ** 3 - 2.0 * tau ** 2 + tau
+                h01 = -2.0 * tau ** 3 + 3.0 * tau ** 2
+                herm = h00 * d_s + h10 * (span_w * m_s) + h01 * d0
+                cand = np.minimum(d0, np.maximum(d_circ[mask_w], herm))
+                # 若窗口内原数据库等效直径单调不减，保持单调不减避免局部回落
+                if float(np.min(np.diff(d_eq[:idx0 + 1][mask_w]))) >= -1e-3:
+                    cand = np.maximum.accumulate(cand)
+                cand[-1] = d0
+                d_circ[mask_w] = cand
+            else:
+                d_circ[-1] = d0
+        else:
+            d_circ[-1] = d0
+        has_left_collar = True
+    else:
+        d0 = float(d_eq[0])
+        if b_end >= d0 - 0.05:
+            b_target = min(d0 - min(0.3, 0.01 * d0), float(p_min[-1]) / np.pi - 1e-3)
+            if b_target > 0.15 * (float(p_min[-1]) / np.pi):
+                a_h, b_h = ellipse_params_from_perimeter(float(p_min[-1]), b_target)
+                a_end, b_end = 2.0 * a_h, 2.0 * b_h
+        d_circ = np.array([d0], dtype=float)
+        has_left_collar = False
+
+    # 压扁段 [x0, L]
+    xf = gx[idx0:]
+    nf = xf.size
+    uf = np.clip((xf - float(xf[0])) / max(1e-9, float(xf[-1] - xf[0])), 0.0, 1.0)
+    bf = d0 + (b_end - d0) * (uf ** 2)
+
+    a_req = np.array([
+        _solve_major_for_perimeter_and_minor(float(pm), float(bm))
+        for pm, bm in zip(p_min[idx0:], bf)
+    ], dtype=float)
+    a_req[0] = d0
+    a_end_eff = max(float(a_end), float(np.max(a_req)))
+    a_req[-1] = a_end_eff
+
+    qp_ok = True
+    if nf <= 2:
+        af = np.array([d0, a_end_eff], dtype=float)[:nf]
+    else:
+        m = nf - 2
+        h = np.diff(xf)
+        hm = 0.5 * (h[:-1] + h[1:])
+        # 组装一阶差分矩阵 d1 = D1 @ x + c1
+        d1_mat = np.zeros((nf - 1, m), dtype=float)
+        c1 = np.zeros(nf - 1, dtype=float)
+        for i in range(nf - 1):
+            inv_h = 1.0 / max(1e-9, float(h[i]))
+            if i == 0:
+                c1[i] = -d0 * inv_h
+                d1_mat[i, 0] = inv_h
+            elif i == nf - 2:
+                d1_mat[i, m - 1] = -inv_h
+                c1[i] = a_end_eff * inv_h
+            else:
+                d1_mat[i, i - 1] = -inv_h
+                d1_mat[i, i] = inv_h
+        # 组装二阶差分矩阵 d2 = D2 @ x + c2
+        inv_hm = 1.0 / np.maximum(1e-9, hm)
+        d2_mat = (d1_mat[1:] - d1_mat[:-1]) * inv_hm[:, None]
+        c2 = (c1[1:] - c1[:-1]) * inv_hm
+
+        w2 = 2000.0
+        w_s0 = 5000.0 if has_left_collar else 0.0
+        a_req_int = a_req[1:-1]
+        h_mat = 2.0 * w2 * (d2_mat.T @ (hm[:, None] * d2_mat)) + np.eye(m)
+        g_vec = -2.0 * w2 * (d2_mat.T @ (hm * c2)) + a_req_int
+        if w_s0 > 0.0:
+            h_mat += 2.0 * w_s0 * np.outer(d1_mat[0], d1_mat[0])
+            g_vec -= 2.0 * w_s0 * (d1_mat[0] * c1[0])
+
+        lb = np.maximum(d0, a_req_int)
+        ub = np.full(m, a_end_eff, dtype=float)
+        lb = np.minimum(lb, ub)
+        a_init = np.maximum(lb, d0 + (a_end_eff - d0) * (uf[1:-1] ** 1.8))
+        a_init = np.clip(np.maximum.accumulate(a_init), lb, ub)
+
+        if m >= 2:
+            m_mono = np.zeros((m - 1, m), dtype=float)
+            idx_r = np.arange(m - 1)
+            m_mono[idx_r, idx_r] = -1.0
+            m_mono[idx_r, idx_r + 1] = 1.0
+            constraints = [LinearConstraint(m_mono, np.zeros(m - 1), np.full(m - 1, np.inf))]
+        else:
+            constraints = []
+
+        res = minimize(
+            lambda vec: 0.5 * float(vec @ (h_mat @ vec)) - float(g_vec @ vec),
+            a_init,
+            method='SLSQP',
+            jac=lambda vec: h_mat @ vec - g_vec,
+            bounds=Bounds(lb, ub),
+            constraints=constraints,
+            options={'maxiter': 400, 'ftol': 1e-11},
+        )
+        qp_ok = bool(res.success)
+        af = np.r_[d0, res.x, a_end_eff]
+        # 确定性安全投影兜底：保证 100% 满足周长下界与严格单调不减
+        af = np.maximum(af, a_req)
+        af = np.maximum.accumulate(af)
+        af = np.minimum(af, a_end_eff)
+        af[0] = d0
+        af[-1] = a_end_eff
+
+    a_all = np.r_[d_circ[:-1], af]
+    b_all = np.r_[d_circ[:-1], bf]
+    p_actual = np.array([ellipse_perimeter(a / 2.0, b / 2.0) for a, b in zip(a_all, b_all)], dtype=float)
+    meta = {
+        'junction_x_mm': float(gx[idx0]),
+        'junction_index': int(idx0),
+        'start_circle_diameter_mm': float(d0),
+        'collar_lift_mm': float(delta_d0),
+        'end_major_axis_mm': float(a_end_eff),
+        'end_minor_axis_mm': float(b_end),
+        'end_ratio': float(a_end_eff / max(1e-9, b_end)),
+        'min_perimeter_margin_mm': float(np.min(p_actual - p_qa)),
+        'max_perimeter_margin_mm': float(np.max(p_actual - p_qa)),
+        'qp_converged': qp_ok,
+    }
+    return np.column_stack([a_all / 2.0, b_all / 2.0]), meta
 
 
 def flattening_defaults_for_rows(
@@ -793,8 +1141,9 @@ def flattening_defaults_for_rows(
     perimeter_offset_mm=2.0,
     *,
     smooth_perimeter=True,
-    exclude_large_end_straight=True,
+    exclude_large_end_straight=False,
     end_straight_segments=None,
+    flattening_length=None,
 ):
     """Extract (s, P) from process rows, optionally trim straight end & smooth, then compute defaults."""
     raw_rows, raw_s, _raw_p = perimeter_series(perimeter_data)
@@ -817,12 +1166,15 @@ def flattening_defaults_for_rows(
     if smooth_perimeter:
         p = smooth_perimeter_series(s, p)
     result = flattening_defaults_from_sections(
-        sections_eff, s, p, perimeter_offset_mm=perimeter_offset_mm)
+        sections_eff, s, p, perimeter_offset_mm=perimeter_offset_mm,
+        flattening_length=flattening_length,
+    )
     result.update({
         'large_end_straight_mm': float(ls_mm),
         'large_end_straight_source': ls_source,
         'exclude_large_end_straight': bool(exclude_large_end_straight),
         'effective_length_mm': float(s[-1]),
+        'recommended_total_length_mm': _floor2(float(s[-1])),
         'source_length_mm': float(raw_total),
     })
     return result
@@ -1512,18 +1864,17 @@ class BaseProcessor:
 class BellingProcessor(BaseProcessor):
     def __init__(self):
         super().__init__()
+        # 兼容旧调用方属性，现行扩口芯轴恒基于扩口型腔全长生成，不再截短或小端延长。
         self.belling_length = 200.
         self.wall_thickness = 2.
         self.wall_thickness_source = 'data'
-        # 正式几何口径：data 来源先用系统壁厚平台规整结果，再计算芯轴半径。
-        # 仅 wall_thickness_source='data' 且为芯轴时生效；腔体不使用壁厚。
-        self.regularize_wall_thickness = True
+        # 关闭对图1逐站壁厚的二次平台规整（仅保留只读验证性诊断 wall_thickness_validation）。
+        self.regularize_wall_thickness = False
         self.length_allowance = 0.
-        self.match_cavity_length = False
-        self.exclude_large_end_straight = True
+        self.match_cavity_length = True
+        self.exclude_large_end_straight = False
         self.end_straight_segments = None
-        # 硬性口径：长芯轴存在小端直圆柱延伸段时，交界 4 mm 光滑圆角过渡必生效。
-        self.junction_fillet_mm = 4.0
+        self.junction_fillet_mm = 0.0
         self.resample_step_mm = 1.
         self.revolve_segments = 96
         self.cavity_mesh = self.cavity_shape = None
@@ -1570,63 +1921,68 @@ class BellingProcessor(BaseProcessor):
             np.r_[np.full(len(z_head), float(wall[0])), wall],
         )
 
-    def _build(self, mandrel=False):
+    def _prepare_cavity_basis(self):
+        """与扩口型腔完全同源的前置管线：返回型腔网格、对齐后 X 轴坐标及实际母线。"""
         raw_rows, raw_s, _ = perimeter_series(self.perimeter_data)
         source_length = float(raw_s[-1])
-        raw_belling = float(self.belling_length)
-        if mandrel and (raw_belling <= 0 or raw_belling > source_length + 1e-6):
-            raise ValueError('扩口长度必须在已确认的周长数据范围内')
-
-        wall_regularization = None
-        if (
-            mandrel
-            and self.wall_thickness_source == 'data'
-            and getattr(self, 'regularize_wall_thickness', True)
-        ):
-            raw_rows, wall_regularization = regularize_wall_thickness_rows(raw_rows)
-            if not wall_regularization.get('applied'):
-                logger.info('扩口芯轴壁厚平台规整未生效，沿用逐站实测壁厚：%s', wall_regularization.get('reason'))
-
         ls_mm = 0.0
         ls_source = 'none'
-        if getattr(self, 'exclude_large_end_straight', True):
+        if getattr(self, 'exclude_large_end_straight', False):
             ls_mm, ls_source = detect_large_end_straight(
                 raw_rows,
                 sections=self.sections_full,
                 end_straight_segments=getattr(self, 'end_straight_segments', None),
             )
-
         rows = _trim_large_end_rows(raw_rows, ls_mm) if ls_mm > 1e-9 else raw_rows
         rows, s, p = perimeter_series(rows)
         if getattr(self, 'smooth_perimeter', True):
             p = smooth_perimeter_series(s, p)
-
         cavity_length = float(s[-1])
-        if mandrel:
-            length = raw_belling - ls_mm
-            if length <= 1e-6:
-                raise ValueError(
-                    f'剔除大径端直管段 {ls_mm:.3f} mm 后有效扩口长度不足（当前设置 {raw_belling:.3f} mm）'
-                )
-        else:
-            length = cavity_length
-
-        if length <= 0 or length > cavity_length + 1e-6:
-            raise ValueError('扩口长度必须在已确认的周长数据范围内')
-
-        grid = np.unique(np.r_[0, s[(s > 0) & (s < length)], length])
+        if cavity_length <= 0:
+            raise ValueError('扩口型腔有效长度必须大于零')
+        grid = np.unique(np.r_[0.0, s[(s > 0.0) & (s < cavity_length)], cavity_length])
         radii = np.interp(grid, s, p) / (2.0 * np.pi)
-        outer_diameters = 2.0 * radii.copy()
-        wall = None
-        match_cavity = bool(getattr(self, 'match_cavity_length', False))
-        profile_interval = [0.0, float(length)]
-        extended_end = None
-        ext_len = 0.0
-        ext_radius = float(min(radii[0], radii[-1]))
-        transition_len = 0.0
+        if np.any(radii <= 0):
+            raise ValueError('扩口型腔外径半径必须为正数')
 
-        if mandrel:
-            source_mode = self.wall_thickness_source
+        # 统一转入标准 X 轴坐标系：小径端在 x = 0，大径端在 x = cavity_length
+        if float(radii[-1]) <= float(radii[0]):
+            reversed_order = True
+            grid_x = (cavity_length - grid)[::-1]
+            radii_x = radii[::-1]
+        else:
+            reversed_order = False
+            grid_x = grid.copy()
+            radii_x = radii.copy()
+
+        cavity_curve = _curve_for_segment(grid_x, radii_x, axis='x', approx_tol=0.005)
+        return (
+            raw_rows, rows, s, grid, grid_x, radii_x, cavity_curve,
+            cavity_length, source_length, float(ls_mm), ls_source, reversed_order,
+        )
+
+    def _build(self, mandrel=False):
+        (
+            raw_rows, rows, s, grid, grid_x, radii_x, cavity_curve,
+            cavity_length, source_length, ls_mm, ls_source, reversed_order,
+        ) = self._prepare_cavity_basis()
+
+        wall = None
+        wall_validation = None
+        wall_regularization = None
+        source_mode = self.wall_thickness_source
+
+        if not mandrel:
+            # 扩口型腔 100% 保持既有原生 3 面回转体实现不变
+            shape = revolve_smooth_cavity_three_face(grid_x, radii_x)
+            grid_out, radii_out, outer_diameters = grid_x, radii_x, 2.0 * radii_x.copy()
+            profile_interval = [0.0, float(cavity_length)]
+            derived_from_cavity = False
+        else:
+            # 扩口芯轴直接以扩口型腔真实母线为基准全长生成（不截短、不延长、无圆角）
+            cavity_r_x = sample_axial_curve_radii(cavity_curve, grid_x, axis='x')
+            outer_diameters = 2.0 * cavity_r_x
+
             if source_mode == 'data':
                 if all(row.get('壁厚(mm)') is not None for row in rows):
                     try:
@@ -1635,115 +1991,87 @@ class BellingProcessor(BaseProcessor):
                         raise ValueError('前序型线缺少壁厚，请补齐数据或指定统一壁厚')
                     if not np.all(np.isfinite(values)) or np.any(values <= 0):
                         raise ValueError('前序壁厚必须为有限正数')
-                    wall = np.interp(grid, s, values)
+                    wall_grid = np.interp(grid, s, values)
+                    wall = wall_grid[::-1] if reversed_order else wall_grid.copy()
+
+                    # 只读验证性诊断：不改写建模壁厚，仅评估与平台规整曲线的偏差
+                    _reg_rows, reg_info = regularize_wall_thickness_rows(raw_rows)
+                    wall_validation = {
+                        'mode': 'validation_only',
+                        'applied_to_geometry': False,
+                        'regularization_available': bool(reg_info.get('applied')),
+                        'max_abs_diff_mm': reg_info.get('max_abs_correction_mm'),
+                        'mean_abs_diff_mm': reg_info.get('mean_abs_correction_mm'),
+                        'fields': reg_info.get('fields'),
+                        'reason': reg_info.get('reason'),
+                    }
+
+                    # 若外部显式开启 regularize_wall_thickness=True，保留兼容分支；默认 False
+                    if getattr(self, 'regularize_wall_thickness', False) and reg_info.get('applied'):
+                        reg_eff = _trim_large_end_rows(_reg_rows, ls_mm) if ls_mm > 1e-9 else _reg_rows
+                        _rr, rs, _rp = perimeter_series(reg_eff)
+                        r_vals = np.array([row['壁厚(mm)'] for row in reg_eff], float)
+                        r_wall_grid = np.interp(grid, rs, r_vals)
+                        wall = r_wall_grid[::-1] if reversed_order else r_wall_grid.copy()
+                        wall_regularization = reg_info
                 elif all('壁厚(mm)' not in row for row in rows) and np.isfinite(float(self.wall_thickness)) and float(self.wall_thickness) > 0:
-                    # 当传入数据完全未含「壁厚(mm)」列（例如仅含长度与周长的简易记录）时自动沿用默认统一壁厚
-                    wall = np.full(len(grid), float(self.wall_thickness))
+                    wall = np.full(len(grid_x), float(self.wall_thickness), dtype=float)
                     source_mode = 'constant'
                 else:
                     raise ValueError('前序型线缺少壁厚，请补齐数据或指定统一壁厚')
             elif source_mode == 'constant':
-                wall = np.full(len(grid), float(self.wall_thickness))
-                if not np.all(np.isfinite(wall)) or np.any(wall <= 0):
+                t0 = float(self.wall_thickness)
+                if not np.isfinite(t0) or t0 <= 0:
                     raise ValueError('指定壁厚必须为有限正数')
+                wall = np.full(len(grid_x), t0, dtype=float)
             else:
                 raise ValueError('未知芯轴壁厚来源')
-            radii -= wall
-            if np.any(radii <= 0):
+
+            mandrel_r_x = cavity_r_x - wall
+            if not np.all(np.isfinite(mandrel_r_x)) or np.any(mandrel_r_x <= 0):
                 raise ValueError('壁厚过大，芯轴半径必须大于零')
 
-            allowance = float(self.length_allowance)
-            if allowance < 0:
-                raise ValueError('长度余量不能为负')
-
-            base_end = cavity_length if match_cavity else length
-            target_end = base_end + allowance
-            ext_len = max(0.0, target_end - length)
-            r_start = float(radii[0])
-            r_end = float(radii[-1])
-
-            # 统一转入标准 X 轴坐标系：小径端在 x = 0，大径端在 x = target_end
-            if r_end <= r_start:
-                # 常规方向（s=0 大端 → s=length 小端，含等径）：反转使小端落于 x=0
-                ext_radius = r_end
-                x_flare = (length - grid)[::-1]
-                r_flare = radii[::-1]
-                outer_x = outer_diameters[::-1]
-                wall_x = wall[::-1]
-                small_side = 'end'
+            is_uniform = (source_mode == 'constant') or bool(np.allclose(wall, wall[0], rtol=0.0, atol=1e-9))
+            if is_uniform:
+                # 统一壁厚：直接径向等距偏置型腔母线，保证处处严格 R_m(x) == R_c(x) - t0
+                mandrel_curve = offset_axial_curve_radius(cavity_curve, -float(wall[0]), axis='x')
+                shape = revolve_curve_to_solid(mandrel_curve, axis='x')
             else:
-                # 反向（s=0 本身为小端）：x=0 本身即为小端
-                ext_radius = r_start
-                x_flare = grid.copy()
-                r_flare = radii.copy()
-                outer_x = outer_diameters.copy()
-                wall_x = wall.copy()
-                small_side = 'start'
+                # 逐站变壁厚：基于 (grid_x, cavity_r_x - wall) 直接回转成 3 面实体
+                shape = revolve_smooth_mandrel(grid_x, mandrel_r_x, axis='x')
 
-            if ext_len > 1e-9:
-                extended_end = small_side
-                flare_shifted = x_flare + ext_len
-                profile_interval = [float(ext_len), float(target_end)]
-                shape, build_info = revolve_smooth_mandrel(
-                    flare_shifted,
-                    r_flare,
-                    ext_before=(0.0, ext_radius),
-                    fillet_mm=float(getattr(self, 'junction_fillet_mm', 4.0)),
-                    axis='x',
-                    return_info=True,
-                )
-                transition_len = float(build_info.get('transition_length_mm', 0.0))
-                grid, radii, outer_diameters, wall = self._prepend_uniform_head(
-                    x_flare, r_flare, outer_x, wall_x, ext_len, ext_radius, self.resample_step_mm
-                )
-            else:
-                shape, build_info = revolve_smooth_mandrel(
-                    x_flare,
-                    r_flare,
-                    axis='x',
-                    return_info=True,
-                )
-                grid, radii, outer_diameters, wall = x_flare, r_flare, outer_x, wall_x
-        else:
-            if np.any(radii <= 0):
-                raise ValueError('壁厚过大，芯轴半径必须大于零')
-            # 扩口腔体同样转入标准 X 轴坐标系：小径端在 x = 0，大径端在 x = cavity_length
-            if float(radii[-1]) <= float(radii[0]):
-                grid_x = (cavity_length - grid)[::-1]
-                radii_x = radii[::-1]
-                outer_x = outer_diameters[::-1]
-            else:
-                grid_x = grid.copy()
-                radii_x = radii.copy()
-                outer_x = outer_diameters.copy()
-            shape = revolve_smooth_cavity_three_face(grid_x, radii_x)
-            grid, radii, outer_diameters = grid_x, radii_x, outer_x
+            grid_out = grid_x
+            radii_out = mandrel_r_x
+            profile_interval = [0.0, float(cavity_length)]
+            derived_from_cavity = True
 
         summary = {
             'profile_interval_mm': profile_interval,
-            'model_length_mm': float(grid[-1]),
+            'model_length_mm': float(grid_out[-1]),
             'source_length_mm': source_length,
             'large_end_straight_mm': float(ls_mm),
             'large_end_straight_source': ls_source,
-            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', True)),
+            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', False)),
             'coordinates': 'canonical_x',
-            'stations_mm': grid.tolist(),
-            'diameters_mm': (2.0 * radii).tolist(),
+            'stations_mm': grid_out.tolist(),
+            'diameters_mm': (2.0 * radii_out).tolist(),
             'outer_diameters_mm': outer_diameters.tolist(),
             'wall_thickness_mm': wall.tolist() if wall is not None else None,
-            'wall_thickness_source': self.wall_thickness_source if mandrel else None,
+            'wall_thickness_source': source_mode if mandrel else None,
             'wall_thickness_regularization': wall_regularization if mandrel else None,
-            'match_cavity_length': match_cavity if mandrel else None,
+            'wall_thickness_validation': wall_validation if mandrel else None,
+            'derived_from_cavity': derived_from_cavity if mandrel else None,
+            'match_cavity_length': True if mandrel else None,
             'cavity_length_mm': cavity_length,
-            'transition_length_mm': float(transition_len) if mandrel else 0.0,
-            'extension_length_mm': float(ext_len) if mandrel else 0.0,
-            'extension_diameter_mm': float(2.0 * ext_radius) if mandrel else None,
-            'extended_end': extended_end if mandrel else None,
+            'transition_length_mm': 0.0,
+            'extension_length_mm': 0.0,
+            'extension_diameter_mm': None,
+            'extended_end': None,
             'end_slope_dr_dz': 0.0 if mandrel else None,
         }
         setattr(self, 'mandrel_profile' if mandrel else 'cavity_profile', summary)
         theta = np.arange(96) * 2.0 * np.pi / 96.0
-        rings = [np.column_stack((np.full(96, x_pos), r * np.cos(theta), r * np.sin(theta))) for x_pos, r in zip(grid, radii)]
+        rings = [np.column_stack((np.full(96, x_pos), r * np.cos(theta), r * np.sin(theta))) for x_pos, r in zip(grid_out, radii_out)]
         return shape, rings
 
     def generate_model(self):
@@ -1778,6 +2106,9 @@ class FlatteningProcessor(BaseProcessor):
         self.major_axis = None
         self.flattening_info = None
         self.fixed_major_axis_mm = None
+        self.resolved_end_major_axis_mm = None
+        self.resolved_end_minor_axis_mm = None
+        self.flattening_blackbox_meta = None
         self.default_k = None
         self.k_min = None
         self.k_max = None
@@ -1786,8 +2117,8 @@ class FlatteningProcessor(BaseProcessor):
         self.canonical_align = False
         self.native_three_face = False
         self.native_four_face = False
-        # 大径端直管段剔除开关（与扩口统一，默认开启）
-        self.exclude_large_end_straight = True
+        # 大径端直管段剔除开关（与扩口/压弯统一，默认关闭）
+        self.exclude_large_end_straight = False
         self.end_straight_segments = None
         self.large_end_straight_mm = 0.0
         self.large_end_straight_source = 'none'
@@ -1798,7 +2129,7 @@ class FlatteningProcessor(BaseProcessor):
         raw_total = float(raw_s[-1])
         ls_mm = 0.0
         ls_source = 'none'
-        if getattr(self, 'exclude_large_end_straight', True):
+        if getattr(self, 'exclude_large_end_straight', False):
             ls_mm, ls_source = detect_large_end_straight(
                 raw_rows,
                 sections=self.sections_full,
@@ -1822,15 +2153,19 @@ class FlatteningProcessor(BaseProcessor):
         rows, s, p, _sections_eff, _ls_mm, _ls_source, _raw_total = self._effective_data()
         return rows, s, p
 
-    def flattening_defaults(self, perimeter_offset_mm=None):
+    def flattening_defaults(self, perimeter_offset_mm=None, flattening_length=None):
         offset = float(self.perimeter_offset_mm if perimeter_offset_mm is None else perimeter_offset_mm)
+        fl_arg = getattr(self, 'flattening_length', None) if flattening_length is None else flattening_length
         _rows, s, p, sections_eff, ls_mm, ls_source, raw_total = self._effective_data()
-        result = flattening_defaults_from_sections(sections_eff, s, p, offset)
+        result = flattening_defaults_from_sections(
+            sections_eff, s, p, offset, flattening_length=fl_arg,
+        )
         result.update({
             'large_end_straight_mm': float(ls_mm),
             'large_end_straight_source': ls_source,
-            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', True)),
+            'exclude_large_end_straight': bool(getattr(self, 'exclude_large_end_straight', False)),
             'effective_length_mm': float(s[-1]),
+            'recommended_total_length_mm': _floor2(float(s[-1])),
             'source_length_mm': float(raw_total),
         })
         return result
@@ -1854,62 +2189,58 @@ class FlatteningProcessor(BaseProcessor):
         return ratio, info
 
     def _ordered_perimeter_from_small_end(self):
-        """将周长序列统一排列为「小径端 s=0 → 大径端 s=total」，压扁仍从大径端起算。"""
+        """将周长序列统一排列为「小径端 x=0 → 大径端 x=total」，两段式压扁从大径端起算。"""
         _rows, s, p, _sections_eff, ls_mm, _ls_source, raw_total = self._effective_data()
         eff_total = float(s[-1])
         if self.total_length is None:
             total = eff_total
         else:
             total = float(self.total_length)
-            # 前端可能仍持有未剔除大端直管段前的总长；开启剔除时自动钳位至有效总长
-            if ls_mm > 1e-9 and eff_total < total <= raw_total + 1e-3:
+            # 前端显示精度四舍五入（≤0.15mm）或未剔除直管段前的旧总长，自动钳位至有效总长
+            if eff_total < total <= eff_total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
                 total = eff_total
-        fl, tl = float(self.flattening_length), float(self.transition_length)
-        if min(total, fl) <= 0 or tl < 0 or total > eff_total + 1e-6:
-            raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
-        if fl > total + 1e-6:
-            raise ValueError(f'压扁段长度 ({fl:.1f} mm) 超出剔除直管段后的有效总长 ({total:.1f} mm)')
-        if fl + tl > total + 1e-6:
-            if ls_mm > 1e-9 and fl + tl <= raw_total + 1e-3:
-                tl = max(0.0, total - fl)
-            else:
-                raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
+            elif ls_mm > 1e-9 and eff_total < total <= raw_total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                total = eff_total
+        fl = float(self.flattening_length)
+        tl = 0.0
+        if min(total, fl) <= 0:
+            raise ValueError('整管长度和压扁段长度必须大于 0')
+        if total > eff_total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            raise ValueError(
+                f'整管长度 ({total:.2f} mm) 超出当前有效总长 ({eff_total:.2f} mm)，请调小整管长度'
+            )
+        if total < fl <= total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            fl = total
+        elif fl > total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            raise ValueError(f'压扁段长度 ({fl:.2f} mm) 超出当前有效总长 ({total:.2f} mm)，请减小压扁段长度')
+
         small_end = identify_small_end_side(s, p)
+        x0 = max(0.0, total - fl)
+        n_target = max(80, min(220, int(self.num_sections)))
+        # 准均匀站位（避免实测 1mm 网格与粗网格交错造成三次样条振铃），强制保留 0 / x0 / total
+        raw_grid = _stations(np.r_[np.linspace(0.0, total, n_target), x0, total])
+        grid_small = _thin_stations(raw_grid, min_gap=0.5)
+        # 确保精确交界点 x0 仍在网格中（若被合并则用 x0 替换最近内部站位）
+        if grid_small.size >= 3 and x0 > 0.5 and x0 < total - 0.5:
+            idx_near = int(np.argmin(np.abs(grid_small - x0)))
+            if 0 < idx_near < grid_small.size - 1:
+                grid_small[idx_near] = x0
         if small_end == 'end':
-            # 常规数据：s=0 为大径端、s[-1] 为小径端；保留大径端起的 [0, total] 再反转成小径端起
-            s_large_grid = _stations(np.r_[
-                s[s < total],
-                _grid(total, min(5., total/max(2, self.num_sections-1))),
-                fl, fl+tl, total,
-            ])
-            s_large_grid = _thin_stations(s_large_grid)
-            grid_small = np.sort(total - s_large_grid)
             per = np.interp(total - grid_small, s, p)
         else:
-            # s=0 已为小径端、s[-1] 为大径端；保留大径端起的 [s[-1]-total, s[-1]]
             s_start = float(s[-1]) - total
-            s_sub = s[(s > s_start) & (s < s[-1])] - s_start
-            grid_small = _stations(np.r_[
-                0., s_sub,
-                _grid(total, min(5., total/max(2, self.num_sections-1))),
-                max(0., total - fl - tl), max(0., total - fl), total,
-            ])
-            grid_small = _thin_stations(grid_small)
             per = np.interp(s_start + grid_small, s, p)
         return grid_small, per, total, fl, tl, small_end
 
     def canonical_section_dimensions(self):
-        """标准坐标系下的三段压扁截面谱：固定最大截面长轴，仅调短轴（不保周长）。
+        """标准坐标系下的两段式黑箱压扁截面谱（圆截面段 + 单调平滑压扁段）。
 
-        - 压扁段（距大径端 <= fl）：长半轴取 (P'_i, K_default) 的基准 a_i,0，
-          短半轴 b_i=a_i,0/K；
-        - 过渡段（fl < d < fl+tl）：局部 K(u) 与局部目标周长 smoothstep 过渡，
-          调用 ellipse_axes_from_ratio(P_trans(u), K(u)) 得到半轴；
-        - 圆管段（d >= fl+tl）：r_i = P'_i / (2π)。
-        全管统一使用 P'_i = P_qa,i + perimeter_offset_mm。
+        - 圆截面段（x <= total - fl）：严格正圆且周长 >= P_db(x) + ΔP，末端微领口零折角衔接；
+        - 压扁段（x >= total - fl）：短轴严格单调递减、长轴光顺严格单调递增，
+          且全管任意截面周长 >= P_db(x) + ΔP（微调扁度 K 严格保周长联动长短轴）。
         """
-        grid, per, total, fl, tl, small_end = self._ordered_perimeter_from_small_end()
-        info = self.flattening_defaults()
+        grid, per, total, fl, _tl, small_end = self._ordered_perimeter_from_small_end()
+        info = self.flattening_defaults(flattening_length=fl)
         ratio, info = self.resolve_flattening_ratio(info)
         self.resolved_flattening_ratio = ratio
         offset = float(self.perimeter_offset_mm)
@@ -1922,20 +2253,19 @@ class FlatteningProcessor(BaseProcessor):
         self.k_min = float(info['k_min'])
         self.k_max = float(info['k_max'])
         self.applied_perimeter_offset_mm = offset
-        dims = []
-        for x_pos, perimeter_qa in zip(grid, per):
-            perimeter_adj = float(perimeter_qa) + offset
-            dist_from_large = total - float(x_pos)
-            dims.append(flattening_section_axes(
-                perimeter_adj,
-                default_ratio=default_ratio,
-                ratio=ratio,
-                dist_from_large=dist_from_large,
-                flattening_length=fl,
-                transition_length=tl,
-            ))
+        dims, bb_meta = compute_blackbox_flattening_axes(
+            grid,
+            per,
+            total_length=total,
+            flattening_length=fl,
+            perimeter_offset_mm=offset,
+            ratio=ratio,
+        )
+        self.resolved_end_major_axis_mm = float(bb_meta['end_major_axis_mm'])
+        self.resolved_end_minor_axis_mm = float(bb_meta['end_minor_axis_mm'])
+        self.flattening_blackbox_meta = bb_meta
         self._resolved_small_end = small_end
-        return grid, np.asarray(dims, float)
+        return grid, dims
 
     def section_dimensions(self):
         if self.canonical_align:
@@ -1943,10 +2273,30 @@ class FlatteningProcessor(BaseProcessor):
         rows, s, p = perimeter_series(self.perimeter_data)
         if getattr(self, 'smooth_perimeter', True):
             p = smooth_perimeter_series(s, p)
-        total = float(self.total_length or s[-1])
+        eff_total = float(s[-1])
+        total = float(eff_total if self.total_length is None else self.total_length)
+        if eff_total < total <= eff_total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            total = eff_total
         fl, tl = float(self.flattening_length), float(self.transition_length)
-        if min(total, fl) <= 0 or tl < 0 or total > s[-1]+1e-6 or fl+tl > total+1e-6:
-            raise ValueError('压扁段和过渡段必须落在模型总长内；总长不能超出周长数据范围')
+        if min(total, fl) <= 0 or tl < 0:
+            raise ValueError('整管长度和压扁段长度必须大于 0，过渡段长度不能为负')
+        if total > eff_total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            raise ValueError(
+                f'整管长度 ({total:.2f} mm) 超出当前有效总长 ({eff_total:.2f} mm)，请调小整管长度'
+            )
+        if total < fl <= total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            fl = total
+            tl = 0.0
+        elif fl > total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+            raise ValueError(f'压扁段长度 ({fl:.2f} mm) 超出当前有效总长 ({total:.2f} mm)，请减小压扁段长度')
+        if fl + tl > total + 1e-6:
+            if fl + tl <= total + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                tl = max(0.0, total - fl)
+            else:
+                raise ValueError(
+                    f'压扁段 ({fl:.2f} mm) + 过渡段 ({tl:.2f} mm) = {fl + tl:.2f} mm，'
+                    f'超出整管长度 ({total:.2f} mm；有效总长 {eff_total:.2f} mm)'
+                )
         grid = _stations(np.r_[s[s < total], _grid(total, min(5., total/max(2, self.num_sections-1))), fl, fl+tl, total])
         # 实测站位（约 1 mm）与强制网格（`min(5, total/(num-1))`）交错时会留下
         # 0.001–0.2 mm 的窄带：放样照样成功，但那条带的法向会翻转，肉眼看到的就是
@@ -1993,7 +2343,6 @@ class FlatteningProcessor(BaseProcessor):
             self.native_four_face = False
             keep_idx = [
                 int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length)))),
-                int(np.argmin(np.abs((grid[-1] - grid) - float(self.flattening_length + self.transition_length)))),
             ]
             return self._finish(_build_three_face_solid(points, normals, horizontal, dims, keep_indices=keep_idx))
         grid, dims = self.section_dimensions()
@@ -2081,7 +2430,7 @@ class BendingProcessor(FlatteningProcessor):
         p_ref_aligned, prep_meta = prepare_profile_reference_curve(
             self.profile_lines,
             side=getattr(self, 'bending_profile_side', 'auto'),
-            exclude_large_end_straight=bool(getattr(self, 'exclude_large_end_straight', True)),
+            exclude_large_end_straight=bool(getattr(self, 'exclude_large_end_straight', False)),
             ls_mm=ls_mm,
             end_straight_segments=getattr(self, 'end_straight_segments', None),
             sections_full=self.sections_full,
@@ -2115,7 +2464,14 @@ class BendingProcessor(FlatteningProcessor):
 
         keep_idx = None
         if self.flattening_executed:
-            info = self.flattening_defaults()
+            fl = float(self.flattening_length)
+            if total_p_len < fl <= total_p_len + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                fl = total_p_len
+            elif fl > total_p_len + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                raise ValueError(
+                    f'压扁段长度 ({fl:.2f} mm) 超出当前压弯有效长度 ({total_p_len:.2f} mm)，请减小压扁段长度'
+                )
+            info = self.flattening_defaults(flattening_length=fl)
             ratio, info = self.resolve_flattening_ratio(info)
             self.resolved_flattening_ratio = ratio
             offset = float(self.perimeter_offset_mm)
@@ -2128,24 +2484,18 @@ class BendingProcessor(FlatteningProcessor):
             self.k_min = float(info['k_min'])
             self.k_max = float(info['k_max'])
             self.applied_perimeter_offset_mm = offset
-            fl = float(self.flattening_length)
-            tl = float(self.transition_length)
-            if fl > total_p_len + 1e-6:
-                raise ValueError(
-                    f'压扁段长度 ({fl:.1f} mm) 超出当前压弯有效长度 ({total_p_len:.1f} mm)，请减小压扁段长度'
-                )
-            if fl + tl > total_p_len + 1e-6:
-                tl = max(0.0, total_p_len - fl)
+            x0_p = max(0.0, total_p_len - fl)
             grid = _thin_stations(
-                _stations(np.r_[grid, max(0.0, total_p_len - fl - tl), max(0.0, total_p_len - fl), total_p_len]),
+                _stations(np.r_[grid, x0_p, total_p_len]),
                 min_gap=(0.5 if use_four_curve else 0.2),
             )
+            if grid.size >= 3 and 0.5 < x0_p < total_p_len - 0.5:
+                idx_near = int(np.argmin(np.abs(grid - x0_p)))
+                if 0 < idx_near < grid.size - 1:
+                    grid[idx_near] = x0_p
             s_perim_target = (grid / total_p_len) * (perim_eff_len * keep_ratio)
             p_mapped = np.interp(s_perim_target, s_small, p_small)
-            keep_idx = [
-                int(np.argmin(np.abs((total_p_len - grid) - fl))),
-                int(np.argmin(np.abs((total_p_len - grid) - (fl + tl)))),
-            ]
+            keep_idx = [int(np.argmin(np.abs(grid - x0_p)))]
 
         if use_four_curve:
             from core.rfm.bending_centerline import regularize_bending_four_curves
@@ -2168,17 +2518,17 @@ class BendingProcessor(FlatteningProcessor):
             self.isocline_fix_report = None
 
         if self.flattening_executed:
-            dims = np.asarray([
-                flattening_section_axes(
-                    float(p_qa) + offset,
-                    default_ratio=default_ratio,
-                    ratio=ratio,
-                    dist_from_large=total_p_len - float(x_pos),
-                    flattening_length=fl,
-                    transition_length=tl,
-                )
-                for x_pos, p_qa in zip(grid, p_mapped)
-            ], float)
+            dims, bb_meta = compute_blackbox_flattening_axes(
+                grid,
+                p_mapped,
+                total_length=total_p_len,
+                flattening_length=fl,
+                perimeter_offset_mm=offset,
+                ratio=ratio,
+            )
+            self.resolved_end_major_axis_mm = float(bb_meta['end_major_axis_mm'])
+            self.resolved_end_minor_axis_mm = float(bb_meta['end_minor_axis_mm'])
+            self.flattening_blackbox_meta = bb_meta
         else:
             dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
 
@@ -2233,14 +2583,14 @@ class BendingProcessor(FlatteningProcessor):
                 raise ValueError('压弯有效中心线长度不足，无法生成模型')
 
             # 链路一自动同源继承扩口外径母线（优先复用已保存扩口型腔会话，否则按同源算法提取）
-            exclude_ls = bool(getattr(self, 'exclude_large_end_straight', True))
+            exclude_ls = bool(getattr(self, 'exclude_large_end_straight', False))
             inherited = getattr(self, 'inherited_belling_profile', None)
             inherit_used = None
             if (
                 isinstance(inherited, dict)
                 and inherited.get('stations_mm')
                 and inherited.get('diameters_mm')
-                and bool(inherited.get('exclude_large_end_straight', True)) == exclude_ls
+                and bool(inherited.get('exclude_large_end_straight', False)) == exclude_ls
             ):
                 s_cand = np.asarray(inherited['stations_mm'], dtype=float)
                 d_cand = np.asarray(inherited['diameters_mm'], dtype=float)
@@ -2317,7 +2667,14 @@ class BendingProcessor(FlatteningProcessor):
 
             keep_idx = None
             if self.flattening_executed:
-                info = self.flattening_defaults()
+                fl = float(self.flattening_length)
+                if model_len < fl <= model_len + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                    fl = model_len
+                elif fl > model_len + FLATTENING_LENGTH_ROUNDING_TOL_MM:
+                    raise ValueError(
+                        f'压扁段长度 ({fl:.2f} mm) 超出当前压弯有效长度 ({model_len:.2f} mm)，请减小压扁段长度'
+                    )
+                info = self.flattening_defaults(flattening_length=fl)
                 ratio, info = self.resolve_flattening_ratio(info)
                 self.resolved_flattening_ratio = ratio
                 offset = float(self.perimeter_offset_mm)
@@ -2330,25 +2687,19 @@ class BendingProcessor(FlatteningProcessor):
                 self.k_min = float(info['k_min'])
                 self.k_max = float(info['k_max'])
                 self.applied_perimeter_offset_mm = offset
-                fl = float(self.flattening_length)
-                tl = float(self.transition_length)
-                if fl > model_len + 1e-6:
-                    raise ValueError(
-                        f'压扁段长度 ({fl:.1f} mm) 超出当前压弯有效长度 ({model_len:.1f} mm)，请减小压扁段长度'
-                    )
-                if fl + tl > model_len + 1e-6:
-                    tl = max(0.0, model_len - fl)
-                # 重新插入关键过渡站位，确保压扁/过渡边界清晰
+                x0_m = max(0.0, model_len - fl)
+                # 仅插入两段式压扁交界站位，保证边界清晰
                 grid = _thin_stations(
-                    _stations(np.r_[grid, max(0.0, model_len - fl - tl), max(0.0, model_len - fl), model_len]),
+                    _stations(np.r_[grid, x0_m, model_len]),
                     min_gap=(0.5 if use_four_curve else 0.2),
                 )
+                if grid.size >= 3 and 0.5 < x0_m < model_len - 0.5:
+                    idx_near = int(np.argmin(np.abs(grid - x0_m)))
+                    if 0 < idx_near < grid.size - 1:
+                        grid[idx_near] = x0_m
                 s_perim_target = (grid / model_len) * (perim_eff_len * keep_ratio)
                 p_mapped = np.interp(s_perim_target, s_small, p_small)
-                keep_idx = [
-                    int(np.argmin(np.abs((model_len - grid) - fl))),
-                    int(np.argmin(np.abs((model_len - grid) - (fl + tl)))),
-                ]
+                keep_idx = [int(np.argmin(np.abs(grid - x0_m)))]
 
             if use_four_curve:
                 from core.rfm.bending_centerline import regularize_bending_four_curves
@@ -2369,17 +2720,17 @@ class BendingProcessor(FlatteningProcessor):
                 self.isocline_fix_report = None
 
             if self.flattening_executed:
-                dims = np.asarray([
-                    flattening_section_axes(
-                        float(p_qa) + offset,
-                        default_ratio=default_ratio,
-                        ratio=ratio,
-                        dist_from_large=model_len - float(x_pos),
-                        flattening_length=fl,
-                        transition_length=tl,
-                    )
-                    for x_pos, p_qa in zip(grid, p_mapped)
-                ], float)
+                dims, bb_meta = compute_blackbox_flattening_axes(
+                    grid,
+                    p_mapped,
+                    total_length=model_len,
+                    flattening_length=fl,
+                    perimeter_offset_mm=offset,
+                    ratio=ratio,
+                )
+                self.resolved_end_major_axis_mm = float(bb_meta['end_major_axis_mm'])
+                self.resolved_end_minor_axis_mm = float(bb_meta['end_minor_axis_mm'])
+                self.flattening_blackbox_meta = bb_meta
             else:
                 dims = np.repeat((p_mapped / (2.0 * np.pi))[:, None], 2, axis=1)
 

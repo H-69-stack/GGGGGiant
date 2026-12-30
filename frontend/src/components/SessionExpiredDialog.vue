@@ -31,8 +31,8 @@
       </el-form-item>
     </el-form>
     <template #footer>
-      <el-button @click="goLoginPage">转到登录页</el-button>
-      <el-button type="primary" :loading="busy" @click="submit">重新登录</el-button>
+      <el-button data-press-only="true" @click="goLoginPage">转到登录页</el-button>
+      <el-button type="primary" :loading="busy" @click="submit">{{ busy ? '重新登录中...' : '重新登录' }}</el-button>
     </template>
   </el-dialog>
 </template>

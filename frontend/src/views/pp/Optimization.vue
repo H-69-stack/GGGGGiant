@@ -59,7 +59,7 @@
                 :loading="loadingTubeId === tube.ID"
                 @click="loadTubeIntoOptimization(tube)"
               >
-                加载
+                {{ loadingTubeId === tube.ID ? '加载中...' : '加载' }}
               </el-button>
               <el-button
                 size="small"
@@ -91,7 +91,7 @@
         style="margin-bottom: 12px"
       />
 
-      <Tab3Optimization v-if="sessionId" :session-id="sessionId" />
+      <Tab3Optimization v-if="sessionId" :key="`${sessionId}-${loadNonce}`" :session-id="sessionId" />
       <el-empty v-else description="加载后即可开始工艺优化" :image-size="120" />
     </div>
   </div>
@@ -106,6 +106,7 @@ import { ppApi } from '@/api/pp'
 
 const route = useRoute()
 const sessionId = ref('')
+const loadNonce = ref(0)
 const dbSearch = ref('')
 const dbSortKey = ref('created_desc')
 const dbTubes = ref([])
@@ -147,7 +148,6 @@ const sortedTubes = computed(() => {
 })
 
 onMounted(async () => {
-  sessionId.value = sessionStorage.getItem('pp_session_id') || ''
   await loadTubes()
   const qTubeId = Number(route.query?.tube_id || 0)
   if (qTubeId > 0) {
@@ -155,7 +155,19 @@ onMounted(async () => {
     await loadTubeIntoOptimization(matched || { ID: qTubeId })
     return
   }
-  restoreLoadedTubeFromSession()
+  const savedSid = sessionStorage.getItem('pp_session_id') || ''
+  if (savedSid) {
+    const match = /^db_(\d+)$/.exec(savedSid)
+    if (match) {
+      const id = Number(match[1])
+      const tube = dbTubes.value.find((t) => Number(t.ID) === id)
+      if (tube) {
+        await loadTubeIntoOptimization(tube, { silent: true })
+        return
+      }
+    }
+    sessionId.value = savedSid
+  }
 })
 
 function restoreLoadedTubeFromSession() {
@@ -183,34 +195,51 @@ function onSearchInput() {
   }, 250)
 }
 
-async function loadTubes() {
+let lastTubesLoadAt = 0
+let tubesLoadInFlight = null
+
+async function loadTubes(force = false) {
+  const now = Date.now()
+  if (!force && tubesLoadInFlight) return tubesLoadInFlight
+  if (!force && now - lastTubesLoadAt < 400 && dbTubes.value.length) return
   const seq = ++loadSeq
-  try {
-    const res = await ppApi.listTubes(dbSearch.value, 'pp')
-    if (seq !== loadSeq) return
-    if (res.data.success) dbTubes.value = res.data.tubes || []
-  } catch (e) {
-    if (seq === loadSeq) ElMessage.error('读取数据库列表失败')
-  }
+  tubesLoadInFlight = (async () => {
+    try {
+      const res = await ppApi.listTubes(dbSearch.value, 'pp')
+      if (seq !== loadSeq) return
+      if (res.data.success) {
+        dbTubes.value = res.data.tubes || []
+        lastTubesLoadAt = Date.now()
+      }
+    } catch (e) {
+      if (seq === loadSeq) ElMessage.error('读取数据库列表失败')
+    } finally {
+      tubesLoadInFlight = null
+    }
+  })()
+  return tubesLoadInFlight
 }
 
-async function loadTubeIntoOptimization(tube) {
+async function loadTubeIntoOptimization(tube, { silent = false } = {}) {
   const tubeId = tube?.ID
   if (!tubeId) return
   loadingTubeId.value = tubeId
   try {
-    const res = await ppApi.loadTube(tubeId)
+    const res = await ppApi.loadTube(tubeId, { lite: true })
     if (!res.data.success) {
-      ElMessage.error(res.data.message || '加载失败')
+      if (!silent) ElMessage.error(res.data.message || '加载失败')
       return
     }
     sessionId.value = res.data.session_id
+    loadNonce.value += 1
     sessionStorage.setItem('pp_session_id', sessionId.value)
     loadedTube.value = tube
     selectedTubeId.value = tubeId
-    ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}（${formatSavedAt(tube['创建时间']) || '无保存时间'}）`)
+    if (!silent) {
+      ElMessage.success(`已加载：${res.data.display_name || res.data.file_name || tubeId}（${formatSavedAt(tube['创建时间']) || '无保存时间'}）`)
+    }
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || '加载失败')
+    if (!silent) ElMessage.error(e.response?.data?.message || '加载失败')
   } finally {
     loadingTubeId.value = null
   }

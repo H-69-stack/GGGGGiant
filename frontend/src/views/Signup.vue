@@ -65,7 +65,7 @@
         <el-form-item>
           <el-button type="primary" @click="handleSignup" :loading="loading"
             :disabled="!licenseValid" style="width: 100%;">
-            提交注册（待审批）
+            {{ loading ? '提交中...' : '提交注册（待审批）' }}
           </el-button>
           <div class="submit-hint">提交后请耐心等待管理员审批。</div>
         </el-form-item>

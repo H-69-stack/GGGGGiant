@@ -1,6 +1,7 @@
 """Fit a connected bore with one periodic wall, preserving the STEP pose."""
 
 from math import cos, pi, sin
+import os
 
 import numpy as np
 from scipy.interpolate import make_interp_spline
@@ -378,7 +379,7 @@ def _cast_ray_roots(inter, origin, a, b, dy, dz, reach):
     return [], False
 
 
-def _ray_rings(body, loops, retained, planes, directions):
+def _ray_rings(body, loops, retained, planes, directions, *, pool=None, bore_brep_path=None):
     """Reconstruct interior rings by real B-Rep ray intersection.
 
     Polygon-chord ray hits (polar_ring) are kept only for the two end rims,
@@ -394,53 +395,88 @@ def _ray_rings(body, loops, retained, planes, directions):
     reach = float(max(500.0, 2.0 * max(limits[i + 3] - limits[i] for i in range(3))))
     inter = IntCurvesFace_ShapeIntersector()
     inter.Load(body, 1e-7)
-    rings = []
+    rings = [None] * len(loops)
     ray_hits = 0
     ray_missing = 0
     seam_nudge_hits = 0
     multi_hit_rays = 0
     non_star_shaped = False
     last = len(loops) - 1
+
+    interior_tasks = []
     for idx, (t, loop) in enumerate(zip(retained, loops)):
         if idx in (0, last):
             ring = polar_ring(loop, directions)
             if ring is None:
                 non_star_shaped = True
                 ring = arc_ring(loop, len(directions))
-            rings.append(np.asarray(ring, dtype=float).copy())
-            continue
-        cy, cz = float(centers[idx, 0]), float(centers[idx, 1])
-        c0, a, b = (1.0 - t) * low + t * high
-        x0 = float(c0 + a * cy + b * cz)
-        origin = gp_Pnt(x0, cy, cz)
-        ring = np.empty((len(directions), 3), dtype=float)
-        fallback = None
-        checked_star = False
-        for k, (dy, dz) in enumerate(directions):
-            roots, used_nudge = _cast_ray_roots(inter, origin, a, b, float(dy), float(dz), reach)
-            if roots:
-                if used_nudge:
-                    seam_nudge_hits += 1
-                if len(roots) >= 2 and (max(roots) - min(roots)) > 0.5:
-                    multi_hit_rays += 1
-                    if not checked_star:
-                        checked_star = True
-                        if polar_ring(loop, directions) is None:
-                            non_star_shaped = True
-                d = min(roots)
-                direction = gp_Dir(float(a * dy + b * dz), float(dy), float(dz))
-                vx, vy, vz = direction.Coord()
-                ring[k] = (x0 + d * vx, cy + d * vy, cz + d * vz)
-                ray_hits += 1
-            else:
-                if fallback is None:
-                    fallback = polar_ring(loop, directions)
-                    if fallback is None:
+            rings[idx] = np.asarray(ring, dtype=float).copy()
+        else:
+            interior_tasks.append((idx, float(t), loop, float(centers[idx, 0]), float(centers[idx, 1])))
+
+    used_parallel = False
+    if pool is not None and getattr(pool, "enabled", False) and interior_tasks:
+        try:
+            from core.rfm.shaping_parallel import _worker_mandrel_ray_rings, dump_brep_file
+
+            bpath = bore_brep_path or pool.temp_path("mandrel_bore_local.binbrep")
+            if not bore_brep_path:
+                dump_brep_file(body, bpath)
+            futures = pool.submit_chunked(
+                _worker_mandrel_ray_rings,
+                (bpath, low, high, reach, directions),
+                interior_tasks,
+                multiplier=2,
+            )
+            for fut in futures:
+                for item in fut.result():
+                    rings[item["idx"]] = item["ring"]
+                    ray_hits += item["ray_hits"]
+                    ray_missing += item["ray_missing"]
+                    seam_nudge_hits += item["seam_nudge_hits"]
+                    multi_hit_rays += item["multi_hit_rays"]
+                    if item["non_star_shaped"]:
                         non_star_shaped = True
-                        fallback = arc_ring(loop, len(directions))
-                ring[k] = fallback[k]
-                ray_missing += 1
-        rings.append(ring)
+            used_parallel = all(r is not None for r in rings)
+        except Exception as exc:  # noqa: BLE001
+            pool.disable(f"芯轴射线求交并行失败：{exc}")
+            used_parallel = False
+            ray_hits = ray_missing = seam_nudge_hits = multi_hit_rays = 0
+
+    if not used_parallel:
+        for idx, t, loop, cy, cz in interior_tasks:
+            c0, a, b = (1.0 - t) * low + t * high
+            x0 = float(c0 + a * cy + b * cz)
+            origin = gp_Pnt(x0, cy, cz)
+            ring = np.empty((len(directions), 3), dtype=float)
+            fallback = None
+            checked_star = False
+            for k, (dy, dz) in enumerate(directions):
+                roots, used_nudge = _cast_ray_roots(inter, origin, a, b, float(dy), float(dz), reach)
+                if roots:
+                    if used_nudge:
+                        seam_nudge_hits += 1
+                    if len(roots) >= 2 and (max(roots) - min(roots)) > 0.5:
+                        multi_hit_rays += 1
+                        if not checked_star:
+                            checked_star = True
+                            if polar_ring(loop, directions) is None:
+                                non_star_shaped = True
+                    d = min(roots)
+                    direction = gp_Dir(float(a * dy + b * dz), float(dy), float(dz))
+                    vx, vy, vz = direction.Coord()
+                    ring[k] = (x0 + d * vx, cy + d * vy, cz + d * vz)
+                    ray_hits += 1
+                else:
+                    if fallback is None:
+                        fallback = polar_ring(loop, directions)
+                        if fallback is None:
+                            non_star_shaped = True
+                            fallback = arc_ring(loop, len(directions))
+                    ring[k] = fallback[k]
+                    ray_missing += 1
+            rings[idx] = ring
+
     fallback_to_arc = bool(non_star_shaped)
     if fallback_to_arc:
         rings = [np.asarray(arc_ring(loop, len(directions)), dtype=float).copy() for loop in loops]
@@ -630,29 +666,104 @@ def _error_metrics(err, patch_k):
     }
 
 
-def fit_continuous_wall(body, end_wires, axis, progress):
-    motion = to_x(axis)
-    local = move(body, motion)
-    rims = sorted((TopoDS.Wire_s(move(wire, motion)) for wire in end_wires), key=lambda rim: bounds(rim)[0])
-    low, is_low_planar = rim_plane(rims[0], True)
-    high, is_high_planar = rim_plane(rims[1], False)
-    planes, planar = (low, high), (is_low_planar, is_high_planar)
-    stations = station_parameters(local, planes)
+_SLICE_OFFSETS = (0., 1e-6, -1e-6, 1e-5, -1e-5, .00005, -.00005)
+
+
+def fit_continuous_wall_submit_slices(pool, bore_brep_path, low, high, stations):
+    """提前向共享进程池异步提交芯轴 Stage 1 全部内站切片任务。"""
+    from core.rfm.shaping_parallel import _worker_mandrel_slices
+
+    interior_tasks = [
+        (index, float(station))
+        for index, station in enumerate(stations)
+        if station not in (0., 1.)
+    ]
+    if not interior_tasks:
+        return []
+    length_axis = float(np.asarray(high)[0] - np.asarray(low)[0])
+    return pool.submit_chunked(
+        _worker_mandrel_slices,
+        (bore_brep_path, np.asarray(low, dtype=float), np.asarray(high, dtype=float), length_axis, _SLICE_OFFSETS),
+        interior_tasks,
+        multiplier=2,
+    )
+
+
+def fit_continuous_wall(body, end_wires, axis, progress, *, pool=None, pre_submitted_slices=None):
+    if pre_submitted_slices is not None:
+        local = pre_submitted_slices["local"]
+        motion = pre_submitted_slices["motion"]
+        rims = pre_submitted_slices["rims"]
+        planes = pre_submitted_slices["planes"]
+        planar = pre_submitted_slices["planar"]
+        low, high = planes
+        stations = pre_submitted_slices["stations"]
+        bore_brep_path = pre_submitted_slices.get("bore_brep_path")
+        submitted_futures = pre_submitted_slices.get("futures")
+    else:
+        motion = to_x(axis)
+        local = move(body, motion)
+        rims = sorted((TopoDS.Wire_s(move(wire, motion)) for wire in end_wires), key=lambda rim: bounds(rim)[0])
+        low, is_low_planar = rim_plane(rims[0], True)
+        high, is_high_planar = rim_plane(rims[1], False)
+        planes, planar = (low, high), (is_low_planar, is_high_planar)
+        stations = station_parameters(local, planes)
+        bore_brep_path = None
+        submitted_futures = None
+
     requested_station_count = len(stations)
-    offsets = (0., 1e-6, -1e-6, 1e-5, -1e-5, .00005, -.00005)
+    offsets = _SLICE_OFFSETS
     retained, loops = [], []
     sampled = None
     section_events = []
     accepted_retries = []
     sampled_fallbacks = []
     length_axis = float(high[0] - low[0])
+
+    # Stage 1: 并行切片（优先复用交错阶段提前提交的 futures）
+    parallel_results = None
+    if pool is not None and getattr(pool, "enabled", False):
+        try:
+            from core.rfm.shaping_parallel import dump_brep_file
+
+            if submitted_futures is None:
+                bore_brep_path = bore_brep_path or pool.temp_path("mandrel_bore_local.binbrep")
+                dump_brep_file(local, bore_brep_path)
+                progress(f"正在并行重建单张连续侧壁（{len(stations) - 2} 个内站，{pool.workers} 进程）…")
+                submitted_futures = fit_continuous_wall_submit_slices(
+                    pool, bore_brep_path, low, high, stations
+                )
+            by_idx = {}
+            for fut in submitted_futures:
+                for item in fut.result():
+                    by_idx[int(item["index"])] = item
+            parallel_results = by_idx
+        except Exception as exc:  # noqa: BLE001
+            pool.disable(f"芯轴切片并行失败：{exc}")
+            parallel_results = None
+
     for index, station in enumerate(stations):
-        if index % 20 == 0:
-            progress(f"正在重建单张连续侧壁（{index + 1}/{len(stations)} 个截面）…")
         if station in (0., 1.):
             retained.append(station)
             loops.append(wire_points(rims[int(station)]))
             continue
+        if parallel_results is not None and index in parallel_results:
+            item = parallel_results[index]
+            section_events.extend(item["events"])
+            if item["accepted"]:
+                retained.append(item["t"])
+                loops.append(item["loop"])
+                if item["retry"] is not None:
+                    accepted_retries.append(item["retry"])
+                if item["sampled_fallback"] is not None:
+                    sampled_fallbacks.append(item["sampled_fallback"])
+                continue
+            if station - retained[-1] > .012:
+                raise ValueError(f"内腔在轴向 {station:.1%} 附近无法形成可连续对应的截面。")
+            continue
+
+        if index % 20 == 0:
+            progress(f"正在重建单张连续侧壁（{index + 1}/{len(stations)} 个截面）…")
         # Stage 1: planarity-gated direct section, with existing tiny offsets.
         accepted = None
         for offset in offsets:
@@ -712,7 +823,9 @@ def fit_continuous_wall(body, end_wires, axis, progress):
     directions = np.column_stack((np.cos(directions), np.sin(directions)))
     # Stage 2: real B-Rep ray rings for every interior station (with seam nudge
     # and consistent full-tube arc_ring fallback for non-star-shaped sections).
-    ray_rings_raw, centers, inter, ray_stats, reach = _ray_rings(local, loops, retained, planes, directions)
+    ray_rings_raw, centers, inter, ray_stats, reach = _ray_rings(
+        local, loops, retained, planes, directions, pool=pool, bore_brep_path=bore_brep_path
+    )
 
     def placed(rows, stations_seq):
         return _set_station_x(rows, stations_seq, planes, planar)
@@ -884,22 +997,57 @@ def fit_continuous_wall(body, end_wires, axis, progress):
     return move(solid, motion.Inverted()), local, motion, planes, retained, loops
 
 
-def verify_fit(body, fit, progress):
+def verify_fit(body, fit, progress, *, pool=None, bore_brep_path=None):
     _, source, motion, (low, high), stations, loops = fit
     rebuilt = move(body, motion)
-    intersectors = [IntCurvesFace_ShapeIntersector(), IntCurvesFace_ShapeIntersector()]
-    for index, shape in zip(intersectors, (source, rebuilt)):
-        index.Load(shape, 1e-7)
     limits = bounds(source)
     reach = 2 * max(limits[i + 3] - limits[i] for i in range(3))
     centers = np.array([loop_center(loop)[0] for loop in loops])
-    errors = []
-    mismatches = 0
     samples = np.r_[np.linspace(.006, .994, 67), .0005, .0015, .003, .997, .9985, .9995]
     progress("正在测量整面芯轴与原内腔的截面偏差…")
-    for t in samples:
+
+    tasks = [
+        (float(t), float(np.interp(t, stations, centers[:, 0])), float(np.interp(t, stations, centers[:, 1])))
+        for t in samples
+    ]
+
+    if pool is not None and getattr(pool, "enabled", False) and tasks:
+        try:
+            from core.rfm.shaping_parallel import _worker_mandrel_verify_rays, dump_brep_file
+
+            bpath = bore_brep_path or pool.temp_path("mandrel_bore_local.binbrep")
+            if not bore_brep_path or not os.path.isfile(bpath):
+                dump_brep_file(source, bpath)
+            rpath = pool.temp_path("mandrel_rebuilt_verify.binbrep")
+            dump_brep_file(rebuilt, rpath)
+            futures = pool.submit_chunked(
+                _worker_mandrel_verify_rays,
+                (bpath, rpath, np.asarray(low, dtype=float), np.asarray(high, dtype=float), float(reach)),
+                tasks,
+                multiplier=2,
+            )
+            errors = []
+            mismatches = 0
+            for fut in futures:
+                chunk_err, chunk_mis = fut.result()
+                errors.extend(chunk_err)
+                mismatches += int(chunk_mis)
+            if not errors:
+                raise ValueError("没有获得可核对的内腔截面测点。")
+            return {"fit_max_mm": max(abs(value) for value in errors), "fit_max_outward_mm": max(0., max(errors)),
+                    "fit_sample_count": len(errors), "fit_unmatched_rays": mismatches}
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            pool.disable(f"芯轴偏差核验并行失败：{exc}")
+
+    intersectors = [IntCurvesFace_ShapeIntersector(), IntCurvesFace_ShapeIntersector()]
+    for index, shape in zip(intersectors, (source, rebuilt)):
+        index.Load(shape, 1e-7)
+    errors = []
+    mismatches = 0
+    for t, y, z in tasks:
         c, a, b = (1 - t) * low + t * high
-        y, z = [np.interp(t, stations, axis) for axis in centers.T]
         origin = gp_Pnt(c + a * y + b * z, y, z)
         for angle in np.linspace(0, 2*pi, 64, endpoint=False) + pi / 64:
             dy, dz = np.cos(angle), np.sin(angle)

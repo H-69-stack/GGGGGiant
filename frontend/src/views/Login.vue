@@ -39,7 +39,7 @@
             @click="handleLogin"
             style="width: 100%"
           >
-            登录
+            {{ loading ? '登录中...' : '登录' }}
           </el-button>
         </el-form-item>
         <el-form-item>

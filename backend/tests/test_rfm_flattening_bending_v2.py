@@ -161,8 +161,7 @@ def test_three_segment_axes_preserve_perimeter_at_default_k_and_adjust_only_mino
     proc.set_sections(sections)
     proc.canonical_align = True
     proc.total_length = length
-    proc.flattening_length = 30.0
-    proc.transition_length = 20.0
+    proc.flattening_length = 40.0
     proc.num_sections = 200
     proc.perimeter_offset_mm = 2.0
     assert proc.flattening_ratio is None
@@ -173,74 +172,52 @@ def test_three_segment_axes_preserve_perimeter_at_default_k_and_adjust_only_mino
     assert info['major_axis'] == 'y' and proc.press_axis == 'z'
     k_default = proc.resolved_flattening_ratio
     assert k_default == pytest.approx(info['default_k'])
-    _grid, per, total, fl, tl, _small = proc._ordered_perimeter_from_small_end()
+    _grid, per, total, fl, _tl, _small = proc._ordered_perimeter_from_small_end()
     assert grid_default == pytest.approx(_grid)
-    for index, (perimeter_qa, (a_i, b_i)) in enumerate(zip(per, dims_default)):
+    x0 = total - fl
+
+    # 全管任意站位周长均 >= P_db + ΔP，且圆截面段严格正圆
+    for x_val, perimeter_qa, (a_i, b_i) in zip(grid_default, per, dims_default):
         perimeter_adj = float(perimeter_qa) + 2.0
-        dist = total - float(grid_default[index])
-        if dist <= fl or dist >= fl + tl:
-            assert ellipse_perimeter(a_i, b_i) == pytest.approx(perimeter_adj, abs=1e-8)
-        # 过渡段在 K_default 时也严格保周长
-        if dist < fl + tl:
-            assert ellipse_perimeter(a_i, b_i) == pytest.approx(perimeter_adj, abs=1e-8)
+        assert ellipse_perimeter(a_i, b_i) >= perimeter_adj - 1e-8
+        if float(x_val) <= x0 + 1e-9:
+            assert a_i == pytest.approx(b_i, abs=1e-9)
 
-    # 最大截面（大径端，P_qa=100）：长轴固定 A0，短轴 B0=A0/K_default。
+    # 压扁段内短轴严格单调递减（越来越短），长轴单调递增（越来越长）
+    mask_flat = grid_default >= x0 - 1e-9
+    long_flat = 2.0 * dims_default[mask_flat, 0]
+    short_flat = 2.0 * dims_default[mask_flat, 1]
+    assert np.all(np.diff(short_flat) < 0.0)
+    assert np.all(np.diff(long_flat) >= -1e-9)
+    assert short_flat[-1] < short_flat[0]
+    assert long_flat[-1] > long_flat[0]
+
+    # 最大截面（大径端，P_qa=100）：满足保周长与 K_default
     p_max_adj = 100.0 + 2.0
-    a0_full = float(ellipse_axes_from_ratio(p_max_adj, k_default)[0])
-    assert info['fixed_major_axis_mm'] == pytest.approx(a0_full, rel=1e-7)
-    major_half, minor_half = dims_default[-1]
-    assert 2.0 * major_half == pytest.approx(a0_full, rel=1e-7)
-    assert 2.0 * minor_half == pytest.approx(a0_full / k_default, rel=1e-7)
+    a_def_full, b_def_full = ellipse_axes_from_ratio(p_max_adj, k_default)
+    assert 2.0 * dims_default[-1][0] == pytest.approx(a_def_full, rel=1e-7)
+    assert 2.0 * dims_default[-1][1] == pytest.approx(b_def_full, rel=1e-7)
+    assert ellipse_perimeter(dims_default[-1][0], dims_default[-1][1]) == pytest.approx(p_max_adj, abs=1e-7)
 
-    # K != K_default：最大截面长轴严格保持 A0，短轴严格等于 A0/K（不要求保周长）。
+    # 调大扁度 K != K_default：严格保周长联动（长轴同步略增、短轴压小，周长绝不低于 P_db + ΔP）
     chosen_k = k_default + 0.2
     proc.flattening_ratio = chosen_k
-    _grid2, dims_custom = proc.canonical_section_dimensions()
+    grid2, dims_custom = proc.canonical_section_dimensions()
     assert proc.resolved_flattening_ratio == pytest.approx(chosen_k)
-    assert 2.0 * dims_custom[-1][0] == pytest.approx(a0_full, rel=1e-7)
-    assert 2.0 * dims_custom[-1][1] == pytest.approx(a0_full / chosen_k, rel=1e-7)
+    a_cust_full, b_cust_full = ellipse_axes_from_ratio(p_max_adj, chosen_k)
+    assert 2.0 * dims_custom[-1][0] == pytest.approx(a_cust_full, rel=1e-7)
+    assert 2.0 * dims_custom[-1][1] == pytest.approx(b_cust_full, rel=1e-7)
+    assert dims_custom[-1][0] > dims_default[-1][0]
     assert dims_custom[-1][1] < dims_default[-1][1]
+    for perimeter_qa, (a_i, b_i) in zip(per, dims_custom):
+        assert ellipse_perimeter(a_i, b_i) >= float(perimeter_qa) + 2.0 - 1e-8
 
-    # 逐站公式一致：压扁段长半轴不变仅改短半轴；圆管段 r=P'/(2π)。
-    for x_val, perimeter_qa, (a_i, b_i) in zip(_grid2, per, dims_custom):
-        p_adj = float(perimeter_qa) + 2.0
-        dist = total - float(x_val)
-        expected = flattening_section_axes(
-            p_adj, default_ratio=k_default, ratio=chosen_k,
-            dist_from_large=dist, flattening_length=fl, transition_length=tl,
-        )
-        assert (a_i, b_i) == pytest.approx(expected, rel=1e-10, abs=1e-10)
-        base_a = float(ellipse_axes_from_ratio(p_adj, k_default)[0]) / 2.0
-        if dist <= fl:
-            assert a_i == pytest.approx(base_a, abs=1e-10)
-            assert b_i == pytest.approx(base_a / chosen_k, abs=1e-10)
-        elif dist >= fl + tl:
-            assert a_i == pytest.approx(p_adj / (2.0 * np.pi), abs=1e-10)
-            assert b_i == pytest.approx(a_i, abs=1e-10)
+    mask_flat2 = grid2 >= x0 - 1e-9
+    assert np.all(np.diff(dims_custom[mask_flat2, 1]) < 0.0)
+    assert np.all(np.diff(dims_custom[mask_flat2, 0]) >= -1e-9)
 
-    # 交界连续：u→0+ 收敛到压扁态 (a0,a0/K)；u→1- 收敛到圆截面 P'/(2π)。
-    p_sample = 80.0 + 2.0
-    flat_limit = flattening_section_axes(
-        p_sample, default_ratio=k_default, ratio=chosen_k,
-        dist_from_large=fl, flattening_length=fl, transition_length=tl,
-    )
-    just_inside = flattening_section_axes(
-        p_sample, default_ratio=k_default, ratio=chosen_k,
-        dist_from_large=fl + 1e-8, flattening_length=fl, transition_length=tl,
-    )
-    assert just_inside == pytest.approx(flat_limit, abs=1e-7)
-    circle_limit = flattening_section_axes(
-        p_sample, default_ratio=k_default, ratio=chosen_k,
-        dist_from_large=fl + tl, flattening_length=fl, transition_length=tl,
-    )
-    just_before_round = flattening_section_axes(
-        p_sample, default_ratio=k_default, ratio=chosen_k,
-        dist_from_large=fl + tl - 1e-8, flattening_length=fl, transition_length=tl,
-    )
-    assert just_before_round == pytest.approx(circle_limit, abs=1e-5)
-
-    # 超出 [K_default-0.3, K_default+0.3] 或 K<1 必须拒绝。
-    for bad_k in (chosen_k + 0.11, 0.5):
+    # 超出允许范围或 K<1 必须拒绝。
+    for bad_k in (info['k_max'] + 0.05, 0.5):
         proc.flattening_ratio = bad_k
         with pytest.raises(ValueError, match='允许范围|扁度'):
             proc.canonical_section_dimensions()
@@ -303,19 +280,18 @@ def test_bending_pure_round_has_no_offset_and_flattened_bending_inherits_new_axe
     assert info['valid'] is True
     assert info['major_axis'] == 'z' and bend.press_axis == 'y'
     k_default = bend.resolved_flattening_ratio
-    a0_full = info['fixed_major_axis_mm']
-    expected_flat = (a0_full / 2.0, a0_full / (2.0 * k_default))
+    a_end_full, b_end_full = ellipse_axes_from_ratio(perimeter + 2.0, k_default)
     expected_round_radius = (perimeter + 2.0) / (2.0 * np.pi)
-    flat_seen = round_seen = 0
-    for station, (a_i, b_i) in zip(bend.generated_stations, bend.generated_axes):
-        dist = length - float(station)
-        if dist <= bend.flattening_length:
-            assert (a_i, b_i) == pytest.approx(expected_flat, rel=1e-6)
-            flat_seen += 1
-        elif dist >= bend.flattening_length + bend.transition_length:
-            assert (a_i, b_i) == pytest.approx([expected_round_radius, expected_round_radius], rel=1e-6)
-            round_seen += 1
-    assert flat_seen > 0 and round_seen > 0
+    assert bend.generated_axes[-1] == pytest.approx([a_end_full / 2.0, b_end_full / 2.0], rel=1e-6)
+    x0 = length - bend.flattening_length
+    mask_flat = bend.generated_stations >= x0 - 1e-9
+    mask_round = bend.generated_stations <= x0 - 1e-6
+    assert np.any(mask_flat) and np.any(mask_round)
+    for a_i, b_i in bend.generated_axes[mask_round]:
+        assert a_i == pytest.approx(b_i, abs=1e-9)
+        assert a_i >= expected_round_radius - 1e-9
+    assert np.all(np.diff(bend.generated_axes[mask_flat, 1]) < 0.0)
+    assert np.all(np.diff(bend.generated_axes[mask_flat, 0]) >= -1e-9)
 
     from core.entity import checks as entity_checks
     rec = entity_checks.inspect_shape(bend.shape)
@@ -351,7 +327,7 @@ def test_qa_profile_overrides_stale_design_rows_and_wall_segments_fill_without_m
     results = {'qa': qa, 'wall_thickness_data': stale, 'centerline_perimeter_data': stale}
 
     rows, info = api._resolve_design_perimeter_rows(design, results, return_info=True)
-    assert info == {'applied': True, 'source': 'auto', 'warning': ''}
+    assert info == {'applied': True, 'source': 'auto', 'from_saved_process_data': False, 'warning': ''}
     assert [r['外径周长(mm)'] for r in rows] == pytest.approx(qa['final_profile']['outer_circumference_mm'])
     assert [r['中心线长度(mm)'] for r in rows] == pytest.approx(qa['final_profile']['s_mm'])
     walls = {round(r['中心线长度(mm)'], 2): r['壁厚(mm)'] for r in rows}
@@ -383,7 +359,7 @@ def test_qa_manual_source_and_unconfirmed_fallback_warning():
     qa['final_profile'] = manual
     results = {'qa': qa}
     rows, info = api._resolve_design_perimeter_rows({'id': 2, 'centerline_perimeter_data': []}, results, return_info=True)
-    assert info == {'applied': True, 'source': 'manual', 'warning': ''}
+    assert info == {'applied': True, 'source': 'manual', 'from_saved_process_data': False, 'warning': ''}
     assert [r['外径周长(mm)'] for r in rows] == pytest.approx(manual['outer_circumference_mm'])
 
     old = [
@@ -391,6 +367,13 @@ def test_qa_manual_source_and_unconfirmed_fallback_warning():
         for z in (0.0, 10.0, 20.0)
     ]
     pending = {'status': 'QA_PENDING', 'profile_choice': None, 'final_profile': None, 'working_profile': None}
+    with pytest.raises(ValueError, match='尚未在模型测量页完成确认并保存第二套工程数据'):
+        api._resolve_design_perimeter_rows(
+            {'id': 3, 'centerline_perimeter_data': old},
+            {'qa': pending, 'wall_thickness_data': old},
+            return_info=True,
+            require_saved=True,
+        )
     rows_fallback, info_fallback = api._resolve_design_perimeter_rows(
         {'id': 3, 'centerline_perimeter_data': old},
         {'qa': pending, 'wall_thickness_data': old},
@@ -399,7 +382,8 @@ def test_qa_manual_source_and_unconfirmed_fallback_warning():
     assert info_fallback == {
         'applied': False,
         'source': 'raw_fallback',
-        'warning': '当前记录尚未完成形线 QA 确认，已降级使用实测数据',
+        'from_saved_process_data': False,
+        'warning': '该管件尚未在模型测量页完成确认并保存第二套工程数据，请先确认保存',
     }
     assert rows_fallback == old
 
@@ -445,7 +429,7 @@ def test_rfm_api_qa_flags_processor_smoothing_and_unconfirmed_warning(tmp_path, 
     assert init['success'] is True
     assert init['qa_applied'] is True
     assert init['qa_warning'] == ''
-    assert init['qa_source_info'] == {'applied': True, 'source': 'auto', 'warning': ''}
+    assert init['qa_source_info'] == {'applied': True, 'source': 'auto', 'from_saved_process_data': False, 'warning': ''}
     sid = init['session_id']
     sess = api._load_sess(sid)
     assert sess['qa_applied'] is True
@@ -453,29 +437,15 @@ def test_rfm_api_qa_flags_processor_smoothing_and_unconfirmed_warning(tmp_path, 
     assert proc.smooth_perimeter is False
     assert {round(r['中心线长度(mm)'], 4): r['壁厚(mm)'] for r in sess['perimeter_data']}[0.0] == pytest.approx(2.4)
 
-    # 未完成 QA：降级原实测 + 非阻塞 warning，处理器保持原二次平滑设置。
+    # 未完成确认保存第二套工程数据：扩口/压扁/压弯严格门禁拦截，绝不降级读原始数据。
     no_qa_sections, no_qa_rows = _canonical_tube(length=length, count=31,
         ry_fn=lambda _s: 0.0, rz_fn=lambda _s: 0.0, p_fn=lambda s: 80.0 + 20.0 * s / length)
     for section, row in zip(no_qa_sections, no_qa_rows):
         radius = float(row['外径周长(mm)']) / (2 * np.pi)
         section['outer_2d'] = _outline(radius, radius)
     result_noqa = {'sections_full': no_qa_sections, 'wall_thickness_data': no_qa_rows}
-    with app.test_request_context():
-        init_noqa = api._init(result_noqa, 'flattening', design).get_json()
-    assert init_noqa['success'] is True
-    assert init_noqa['qa_applied'] is False
-    assert init_noqa['qa_warning'] == '当前记录尚未完成形线 QA 确认，已降级使用实测数据'
-    sess_noqa = api._load_sess(init_noqa['session_id'])
-    assert api._build_processor_from_sess(sess_noqa).smooth_perimeter is True
-
-    # 前端预计算接口通过 session_id 返回同样告警。
-    app2 = Flask(__name__)
-    app2.register_blueprint(api.rfm_bp)
-    client2 = app2.test_client()
-    r = client2.post('/api/rfm/flattening-defaults', json={'session_id': init_noqa['session_id']})
-    assert r.status_code == 200
-    assert r.json['success'] is True and r.json['qa_applied'] is False
-    assert r.json['qa_warning'] == init_noqa['qa_warning']
+    with pytest.raises(ValueError, match='尚未在模型测量页完成确认并保存第二套工程数据'):
+        api._init(result_noqa, 'flattening', design)
 
 
 def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, monkeypatch):
@@ -493,11 +463,14 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
         p_fn=lambda _s: 200.0,
     )
     bad_design = {'id': 41, 'source_file_name': 'BAD.stp', 'params': {'LL': 100.0, 'L1': 30.0}}
+    bad_result = {
+        'sections_full': bad_sections,
+        'wall_thickness_data': bad_rows,
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': bad_rows, 'centerline_perimeter_data': bad_rows},
+        'analysis_quality': {},
+    }
     with app.test_request_context():
-        init_bad = api._init(
-            {'sections_full': bad_sections, 'wall_thickness_data': bad_rows, 'analysis_quality': {}},
-            'flattening', bad_design,
-        ).get_json()
+        init_bad = api._init(bad_result, 'flattening', bad_design).get_json()
     assert init_bad['success'] is True
     assert init_bad['flattening_defaults']['valid'] is False
     assert '报警' in init_bad['flattening_defaults']['warning']
@@ -509,7 +482,7 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
     assert pre_bad.status_code == 200
     assert pre_bad.json['success'] is True and pre_bad.json['valid'] is False
     assert '报警' in pre_bad.json['warning']
-    assert pre_bad.json['qa_applied'] is False and pre_bad.json['qa_warning']
+    assert pre_bad.json['qa_applied'] is True and pre_bad.json['qa_warning'] == ''
 
     proc_bad = client.post('/api/rfm/process', json={
         'session_id': sid_bad, 'config': {'flattening_ratio': 1.0},
@@ -531,7 +504,12 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
         radius = float(row['外径周长(mm)']) / (2 * np.pi)
         section['outer_2d'] = _outline(radius, radius)
     valid_design = {'id': 42, 'source_file_name': 'GOOD.stp', 'params': {'LL': length, 'L1': 30.0}}
-    valid_result = {'sections_full': valid_sections, 'wall_thickness_data': valid_rows, 'analysis_quality': {}}
+    valid_result = {
+        'sections_full': valid_sections,
+        'wall_thickness_data': valid_rows,
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': valid_rows, 'centerline_perimeter_data': valid_rows},
+        'analysis_quality': {},
+    }
     with app.test_request_context():
         init_good = api._init(valid_result, 'flattening', valid_design).get_json()
     defaults = init_good['flattening_defaults']
@@ -551,7 +529,10 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
     assert pre_design.status_code == 200, pre_design.get_json()
     assert pre_design.json['success'] is True and pre_design.json['valid'] is True
     assert pre_design.json['perimeter_offset_mm'] == pytest.approx(2.0)
-    assert pre_design.json['qa_applied'] is False and pre_design.json['qa_warning']
+    assert pre_design.json['qa_applied'] is True and pre_design.json['qa_warning'] == ''
+    assert pre_design.json['recommended_total_length_mm'] <= pre_design.json['effective_length_mm'] + 1e-9
+    assert pre_design.json['recommended_flattening_length_mm'] <= pre_design.json['recommended_total_length_mm'] + 1e-9
+    assert pre_design.json['recommended_transition_length_mm'] == pytest.approx(0.0)
     pre_more = client.post('/api/rfm/flattening-defaults', json={
         'design_id': 42, 'perimeter_offset_mm': 2.5,
     })
@@ -571,10 +552,16 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
         })
         assert good_res.status_code == 200 and good_res.json['valid'] is True
 
-    chosen_k = defaults['default_k'] + 0.1
+    # 按目标 flattening_length=30.0 获取对应保周长允许范围
+    fl_pre = client.post('/api/rfm/flattening-defaults', json={
+        'session_id': sid_good, 'perimeter_offset_mm': 2.0, 'flattening_length': 30.0,
+    })
+    assert fl_pre.status_code == 200 and fl_pre.json['valid'] is True
+    fl_defaults = fl_pre.json
+    chosen_k = fl_defaults['default_k'] + 0.1
     # K 超出允许范围 -> process 400。
     bad_k = client.post('/api/rfm/process', json={
-        'session_id': sid_good, 'config': {'flattening_ratio': defaults['default_k'] + 0.31},
+        'session_id': sid_good, 'config': {'flattening_length': 30.0, 'flattening_ratio': fl_defaults['k_max'] + 0.05},
     })
     assert bad_k.status_code == 400 and '允许范围' in bad_k.json['message']
 
@@ -583,13 +570,12 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
         'config': {
             'flattening_ratio': chosen_k,
             'flattening_length': 30.0,
-            'transition_length': 20.0,
             'num_sections': 120,
         },
     })
     assert proc_res.status_code == 200, proc_res.get_json()
     assert proc_res.json['flattening_defaults']['valid'] is True
-    assert '尚未完成形线 QA 确认' in proc_res.json['qa_warning']
+    assert proc_res.json['qa_warning'] == ''
     gen_res = client.post('/api/rfm/generate', json={'session_id': sid_good})
     assert gen_res.status_code == 200, gen_res.get_json()
     assert gen_res.json['entity']['faces'] == 3
@@ -600,11 +586,12 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
     summary = gen_res.json['section_summary']
     assert summary['perimeter_offset_mm'] == pytest.approx(2.0)
     assert summary['flattening_ratio'] == pytest.approx(chosen_k)
-    assert summary['default_k'] == pytest.approx(defaults['default_k'])
+    assert summary['default_k'] == pytest.approx(fl_defaults['default_k'])
     assert summary['major_axis'] == 'y'
-    assert summary['fixed_major_axis_mm'] == pytest.approx(defaults['fixed_major_axis_mm'])
-    assert gen_res.json['qa_applied'] is False
-    assert '尚未完成形线 QA 确认' in gen_res.json['qa_warning']
+    assert summary['fixed_major_axis_mm'] == pytest.approx(fl_defaults['fixed_major_axis_mm'])
+    assert summary['end_major_axis_mm'] > summary['end_minor_axis_mm']
+    assert gen_res.json['qa_applied'] is True
+    assert gen_res.json['qa_warning'] == ''
 
 
 def test_rfm_api_pure_bending_skips_offset_validation_and_uses_round_sections(tmp_path, monkeypatch):
@@ -637,8 +624,16 @@ def test_rfm_api_pure_bending_skips_offset_validation_and_uses_round_sections(tm
         rows.append({'中心线长度(mm)': float(s_val), '外径周长(mm)': perimeter, '壁厚(mm)': 2.0})
     design = {'id': 51, 'source_file_name': 'BEND.stp', 'params': {'LL': length, 'L1': 20.0}}
     with app.test_request_context():
-        init = api._init({'sections_full': sections, 'wall_thickness_data': rows, 'analysis_quality': {}},
-                         'bending', design).get_json()
+        init = api._init(
+            {
+                'sections_full': sections,
+                'wall_thickness_data': rows,
+                'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': rows, 'centerline_perimeter_data': rows},
+                'analysis_quality': {},
+            },
+            'bending',
+            design,
+        ).get_json()
     sid = init['session_id']
     # 纯圆管压弯：无需进行压扁默认值校验，且 offset 不在生成中生效。
     assert client.post('/api/rfm/process', json={
@@ -657,3 +652,47 @@ def test_rfm_api_pure_bending_skips_offset_validation_and_uses_round_sections(tm
     assert proc.generated_axes == pytest.approx(np.tile([radius, radius], (len(proc.generated_axes), 1)), abs=1e-6)
     assert gen.json['entity']['faces'] == 3
     assert gen.json['entity']['parting_edges'] == 0
+
+
+def test_flattening_rounding_tolerance_clamp_and_clear_overflow_error():
+    from core.rfm.processors import FlatteningProcessor
+
+    perimeter = 100.0
+    length = 120.24
+    ss = np.linspace(0.0, length, 25)
+    sections = [{
+        'position': [float(sv), 0.0, 0.0],
+        'normal': [1.0, 0.0, 0.0],
+        'basis_u': [0.0, 1.0, 0.0],
+        'basis_v': [0.0, 0.0, 1.0],
+        'outer_2d': _outline(perimeter / (2 * np.pi) + 1.0, perimeter / (2 * np.pi) - 1.0),
+        'cumulative_length': float(sv),
+        'perimeter': perimeter,
+        'wall_thickness': 2.0,
+    } for sv in ss]
+    rows = [{'中心线长度(mm)': float(sv), '外径周长(mm)': perimeter, '壁厚(mm)': 2.0} for sv in ss]
+
+    proc = FlatteningProcessor()
+    proc.set_session_data(None, rows)
+    proc.set_sections(sections)
+    proc.exclude_large_end_straight = False
+    proc.flattening_length = 40.0
+    proc.transition_length = 30.0
+    # 模拟显示舍入导致的 +0.08 mm 轻微超出（<= 0.15 mm）：应自动钳位不报错
+    proc.total_length = length + 0.08
+    grid, _per, total, fl, tl, _small = proc._ordered_perimeter_from_small_end()
+    assert len(grid) > 2
+    assert total == pytest.approx(length, abs=1e-6)
+    assert fl == pytest.approx(40.0)
+    assert tl == pytest.approx(0.0)
+
+    # 真实超限 +2.0 mm：应抛出包含有效总长的清晰中文报错
+    proc.total_length = length + 2.0
+    with pytest.raises(ValueError, match='超出当前有效总长'):
+        proc._ordered_perimeter_from_small_end()
+
+    # 压扁段单独超出整管长度 > 0.15 mm：抛出清晰中文报错
+    proc.total_length = length
+    proc.flattening_length = length + 5.0
+    with pytest.raises(ValueError, match='超出当前有效总长'):
+        proc._ordered_perimeter_from_small_end()

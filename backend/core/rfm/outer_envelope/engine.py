@@ -603,16 +603,20 @@ def build_preview_payload(
 
 
 def _extract_outer_envelope(
-    source_bytes: bytes,
+    source_bytes: Optional[bytes],
     *,
     require_envelope: bool = True,
     progress: Optional[Callable[[str], None]] = None,
+    preloaded_source: Optional[tuple[Any, float]] = None,
 ):
     from OCP.TopAbs import TopAbs_SHELL
 
-    _emit(progress, "正在读取管件 STEP…")
-    source = read_step_buffer(source_bytes)
-    source_volume = solid_volume(source)
+    if preloaded_source is not None:
+        source, source_volume = preloaded_source
+    else:
+        _emit(progress, "正在读取管件 STEP…")
+        source = read_step_buffer(source_bytes)
+        source_volume = solid_volume(source)
     _emit(progress, "正在识别外壁和管口…")
     if len(list(subshapes(source, TopAbs_SHELL))) != 1:
         raise EnvelopeError("暂时无法确认这份 STEP 的管口和内部空腔。")
@@ -676,6 +680,9 @@ def build_outer_cavity(
     coordinates: str = "aligned",
     progress: Optional[Callable[[str], None]] = None,
     include_preview: bool = True,
+    pool: Any = None,
+    preloaded_source: Optional[tuple[Any, float]] = None,
+    on_envelope_ready: Optional[Callable[[Any, Optional[dict[str, Any]]], None]] = None,
 ) -> OuterCavityResult:
     """从原始 STEP 管件直接提取外壁并重建外径型腔实体（默认 3 面连续实体 + 对齐坐标）。"""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
@@ -704,9 +711,10 @@ def build_outer_cavity(
 
     source, source_volume, tube, tube_volume, cuts, topology, output, volume, outer, openings = (
         _extract_outer_envelope(
-            path.read_bytes(),
+            None if preloaded_source is not None else path.read_bytes(),
             require_envelope=(parting == "none"),
             progress=progress,
+            preloaded_source=preloaded_source,
         )
     )
 
@@ -731,7 +739,10 @@ def build_outer_cavity(
         from .isocline_cavity import build_cavity, trace_isoclines
 
         axis = 0
-        output = build_cavity(envelope, lambda text: _emit(progress, text))
+        output = build_cavity(envelope, lambda text: _emit(progress, text), pool=pool)
+        # 外径切片已完成、进程池刚空闲：若调用方提供回调，立刻启动芯轴切片与后续主线程核验并行重叠
+        if on_envelope_ready is not None:
+            on_envelope_ready(motion, alignment)
     elif parting != "none":
         axis = 0 if motion is not None else pick_axis(output)
         if parting == "ab":

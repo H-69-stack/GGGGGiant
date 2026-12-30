@@ -157,7 +157,7 @@
           :disabled="totalPlannedTasks === 0"
           @click="submitBatch"
         >
-          开始排队测量（{{ totalPlannedTasks }} 个任务）
+          {{ submitting ? '提交排队中...' : `开始排队测量（${totalPlannedTasks} 个任务）` }}
         </el-button>
       </div>
     </el-card>
@@ -178,7 +178,7 @@
             <el-tag v-if="statusCounts.failed" size="small" type="danger">失败 {{ statusCounts.failed }}</el-tag>
           </div>
           <div class="card-head-actions">
-            <el-button size="small" :loading="refreshing" @click="fetchTasks">刷新</el-button>
+            <el-button size="small" :loading="refreshing" @click="fetchTasks">{{ refreshing ? '刷新中...' : '刷新' }}</el-button>
             <el-button
               size="small"
               type="warning"

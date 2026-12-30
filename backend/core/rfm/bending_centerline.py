@@ -520,7 +520,7 @@ def prepare_profile_reference_curve(
     profile_lines,
     *,
     side: str = 'auto',
-    exclude_large_end_straight: bool = True,
+    exclude_large_end_straight: bool = False,
     ls_mm: float = 0.0,
     end_straight_segments=None,
     sections_full=None,

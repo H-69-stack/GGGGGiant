@@ -34,9 +34,11 @@ def test_belling_fractional_end_true_circle_and_allowance():
     p = BellingProcessor(); p.set_session_data(None,rows(a=10,b=10))
     p.belling_length=60.65; p.length_allowance=3.25
     p.generate_model(); p.generate_cavity_model()
-    assert volume(p.shape) == pytest.approx(np.pi*8**2*63.9,rel=1e-8)
+    assert volume(p.shape) == pytest.approx(np.pi*8**2*60.65,rel=1e-8)
     assert volume(p.cavity_shape) == pytest.approx(np.pi*10**2*60.65,rel=1e-8)
-    assert bounds(p.shape)[1][0] == pytest.approx(63.9)
+    assert bounds(p.shape)[1][0] == pytest.approx(60.65)
+    assert p.mandrel_profile['diameters_mm'][0] == pytest.approx(16.0)
+    assert p.cavity_profile['diameters_mm'][0] == pytest.approx(20.0)
 
 
 def test_flatten_preserves_axes_and_perimeter_through_transition():
@@ -235,6 +237,7 @@ def test_rfm_init_uses_corrected_formline_not_stp_section_length(tmp_path, monke
         'sections_full': [{'cumulative_length': 0.0, 'position': [0, 0, 0], 'perimeter': 50 * np.pi},
                           {'cumulative_length': 1050.0, 'position': [0, 0, 1050], 'perimeter': 50 * np.pi}],
         'wall_thickness_data': overlay,
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': overlay, 'centerline_perimeter_data': overlay},
         'centerline_length': 1000.0,
         'actual_z_length': 1040.0,
         'analysis_quality': {},
@@ -260,7 +263,13 @@ def test_api_restores_geometry_config_invalidates_outputs_and_blocks_bad_measure
     import api.rfm as api
     monkeypatch.setattr(api,'_SESS_DIR',str(tmp_path));monkeypatch.setattr(api,'DATA_DIR',str(tmp_path))
     app=Flask(__name__);app.register_blueprint(api.rfm_bp);client=app.test_client()
-    result={'sections_full':measured(),'wall_thickness_data':rows(),'analysis_quality':{}}
+    result = {
+        'sections_full': measured(),
+        'wall_thickness_data': rows(),
+        'centerline_perimeter_data': rows(),
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': rows(), 'centerline_perimeter_data': rows()},
+        'analysis_quality': {},
+    }
     with app.test_request_context():
         initialized=api._init(result,'flattening').get_json()
     sid=initialized['session_id']
@@ -415,7 +424,12 @@ def test_bending_api_bend_percent_validation_and_download_name(tmp_path, monkeyp
             'basis_v': [0.0, 1.0, 0.0],
             'outer_2d': outer,
         })
-    result = {'sections_full': secs, 'wall_thickness_data': rows(length=length), 'analysis_quality': {}}
+    result = {
+        'sections_full': secs,
+        'wall_thickness_data': rows(length=length),
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': rows(length=length), 'centerline_perimeter_data': rows(length=length)},
+        'analysis_quality': {},
+    }
     design = {'id': 9, 'source_file_name': 'TEST_TUBE.stp', 'params': {'LL': length, 'L1': 20.0}}
 
     with app.test_request_context():
@@ -591,7 +605,7 @@ def test_canonical_flattening_auto_long_axis_native_4face_and_xoy_mirrored_parti
     assert rec.parting_edges == 0
     assert rec.valid is True
 
-    # 圆形最大截面 ΔY=ΔZ=50 -> 自动锁定长轴 Y，压板方向 Z，A0=54。
+    # 圆形最大截面 ΔY=ΔZ=50 -> 自动锁定长轴 Y，压板方向 Z，基准长轴 A0=54。
     info = proc.flattening_info
     assert info['valid'] is True
     assert proc.major_axis == 'y' and proc.press_axis == 'z'
@@ -599,15 +613,15 @@ def test_canonical_flattening_auto_long_axis_native_4face_and_xoy_mirrored_parti
     k_default = proc.resolved_flattening_ratio
     assert k_default == pytest.approx(info['default_k'])
 
-    # 小径端在 x=0（增容后圆截面），大径端在 x=200（固定长轴 A0=54）。
+    # 小径端在 x=0（增容后圆截面），大径端在 x=200（保周长目标椭圆）。
     assert proc.generated_centerline[0] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
     assert proc.generated_centerline[-1] == pytest.approx([200.0, 0.0, 0.0], abs=1e-9)
     small_radius = (30.0 * np.pi + 2.0) / (2.0 * np.pi)
     assert proc.generated_axes[0] == pytest.approx([small_radius, small_radius], rel=1e-6)
     major_half, minor_half = proc.generated_axes[-1]
-    assert 2.0 * major_half == pytest.approx(54.0, rel=1e-6)
-    assert 2.0 * minor_half == pytest.approx(54.0 / k_default, rel=1e-6)
     assert ellipse_perimeter(major_half, minor_half) == pytest.approx(50.0 * np.pi + 2.0, rel=1e-6)
+    assert major_half / minor_half == pytest.approx(k_default, rel=1e-6)
+    assert 2.0 * major_half >= 54.0 - 1e-6
 
     # 3 面连续实体无分型边（STEP 往返保持 3 面闭合有效）
     step_file = tmp_path / 'flat_auto.step'
@@ -705,7 +719,12 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
             'wall_thickness': 2.0,
             'measurement_status': 'measured',
         })
-    result = {'sections_full': secs, 'wall_thickness_data': data, 'analysis_quality': {}}
+    result = {
+        'sections_full': secs,
+        'wall_thickness_data': data,
+        'saved_process_data': {'version': 1, 'profile_choice': 'auto', 'wall_thickness_data': data, 'centerline_perimeter_data': data},
+        'analysis_quality': {},
+    }
     design = {'id': 11, 'source_file_name': 'FLAT_TEST.stp', 'params': {'LL': 200.0, 'L1': 60.0}}
 
     with app.test_request_context():
@@ -721,8 +740,8 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     assert init_json['config']['perimeter_offset_mm'] == pytest.approx(2.0)
     assert init_json['config']['flattening_allowance'] == pytest.approx(0.0)
     assert init_json['config']['canonical_align'] is True
-    assert init_json['qa_applied'] is False
-    assert '尚未完成形线 QA 确认' in init_json['qa_warning']
+    assert init_json['qa_applied'] is True
+    assert init_json['qa_warning'] == ''
     sid = init_json['session_id']
 
     # 参数校验：非法/超出 K_default±0.3 的扁度、非法压板方向返回 400
@@ -736,10 +755,13 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     assert client.post('/api/rfm/process', json={'session_id': sid, 'config': {'perimeter_offset_mm': 8.01}}).status_code == 400
 
     # 正常配置并生成：原生 3 面连续实体（无分型线），不依赖 pipe
-    chosen_k = defaults['default_k'] + 0.1
+    fl_pre = client.post('/api/rfm/flattening-defaults', json={
+        'session_id': sid, 'flattening_length': 60.0,
+    }).get_json()
+    chosen_k = fl_pre['default_k'] + 0.1
     assert client.post('/api/rfm/process', json={
         'session_id': sid,
-        'config': {'flattening_ratio': chosen_k, 'press_axis': 'y', 'flattening_length': 60.0, 'transition_length': 40.0},
+        'config': {'flattening_ratio': chosen_k, 'press_axis': 'y', 'flattening_length': 60.0},
     }).status_code == 200
     gen = client.post('/api/rfm/generate', json={'session_id': sid})
     assert gen.status_code == 200, gen.json
@@ -754,5 +776,5 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     assert summary['press_axis'] == 'z'
     assert summary['major_axis'] == 'y'
     assert summary['fixed_major_axis_mm'] == pytest.approx(54.0)
-    assert summary['default_k'] == pytest.approx(defaults['default_k'])
+    assert summary['default_k'] == pytest.approx(fl_pre['default_k'])
     assert summary['perimeter_offset_mm'] == pytest.approx(2.0)

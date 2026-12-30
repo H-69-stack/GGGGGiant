@@ -442,6 +442,100 @@ def attach_measurement_alarms(result: Any) -> Any:
     return result
 
 
+def has_manual_wall_confirmation(result: Any) -> bool:
+    """Return True when the operator has already confirmed wall thickness.
+
+    Supports both the current QA workflow (``qa.wall_thickness``) and legacy
+    saved tubes that persisted ``manual_segments`` or the explicit resolution
+    flag before this rule existed.
+    """
+    if not isinstance(result, dict):
+        return False
+    quality = result.get("analysis_quality")
+    if isinstance(quality, dict) and quality.get("wall_jump_resolved_by_manual_confirm"):
+        return True
+    qa = result.get("qa")
+    if isinstance(qa, dict):
+        wt = qa.get("wall_thickness")
+        if isinstance(wt, dict) and (
+            wt.get("confirmed_at")
+            or wt.get("values")
+            or wt.get("parsed")
+            or wt.get("terms")
+        ):
+            return True
+    manual_segments = result.get("manual_segments")
+    if isinstance(manual_segments, dict) and bool(manual_segments):
+        return True
+    return False
+
+
+def clear_wall_jump_alarms(
+    result: Any,
+    *,
+    reason: str = "manual_wall_confirmed",
+) -> bool:
+    """Remove ``WALL_THICKNESS_ABRUPT_JUMP`` alarms and matching warnings.
+
+    Non-wall alarms (such as algorithm-B end-face diagnostics) are preserved.
+    Returns True if at least one wall-jump alarm or warning was removed.
+    """
+    if not isinstance(result, dict):
+        return False
+    quality = result.get("analysis_quality")
+    if not isinstance(quality, dict):
+        return False
+
+    old_alarms = list(quality.get("alarms") or [])
+    removed_texts: set[str] = set()
+    kept_alarms: list[dict] = []
+    removed_any = False
+
+    for alarm in old_alarms:
+        if isinstance(alarm, dict) and alarm.get("code") == CODE_WALL_JUMP:
+            removed_any = True
+            text = f"【{alarm.get('title') or '测量报警'}】{alarm.get('reason') or ''}".strip()
+            if text:
+                removed_texts.add(text)
+            continue
+        kept_alarms.append(alarm)
+
+    old_warnings = list(quality.get("warnings") or [])
+    kept_warnings: list[str] = []
+    for item in old_warnings:
+        text = str(item or "").strip()
+        if text in removed_texts or "实测壁厚中途突变" in text:
+            removed_any = True
+            continue
+        kept_warnings.append(item)
+
+    quality["alarms"] = kept_alarms
+    quality["warnings"] = kept_warnings
+    quality["wall_jump_resolved_by_manual_confirm"] = True
+    if reason:
+        quality["wall_jump_resolved_reason"] = str(reason)
+
+    has_other_review = bool(kept_alarms)
+    if not has_other_review:
+        try:
+            review_stations = int(quality.get("review_station_count") or 0)
+        except (TypeError, ValueError):
+            review_stations = 0
+        if review_stations > 0:
+            has_other_review = True
+        elif str(quality.get("review_required_reason") or "").strip():
+            has_other_review = True
+    quality["requires_review"] = has_other_review
+    return removed_any
+
+
+def sync_wall_jump_alarms_with_manual_confirmation(result: Any) -> Any:
+    """Clear abrupt wall-jump alarms once manual wall confirmation exists."""
+    if has_manual_wall_confirmation(result):
+        clear_wall_jump_alarms(result)
+    return result
+
+
 __all__ = [
     "WALL_JUMP_THRESHOLD_MM",
     "B_END_FACE_TILT_LIMIT_DEG",
@@ -452,4 +546,7 @@ __all__ = [
     "inspect_b_end_faces",
     "alarms_from_end_face_diagnostics",
     "attach_measurement_alarms",
+    "has_manual_wall_confirmation",
+    "clear_wall_jump_alarms",
+    "sync_wall_jump_alarms_with_manual_confirmation",
 ]

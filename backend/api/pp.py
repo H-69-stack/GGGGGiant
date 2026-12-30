@@ -1,4 +1,5 @@
 """Process Planning API — Upload, analyze, optimize."""
+import copy
 import gzip
 import hashlib
 import math
@@ -10,6 +11,7 @@ import threading
 import time
 import logging
 import uuid
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -38,7 +40,7 @@ from core.pp.thickness_db import (
     init_database, list_database_tubes,
     save_tube_data, delete_multiple_tube_data, query_tube_data,
     save_full_analysis, get_full_analysis, rename_tube, get_source_file_path,
-    update_centerline_length, acknowledge_review,
+    update_centerline_length, acknowledge_review, tube_display_name_exists,
 )
 from core.pp.design_db import (
     save_design as save_pp_design,
@@ -46,6 +48,7 @@ from core.pp.design_db import (
     get_design as get_pp_design,
     rename_design as rename_pp_design,
     delete_designs as delete_pp_designs,
+    design_display_name_exists,
     DESIGN_PARAM_META,
     DESIGN_PARAM_ORDER,
     DESIGN_PARAM_DESC,
@@ -212,6 +215,180 @@ def _build_segments_for_optimization(results: dict) -> dict:
     return seg
 
 
+def _make_raw_measurement_snapshot(results: dict) -> dict:
+    """冻结第一套数据（原始测量存根，不含大体积 3D 点云，永不随编辑篡改）。"""
+    rows = results.get('wall_thickness_data') or results.get('centerline_perimeter_data') or []
+    return {
+        'version': 1,
+        'captured_at': datetime.now(timezone.utc).isoformat(),
+        'algorithm': str(results.get('algorithm') or ''),
+        'centerline_length': float(results.get('centerline_length') or 0.0),
+        'actual_z_length': float(results.get('actual_z_length') or results.get('centerline_length') or 0.0),
+        'sections_count': int(len(results.get('sections_full') or rows)),
+        'wall_thickness_data': copy.deepcopy(rows),
+    }
+
+
+def _make_raw_measurement_from_qa_raw(results: dict) -> dict:
+    """历史记录/测试夹具缺 raw_measurement 时，优先从 qa.raw_profile 构建原始存根。"""
+    qa = results.get('qa') if isinstance(results.get('qa'), dict) else {}
+    raw_prof = qa.get('raw_profile') if isinstance(qa, dict) else None
+    if isinstance(raw_prof, dict) and (raw_prof.get('s_mm') or []):
+        s_list = raw_prof.get('s_mm') or []
+        c_list = raw_prof.get('outer_circumference_mm') or []
+        d_list = raw_prof.get('outer_diameter_mm') or []
+        if len(c_list) != len(s_list) and len(d_list) == len(s_list):
+            c_list = [float(v or 0.0) * math.pi for v in d_list]
+        rows = []
+        fallback_rows = results.get('wall_thickness_data') or results.get('centerline_perimeter_data') or []
+        fb_s, fb_t = [], []
+        for r in fallback_rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                sv = float(r.get('中心线长度(mm)'))
+                tv = float(r.get('壁厚(mm)'))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(sv) and math.isfinite(tv) and tv > 0:
+                fb_s.append(sv)
+                fb_t.append(tv)
+        if fb_s:
+            order = np.argsort(fb_s)
+            fb_sx = np.asarray(fb_s, dtype=float)[order]
+            fb_ty = np.asarray(fb_t, dtype=float)[order]
+        else:
+            fb_sx = fb_ty = None
+        for idx, sv in enumerate(s_list):
+            try:
+                s_val = float(sv)
+                c_val = float(c_list[idx]) if idx < len(c_list) else 0.0
+            except (TypeError, ValueError):
+                continue
+            row = {
+                '中心线长度(mm)': round(s_val, 3),
+                '外径周长(mm)': round(c_val, 3),
+            }
+            if fb_sx is not None and fb_sx.size >= 1:
+                row['壁厚(mm)'] = round(float(np.interp(s_val, fb_sx, fb_ty)), 3)
+            rows.append(row)
+        raw_len = round(float(s_list[-1]) - float(s_list[0]), 3) if len(s_list) >= 2 else float(results.get('centerline_length') or 0.0)
+        return {
+            'version': 1,
+            'captured_at': datetime.now(timezone.utc).isoformat(),
+            'algorithm': str(results.get('algorithm') or ''),
+            'centerline_length': raw_len,
+            'actual_z_length': float(results.get('actual_z_length') or raw_len),
+            'sections_count': int(len(results.get('stp_sections_full') or results.get('sections_full') or rows)),
+            'wall_thickness_data': rows,
+        }
+    return _make_raw_measurement_snapshot(results)
+
+
+def _interpolate_wall_for_stations(s_values, qa, manual_segments, fallback_rows) -> list:
+    """为权威形线坐标 ``s_values`` 生成逐站壁厚列表。
+
+    优先级：
+      1. ``qa.wall_thickness.parsed``（T1..T4 / TL1..TL4 / TLM1..TLM3 分段平台 + 线性过渡，两端钳位）
+      2. ``manual_segments.final_curve``（s + wall_thickness 线性插值）
+      3. ``fallback_rows`` 中的 ``壁厚(mm)`` 插值
+    """
+    s_arr = np.asarray(s_values, dtype=float)
+    if s_arr.size == 0:
+        return []
+
+    def _pos(val):
+        if val in (None, ''):
+            return None
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) and fv > 0 else None
+
+    # 1) QA 确认的 T/TL/TLM 分段
+    parsed = ((qa or {}).get('wall_thickness') or {}).get('parsed') if isinstance(qa, dict) else None
+    if isinstance(parsed, dict) and parsed:
+        points = []
+
+        def _add(xv, yv):
+            if points and abs(points[-1][0] - xv) <= 1e-9:
+                points[-1] = (float(xv), float(yv))
+            else:
+                points.append((float(xv), float(yv)))
+
+        cursor = 0.0
+        last_t = None
+        for i in range(1, 5):
+            t_i = _pos(parsed.get(f'T{i}'))
+            tl_i = _pos(parsed.get(f'TL{i}'))
+            if t_i is not None and tl_i is not None:
+                _add(cursor, t_i)
+                cursor += tl_i
+                _add(cursor, t_i)
+                last_t = t_i
+            if i < 4:
+                tlm_i = _pos(parsed.get(f'TLM{i}'))
+                if tlm_i is not None:
+                    t_next = _pos(parsed.get(f'T{i + 1}'))
+                    t_start = last_t if last_t is not None else t_next
+                    t_end = t_next if t_next is not None else t_start
+                    if t_start is not None and t_end is not None:
+                        _add(cursor, t_start)
+                        cursor += tlm_i
+                        _add(cursor, t_end)
+                        last_t = t_end
+        if len(points) >= 2:
+            xs = np.asarray([pt[0] for pt in points], dtype=float)
+            ys = np.asarray([pt[1] for pt in points], dtype=float)
+            vals = np.interp(s_arr, xs, ys)
+            return [round(float(v), 3) for v in vals]
+
+    # 2) 前端 manual_segments.final_curve
+    final_curve = manual_segments.get('final_curve') if isinstance(manual_segments, dict) else None
+    if isinstance(final_curve, list) and final_curve:
+        fc_s, fc_t = [], []
+        for pt in final_curve:
+            if not isinstance(pt, dict):
+                continue
+            try:
+                sv = float(pt.get('s', 0))
+            except (TypeError, ValueError):
+                continue
+            tv = _pos(pt.get('wall_thickness'))
+            if math.isfinite(sv) and tv is not None:
+                fc_s.append(sv)
+                fc_t.append(tv)
+        if fc_s:
+            order = np.argsort(fc_s)
+            xs = np.asarray(fc_s, dtype=float)[order]
+            ys = np.asarray(fc_t, dtype=float)[order]
+            vals = np.interp(s_arr, xs, ys)
+            return [round(float(v), 3) for v in vals]
+
+    # 3) 回退到已有行的壁厚列
+    fb_s, fb_t = [], []
+    for row in fallback_rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            sv = float(row.get('中心线长度(mm)'))
+        except (TypeError, ValueError):
+            continue
+        tv = _pos(row.get('壁厚(mm)'))
+        if math.isfinite(sv) and tv is not None:
+            fb_s.append(sv)
+            fb_t.append(tv)
+    if fb_s:
+        order = np.argsort(fb_s)
+        xs = np.asarray(fb_s, dtype=float)[order]
+        ys = np.asarray(fb_t, dtype=float)[order]
+        vals = np.interp(s_arr, xs, ys)
+        return [round(float(v), 3) for v in vals]
+
+    return [None] * int(s_arr.size)
+
+
 def _estimate_volume_from_wt(results: dict) -> float:
     """Fallback wall-material volume estimate using thin-wall approximation.
 
@@ -254,6 +431,15 @@ def _qa_summary_safe(qa):
         return qa_summary(qa)
     except Exception:
         return {'present': bool(qa), 'status': (qa or {}).get('status')}
+
+
+def _sync_wall_alarms_for_response(results):
+    try:
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+        sync_wall_jump_alarms_with_manual_confirmation(results)
+    except Exception:
+        pass
+    return (results or {}).get('analysis_quality')
 
 
 # In-memory sessions (follows rfm.py / normal.py pattern)
@@ -347,12 +533,47 @@ def _compact_session_sections(sections):
     return compact
 
 
+_geom_locks_guard = threading.Lock()
+_geom_locks: dict[str, threading.Lock] = {}
+
+
+def _geom_lock_for(session_id: str) -> threading.Lock:
+    with _geom_locks_guard:
+        lock = _geom_locks.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _geom_locks[session_id] = lock
+        return lock
+
+
 def _write_session_geometry(session_id: str, sections) -> None:
     path = _geometry_cache_file(session_id)
-    tmp_path = path + '.tmp'
-    with gzip.open(tmp_path, 'wt', encoding='utf-8', compresslevel=1) as stream:
-        json.dump({'sections_full': sections or []}, stream, ensure_ascii=False, default=_geometry_json_default)
-    os.replace(tmp_path, path)
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    lock = _geom_lock_for(session_id)
+    with lock:
+        try:
+            with gzip.open(tmp_path, 'wt', encoding='utf-8', compresslevel=1) as stream:
+                json.dump({'sections_full': sections or []}, stream, ensure_ascii=False, default=_geometry_json_default)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+
+def _write_session_geometry_async(session_id: str, sections) -> None:
+    """后台异步写入 gzip 截面几何缓存，不阻塞测量完成 100% 通知或管件加载响应。"""
+    snapshot = list(sections or [])
+
+    def _job():
+        try:
+            _write_session_geometry(session_id, snapshot)
+        except Exception:
+            logger.warning("async geometry cache write failed for %s", session_id, exc_info=True)
+
+    threading.Thread(target=_job, name=f"geom-cache-{session_id[:16]}", daemon=True).start()
 
 
 def _delete_session_geometry(session_id: str) -> None:
@@ -548,9 +769,39 @@ def _analyze_tube_file_to_session_results(
     profile_reference: str,
     measurement_kwargs: dict,
     compute_backend=None,
+    on_cloud_gpu_dispatch=None,
 ):
-    """Run analyze_tube + canonical mesh + records + QA + formline assembly."""
+    """Run analyze_tube + canonical mesh (overlapped with cloud GPU wait) + records + QA."""
     is_stp = file_type == 'stp'
+    mesh_holder: dict = {'mesh': None, 'thread': None, 'shape': None}
+
+    def _start_mesh_job(shape_obj):
+        if not is_stp or shape_obj is None or mesh_holder['thread'] is not None:
+            return
+        mesh_holder['shape'] = shape_obj
+
+        def _mesh_worker():
+            try:
+                from core.pp.mesh_converter import shape_to_mesh
+                mesh_holder['mesh'] = shape_to_mesh(shape_obj, tolerance=0.3)
+            except Exception as exc:
+                logger.warning("STP 并发网格生成失败: %s", exc)
+
+        # 仅在即将等待云端 GPU 时启动，避免与本地 CPU 预处理抢核
+        t = threading.Thread(target=_mesh_worker, name="pp-preview-mesh", daemon=True)
+        mesh_holder['thread'] = t
+        t.start()
+
+    def _on_aligned_shape(shape_obj):
+        mesh_holder['shape'] = shape_obj
+
+    def _on_cloud_dispatch():
+        if on_cloud_gpu_dispatch is not None:
+            on_cloud_gpu_dispatch()
+        # 云端 GPU 等待约 30-40s，本地 CPU 空闲：立刻在后台算好 3D 预览网格
+        if mesh_holder['shape'] is not None and mesh_holder['thread'] is None:
+            _start_mesh_job(mesh_holder['shape'])
+
     t_stp = time.perf_counter()
     analysis = analyze_tube(
         save_path,
@@ -564,6 +815,8 @@ def _analyze_tube_file_to_session_results(
         trim_large_straight=trim_large_straight,
         profile_reference=profile_reference,
         compute_backend=compute_backend,
+        on_aligned_shape=_on_aligned_shape,
+        on_cloud_gpu_dispatch=_on_cloud_dispatch,
         **measurement_kwargs,
     )
     stp_elapsed_s = time.perf_counter() - t_stp
@@ -576,16 +829,18 @@ def _analyze_tube_file_to_session_results(
     mesh_source = 'stl_file'
     mesh_data = None
     if is_stp:
-        # STP: tessellate the canonicalized STEP so 3D preview aligns with measurements
-        try:
-            from core.pp.step_analyzer import read_step
-            from core.pp.mesh_converter import shape_to_mesh
-            shape = read_step(effective_path)
-            mesh_data = shape_to_mesh(shape, tolerance=0.3)
-            mesh_source = 'generated'
-        except Exception as exc:
-            logger.warning("STP 网格生成失败: %s", exc)
-            mesh_source = 'generated'
+        if mesh_holder['thread'] is not None:
+            mesh_holder['thread'].join(timeout=60.0)
+            mesh_data = mesh_holder['mesh']
+        if mesh_data is None:
+            try:
+                from core.pp.step_analyzer import read_step
+                from core.pp.mesh_converter import shape_to_mesh
+                shape_for_mesh = mesh_holder['shape'] if mesh_holder['shape'] is not None else read_step(effective_path)
+                mesh_data = shape_to_mesh(shape_for_mesh, tolerance=0.3)
+            except Exception as exc:
+                logger.warning("STP 网格生成失败: %s", exc)
+        mesh_source = 'generated'
 
     session_results = {
         'algorithm': analysis.get('algorithm', algorithm),
@@ -666,6 +921,7 @@ def _analyze_tube_file_to_session_results(
         or 0.0
     )
     session_results['segments'] = {}
+    session_results['raw_measurement'] = _make_raw_measurement_snapshot(session_results)
     return session_results, effective_path, stp_elapsed_s, None
 
 
@@ -786,6 +1042,25 @@ def upload():
     canonical_filename = f"canonical_{secure_filename(session_id) or uuid.uuid4().hex[:8]}{ext}"
     canonical_path = os.path.join(PP_UPLOADS_DIR, canonical_filename)
 
+    from flask import current_app
+    app_testing = bool(current_app.config.get('TESTING'))
+    from core.pp.tube.backend_state import resolve_compute_backend
+    resolved_backend, _backend_src = resolve_compute_backend(compute_backend, use_gpu_override)
+    is_cpu_measure = is_stp and resolved_backend == 'local_ocp'
+    pregen_enabled = False
+    if is_stp:
+        from core.rfm import shaping_pregen
+        pregen_enabled = shaping_pregen.is_auto_pregen_enabled(app_testing=app_testing)
+        if pregen_enabled:
+            # 无论 CPU 还是云端 GPU 模式，先占住门禁保护本地坐标系预处理不与成型多进程抢核；
+            # 云端 GPU 一旦发出远程请求，通过 on_cloud_gpu_dispatch 立刻释放唤醒成型预生成！
+            shaping_pregen.begin_cpu_measurement()
+            shaping_pregen.submit_pregen(
+                save_path,
+                part_label=os.path.splitext(file.filename)[0],
+                trigger='upload',
+            )
+
     with _session_lock:
         _pp_sessions[session_id] = {
             'file_path': save_path,
@@ -805,7 +1080,14 @@ def upload():
         }
 
     def run_analysis():
+        guard_state = {'held': bool(pregen_enabled)}
         try:
+            def _release_guard():
+                if guard_state['held']:
+                    from core.rfm import shaping_pregen
+                    guard_state['held'] = False
+                    shaping_pregen.end_cpu_measurement()
+
             def progress_cb(pct, msg):
                 with _session_lock:
                     sess = _pp_sessions.get(session_id)
@@ -828,8 +1110,13 @@ def upload():
                     profile_reference=profile_reference,
                     measurement_kwargs=measurement_kwargs,
                     compute_backend=compute_backend,
+                    on_cloud_gpu_dispatch=(_release_guard if (pregen_enabled and not is_cpu_measure) else None),
                 )
             )
+            if is_stp and effective_path and effective_path != save_path:
+                from core.rfm import shaping_pregen
+                shaping_pregen.bind_canonical_step(save_path, effective_path)
+            _release_guard()
             if err_msg or session_results is None:
                 with _session_lock:
                     sess = _pp_sessions.get(session_id)
@@ -840,34 +1127,26 @@ def upload():
                 return
 
             detach_session_mesh(session_id, session_results)
-            try:
-                _write_session_geometry(session_id, session_results.get('sections_full'))
-            except Exception:
-                logger.warning("geometry cache write failed for %s", session_id, exc_info=True)
 
             with _session_lock:
                 sess = _pp_sessions.get(session_id)
                 if not sess:
                     return
                 sess['file_path'] = effective_path
-
-            progress_cb(100, '分析完成')
-
-            with _session_lock:
-                sess = _pp_sessions.get(session_id)
-                if not sess:
-                    return
                 sess['results'] = session_results
                 sess['progress'] = {'pct': 100, 'message': '分析完成', 'done': True, 'error': None}
-                try:
-                    from core.pp.dev_cache import persist_from_session
-                    persist_from_session(
-                        session_id, sess,
-                        stp_elapsed_s=stp_elapsed_s,
-                        increment_stp=True, increment_qa=True,
-                    )
-                except Exception:
-                    logger.debug("DEV STP cache persist skipped", exc_info=True)
+
+            # 160MB 截面轮廓 gzip 写盘放到后台异步线程，立刻释放 100% 完成状态给前端
+            _write_session_geometry_async(session_id, session_results.get('sections_full'))
+            try:
+                from core.pp.dev_cache import persist_from_session
+                persist_from_session(
+                    session_id, sess,
+                    stp_elapsed_s=stp_elapsed_s,
+                    increment_stp=True, increment_qa=True,
+                )
+            except Exception:
+                logger.debug("DEV STP cache persist skipped", exc_info=True)
 
         except Exception as e:
             logger.error(f"PP analysis error: {e}", exc_info=True)
@@ -877,6 +1156,11 @@ def upload():
                     sess['progress'] = {
                         'pct': 0, 'message': str(e), 'done': True, 'error': str(e)
                     }
+        finally:
+            if guard_state['held']:
+                from core.rfm import shaping_pregen
+                guard_state['held'] = False
+                shaping_pregen.end_cpu_measurement()
 
     thread = threading.Thread(target=run_analysis, daemon=True)
     thread.start()
@@ -962,6 +1246,8 @@ def _save_batch_result_to_db(
 
     stem = os.path.splitext(original_name)[0] or original_name
     display_name = f"{stem} [{algorithm}算法]"
+    if tube_display_name_exists(display_name, db_path=PP_TUBE_DB):
+        raise RuntimeError(f"名称「{display_name}」已存在，请先删除旧记录")
     tube_id, err = save_full_analysis(
         file_name=original_name,
         display_name=display_name,
@@ -978,6 +1264,7 @@ def _save_batch_result_to_db(
 
 
 def _run_batch_task(task_id: str) -> None:
+    cpu_guard_held = False
     with _batch_lock:
         task = _batch_tasks.get(task_id)
         if not task or task['status'] != 'queued':
@@ -995,6 +1282,8 @@ def _run_batch_task(task_id: str) -> None:
         compute_backend = task.get('compute_backend')
         trim_large_straight = task['trim_large_straight']
         profile_reference = task['profile_reference']
+        cpu_guard_held = bool(task.get('cpu_guard_held'))
+        task['cpu_guard_held'] = False
 
     def progress_cb(pct, msg):
         with _batch_lock:
@@ -1019,6 +1308,9 @@ def _run_batch_task(task_id: str) -> None:
             measurement_kwargs={},
             compute_backend=compute_backend,
         )
+        if file_type == 'stp' and effective_path and effective_path != save_path:
+            from core.rfm import shaping_pregen
+            shaping_pregen.bind_canonical_step(save_path, effective_path)
         if err_msg or session_results is None:
             raise RuntimeError(err_msg or '测量失败')
 
@@ -1066,6 +1358,10 @@ def _run_batch_task(task_id: str) -> None:
                 cur['message'] = str(exc)
                 cur['error'] = str(exc)
                 cur['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    finally:
+        if cpu_guard_held:
+            from core.rfm import shaping_pregen
+            shaping_pregen.end_cpu_measurement()
 
 
 @pp_bp.route('/batch-measure/submit', methods=['POST'])
@@ -1115,6 +1411,14 @@ def batch_measure_submit():
 
     from core.pp.tube.profile_engine import normalize_profile_reference
 
+    from flask import current_app
+    from core.pp.tube.backend_state import resolve_compute_backend
+    from core.rfm import shaping_pregen
+
+    pregen_enabled = shaping_pregen.is_auto_pregen_enabled(
+        app_testing=bool(current_app.config.get('TESTING'))
+    )
+    pregen_candidates: list[tuple[str, str]] = []
     created_tasks: list[dict] = []
     queued_ids: list[str] = []
 
@@ -1163,8 +1467,12 @@ def batch_measure_submit():
         save_path = os.path.join(item_dir, safe_orig)
         if is_stp or is_stl:
             fobj.save(save_path)
+            if is_stp and pregen_enabled:
+                pregen_candidates.append((save_path, os.path.splitext(orig_name)[0]))
 
         file_type = 'stp' if is_stp else ('stl' if is_stl else ext.lstrip('.'))
+        resolved_b, _b_src = resolve_compute_backend(task_compute_backend, use_gpu_override)
+        is_cpu_task = is_stp and (resolved_b == 'local_ocp')
 
         for alg in algorithms:
             task_id = f"bm_{uuid.uuid4().hex[:12]}"
@@ -1182,6 +1490,11 @@ def batch_measure_submit():
             elif profile_ref_err and alg == 'A':
                 fail_reason = profile_ref_err
 
+            hold_guard = bool(pregen_enabled and is_cpu_task and not fail_reason)
+            if hold_guard:
+                # 提前为每个待测 CPU 任务登记计数，防止批测相邻两件空隙误唤醒成型进程池
+                shaping_pregen.begin_cpu_measurement()
+
             record = {
                 'task_id': task_id,
                 'batch_id': batch_id,
@@ -1193,6 +1506,7 @@ def batch_measure_submit():
                 'sparse_step_mm': sparse_step_mm,
                 'use_gpu_override': use_gpu_override,
                 'compute_backend': task_compute_backend,
+                'cpu_guard_held': hold_guard,
                 'save_path': save_path,
                 'canonical_path': canonical_path,
                 'status': 'failed' if fail_reason else 'queued',
@@ -1213,6 +1527,14 @@ def batch_measure_submit():
             created_tasks.append(_public_batch_task(record))
             if not fail_reason:
                 queued_ids.append(task_id)
+
+    if pregen_enabled and pregen_candidates:
+        # 同一批内即使同份 STEP 选了 A/B/C 多算法，submit_pregen 也会按 SHA-256 自动去重仅算 1 次
+        for stp_path, part_lbl in pregen_candidates:
+            try:
+                shaping_pregen.submit_pregen(stp_path, part_label=part_lbl, trigger='batch')
+            except Exception:
+                logger.debug("batch shaping pregen submit skipped for %s", stp_path, exc_info=True)
 
     if not created_tasks:
         return jsonify({'success': False, 'message': '未收到有效待测文件'}), 400
@@ -1247,6 +1569,7 @@ def batch_measure_cancel():
     data = request.get_json(silent=True) or {}
     task_id = str(data.get('task_id') or '').strip()
     cancelled = 0
+    released_guards = 0
     now_str = time.strftime('%Y-%m-%d %H:%M:%S')
     with _batch_lock:
         if task_id:
@@ -1257,6 +1580,9 @@ def batch_measure_cancel():
                 task['status'] = 'cancelled'
                 task['message'] = '已取消排队'
                 task['finished_at'] = now_str
+                if task.get('cpu_guard_held'):
+                    task['cpu_guard_held'] = False
+                    released_guards += 1
                 cancelled = 1
         else:
             for tid in _batch_order:
@@ -1265,7 +1591,14 @@ def batch_measure_cancel():
                     task['status'] = 'cancelled'
                     task['message'] = '已取消排队'
                     task['finished_at'] = now_str
+                    if task.get('cpu_guard_held'):
+                        task['cpu_guard_held'] = False
+                        released_guards += 1
                     cancelled += 1
+    if released_guards:
+        from core.rfm import shaping_pregen
+        for _ in range(released_guards):
+            shaping_pregen.end_cpu_measurement()
     return jsonify({'success': True, 'cancelled': cancelled})
 
 
@@ -1372,7 +1705,7 @@ def session_info():
         'sections_full': _compact_session_sections(r.get('sections_full', [])),
         'geometry_available': True,
         'thickness_stats': r.get('thickness_stats'),
-        'analysis_quality': r.get('analysis_quality'),
+        'analysis_quality': _sync_wall_alarms_for_response(r),
         'canonical_preprocessing': r.get('canonical_preprocessing'),
         'end_straight_segments': r.get('end_straight_segments'),
         'profile_lines': r.get('profile_lines'),
@@ -1385,6 +1718,9 @@ def session_info():
         # so repeated session-info calls do not duplicate a full tessellation.
         'mesh_data': None,
         'manual_segments': r.get('manual_segments'),
+        'grind_allowance_mm': float(r.get('grind_allowance_mm') or 0.0),
+        'has_saved_process_data': bool(r.get('saved_process_data')),
+        'has_raw_measurement': bool(r.get('raw_measurement')),
         'ready_for_tab2': sess.get('ready_for_tab2', False),
         'qa_summary': _qa_summary_safe(r.get('qa')),
         'wall_recommendations': wall_recommendations,
@@ -1397,18 +1733,26 @@ def session_info():
 @pp_bp.route('/session-geometry/<session_id>', methods=['GET'])
 def session_geometry(session_id):
     """Serve the original full-resolution section contours as one gzip file."""
+    import io
+
     with _session_lock:
         sess = _pp_sessions.get(session_id)
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
     path = _geometry_cache_file(session_id)
-    if not os.path.isfile(path):
-        try:
-            _write_session_geometry(session_id, (sess.get('results') or {}).get('sections_full'))
-        except Exception as exc:
-            logger.exception("geometry cache write failed for %s", session_id)
-            return jsonify({'success': False, 'message': f'截面几何写出失败：{exc}'}), 500
-    return send_file(path, mimetype='application/gzip', download_name='sections.json.gz')
+    if os.path.isfile(path):
+        return send_file(path, mimetype='application/gzip', download_name='sections.json.gz')
+    # 异步写盘尚未完成时直接从内存打包 gzip 返回，避免阻塞前端等待写盘结束
+    try:
+        sections = (sess.get('results') or {}).get('sections_full') or []
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode='wb', compresslevel=1) as gz:
+            gz.write(json.dumps({'sections_full': sections}, ensure_ascii=False, default=_geometry_json_default).encode('utf-8'))
+        buf.seek(0)
+        return send_file(buf, mimetype='application/gzip', download_name='sections.json.gz')
+    except Exception as exc:
+        logger.exception("geometry cache inline stream failed for %s", session_id)
+        return jsonify({'success': False, 'message': f'截面几何写出失败：{exc}'}), 500
 
 
 @pp_bp.route('/clear-session', methods=['POST'])
@@ -1810,11 +2154,16 @@ def tubes_load():
     """
     data = request.get_json(silent=True) or {}
     tube_id = data.get('tube_id')
+    lite_mode = bool(data.get('lite'))
     if not tube_id:
         return jsonify({'success': False, 'message': '缺少tube_id'}), 400
 
     try:
-        record = get_full_analysis(int(tube_id), PP_TUBE_DB)
+        if lite_mode:
+            from core.pp.thickness_db import get_summary_analysis
+            record = get_summary_analysis(int(tube_id), PP_TUBE_DB)
+        else:
+            record = get_full_analysis(int(tube_id), PP_TUBE_DB)
         if record is None:
             return jsonify({'success': False, 'message': '未找到记录'}), 404
 
@@ -1869,7 +2218,8 @@ def tubes_load():
 
         ready_for_tab2 = True
         session_id = f"db_{tube_id}"
-        detach_session_mesh(session_id, results)
+        if not lite_mode:
+            detach_session_mesh(session_id, results)
         retain_pp_session(session_id)
         with _session_lock:
             _pp_sessions[session_id] = {
@@ -1885,11 +2235,10 @@ def tubes_load():
                 'results': results,
                 'ready_for_tab2': ready_for_tab2,
                 'tube_id': int(tube_id),
+                'lite_mode': lite_mode,
             }
-        try:
-            _write_session_geometry(session_id, results.get('sections_full'))
-        except Exception:
-            logger.warning("geometry cache write failed for %s", session_id, exc_info=True)
+        if not lite_mode:
+            _write_session_geometry_async(session_id, results.get('sections_full'))
 
         try:
             if not results.get('qa'):
@@ -1903,6 +2252,9 @@ def tubes_load():
                 )
         except Exception as qa_exc:
             logger.warning("PP QA on DB load failed: %s", qa_exc)
+
+        from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+        sync_wall_jump_alarms_with_manual_confirmation(results)
 
         return jsonify({
             'success': True,
@@ -1934,17 +2286,25 @@ def tubes_rename():
     if not new_name:
         return jsonify({'success': False, 'message': '新名称不能为空'}), 400
     try:
+        if tube_display_name_exists(new_name, exclude_id=int(tube_id), db_path=PP_TUBE_DB):
+            return jsonify({
+                'success': False,
+                'code': 'DUPLICATE_NAME',
+                'message': f'名称「{new_name}」已存在，请更换名称',
+            }), 409
         ok = rename_tube(int(tube_id), new_name, PP_TUBE_DB)
         if not ok:
             return jsonify({'success': False, 'message': '未找到记录或更新失败'}), 404
         return jsonify({'success': True, 'tube_id': int(tube_id), 'display_name': new_name})
+    except ValueError as e:
+        return jsonify({'success': False, 'code': 'DUPLICATE_NAME', 'message': str(e)}), 409
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
 @pp_bp.route('/tubes/delete', methods=['POST'])
 def tubes_delete():
-    """Delete multiple tubes from DB."""
+    """Delete multiple tubes from DB and evict cached db_<id> sessions."""
     data = request.get_json(silent=True) or {}
     ids = data.get('ids', [])
     if not ids:
@@ -1952,6 +2312,12 @@ def tubes_delete():
 
     try:
         deleted = delete_multiple_tube_data(ids, PP_TUBE_DB)
+        for raw_id in ids:
+            sid = f"db_{raw_id}"
+            with _session_lock:
+                _pp_sessions.pop(sid, None)
+            _delete_mesh_cache(sid)
+            _delete_session_geometry(sid)
         return jsonify({'success': True, 'deleted': deleted})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -1994,126 +2360,152 @@ def tubes_save():
     if not sess or not sess.get('results'):
         return jsonify({'success': False, 'message': '分析尚未完成'}), 400
 
-    results = sess['results']
+    results = dict(sess['results'])
+    original_name = sess.get('original_filename') or 'unknown'
+    target_display_name = (display_name or original_name).strip()
+    if tube_display_name_exists(target_display_name, db_path=PP_TUBE_DB):
+        return jsonify({
+            'success': False,
+            'code': 'DUPLICATE_NAME',
+            'message': f'名称「{target_display_name}」已存在，请更换名称或先删除旧记录',
+        }), 409
 
-    qa = results.get('qa') or {}
+    if not results.get('raw_measurement'):
+        results['raw_measurement'] = _make_raw_measurement_from_qa_raw(results)
+
+    qa = copy.deepcopy(results.get('qa') or {})
     if qa.get('status') != 'QA_PASS':
         return jsonify({'success': False, 'message': '没有完成形线确认'}), 409
 
-    if qa:
-        try:
-            from core.pp.profile_qa.pipeline import (
-                apply_qa_lengths_to_results,
-                choose_profile,
-                working_to_wall_thickness_records,
-            )
-            clen = process_length(results) or None
-            choice = data.get('profile_choice') or qa.get('profile_choice')
-            qa = choose_profile(qa, choice, centerline_length=clen)
-            overlay = working_to_wall_thickness_records(qa, results.get('wall_thickness_data') or [])
-            if not overlay:
-                return jsonify({
-                    'success': False,
-                    'code': 'QA_PROFILE_EMPTY',
-                    'message': '所选形线为空，不能保存到后续工艺规划。',
-                }), 409
-            results['qa'] = qa
-            results['wall_thickness_data'] = overlay
-            results['centerline_perimeter_data'] = overlay
-            apply_qa_lengths_to_results(results, qa)
-            sess['results'] = results
-        except Exception as exc:
-            from core.pp.profile_qa.state import QaStateError
-            if isinstance(exc, QaStateError):
-                return jsonify({'success': False, **exc.as_dict()}), 409
-            logger.exception("tubes_save profile commit failed")
-            return jsonify({'success': False, 'code': 'QA_INTERNAL_ERROR', 'message': str(exc)}), 500
+    # 1) 锁定选定的权威形线（自动形线或第三套人工测量形线）
+    fallback_rows = copy.deepcopy(
+        results.get('wall_thickness_data') or results.get('centerline_perimeter_data') or []
+    )
+    try:
+        from core.pp.profile_qa.pipeline import (
+            apply_qa_lengths_to_results,
+            choose_profile,
+            resolve_chosen_profile,
+            working_to_wall_thickness_records,
+        )
+        clen = process_length(results) or None
+        choice = data.get('profile_choice') or qa.get('profile_choice')
+        qa = choose_profile(qa, choice, centerline_length=clen)
+        chosen, chosen_prof, chosen_src = resolve_chosen_profile(qa, choice)
+        overlay = working_to_wall_thickness_records(qa, fallback_rows)
+        if not overlay:
+            return jsonify({
+                'success': False,
+                'code': 'QA_PROFILE_EMPTY',
+                'message': '所选形线为空，不能保存到后续工艺规划。',
+            }), 409
+        results['qa'] = qa
+        results['wall_thickness_data'] = overlay
+        results['centerline_perimeter_data'] = overlay
+        apply_qa_lengths_to_results(results, qa)
+    except Exception as exc:
+        from core.pp.profile_qa.state import QaStateError
+        if isinstance(exc, QaStateError):
+            return jsonify({'success': False, **exc.as_dict()}), 409
+        logger.exception("tubes_save profile commit failed")
+        return jsonify({'success': False, 'code': 'QA_INTERNAL_ERROR', 'message': str(exc)}), 500
 
-    # Bundle the user-confirmed wall-thickness segmentation alongside the
-    # auto-analysis. This is what "把长度-壁厚对应关系" actually persists.
-    if manual_segments:
-        try:
-            results = dict(results)
-            results['manual_segments'] = manual_segments
+    # 2) 用权威形线 (s, 外径周长) + 分段壁厚（或 manual_segments.final_curve）组装统一口径；
+    #    严禁 manual_segments.perimeter_curve 使用前端旧 sectionsFull 覆盖 qa.final_profile 的周长与坐标。
+    try:
+        s_raw = chosen_prof.get('s_mm') or []
+        c_raw = chosen_prof.get('outer_circumference_mm') or []
+        d_raw = chosen_prof.get('outer_diameter_mm') or []
+        if len(c_raw) != len(s_raw) and len(d_raw) == len(s_raw):
+            c_raw = [float(v or 0.0) * math.pi for v in d_raw]
+        s_arr = np.asarray([float(v) for v in s_raw], dtype=float)
+        p_arr = np.asarray([float(v) for v in c_raw], dtype=float)
+        order = np.argsort(s_arr)
+        s_arr = s_arr[order]
+        p_arr = p_arr[order]
 
-            # If the front-end provides the finalized per-length wall-thickness
-            # curve, upgrade wall_thickness_data/centerline_perimeter_data so
-            # downstream optimization consumes the user-confirmed values.
-            final_curve = manual_segments.get('final_curve') if isinstance(manual_segments, dict) else None
-            perimeter_curve = manual_segments.get('perimeter_curve') if isinstance(manual_segments, dict) else None
-            if isinstance(final_curve, list) and final_curve:
-                sec_full = results.get('sections_full') or []
-                xs = []
-                ps = []
-                if isinstance(perimeter_curve, list) and perimeter_curve:
-                    for pt in perimeter_curve:
-                        try:
-                            s = float(pt.get('s', 0))
-                            per = float(pt.get('perimeter', 0))
-                        except (TypeError, ValueError):
-                            continue
-                        xs.append(s)
-                        ps.append(per)
+        walls = _interpolate_wall_for_stations(s_arr, qa, manual_segments, fallback_rows)
+        wt_records = []
+        for idx, (sv, pv) in enumerate(zip(s_arr, p_arr)):
+            tv = walls[idx] if idx < len(walls) else None
+            row = {
+                '中心线长度(mm)': round(float(sv), 3),
+                '外径周长(mm)': round(float(pv), 3),
+            }
+            if tv is not None:
+                row['壁厚(mm)'] = round(float(tv), 3)
+            wt_records.append(row)
 
-                    # The confirmed process curve must not overwrite the
-                    # measured section perimeter/geometry used by RFM shaping.
-                for sf in ([] if xs else results.get('sections_full') or []):
-                    cl = sf.get('cumulative_length')
-                    per = sf.get('perimeter')
-                    if cl is None or per is None:
-                        continue
-                    try:
-                        xs.append(float(cl))
-                        ps.append(float(per))
-                    except (TypeError, ValueError):
-                        continue
+        if wt_records:
+            from core.pp.profile_qa.key_section import records_with_section_sizes
+            wt_records = records_with_section_sizes(wt_records, results.get('sections_full'))
+            results['wall_thickness_data'] = wt_records
+            results['centerline_perimeter_data'] = copy.deepcopy(wt_records)
 
-                wt_records = []
-                if xs and ps:
-                    order = np.argsort(xs)
-                    x_arr = np.asarray(xs, dtype=float)[order]
-                    p_arr = np.asarray(ps, dtype=float)[order]
-                    for pt in final_curve:
-                        try:
-                            s = float(pt.get('s', 0))
-                            t = pt.get('wall_thickness')
-                            t = float(t) if t is not None else None
-                        except (TypeError, ValueError):
-                            continue
-                        per = float(np.interp(s, x_arr, p_arr))
-                        wt_records.append({
-                            '中心线长度(mm)': round(s, 2),
-                            '外径周长(mm)': round(per, 2),
-                            '壁厚(mm)': round(t, 3) if t is not None else None,
-                        })
-                else:
-                    for pt in final_curve:
-                        try:
-                            s = float(pt.get('s', 0))
-                            t = pt.get('wall_thickness')
-                            t = float(t) if t is not None else None
-                        except (TypeError, ValueError):
-                            continue
-                        wt_records.append({
-                            '中心线长度(mm)': round(s, 2),
-                            '外径周长(mm)': 0.0,
-                            '壁厚(mm)': round(t, 3) if t is not None else None,
-                        })
+        if chosen == 'manual' and s_arr.size >= 2:
+            manual_span = round(float(s_arr[-1] - s_arr[0]), 3)
+            if manual_span > 0:
+                results['centerline_length'] = manual_span
+                qa['centerline_length_mm'] = manual_span
+                l4_val = float(qa.get('L4') or results.get('L4') or 0.0)
+                qa['formline_length'] = round(max(0.0, manual_span - l4_val), 3)
+                results['formline_length'] = qa['formline_length']
 
-                if wt_records:
-                    # Keep the latest QA key-section dimensions when wall
-                    # thickness confirmation rebuilds the process rows.
-                    from core.pp.profile_qa.key_section import records_with_section_sizes
-                    wt_records = records_with_section_sizes(wt_records, results.get('sections_full'))
-                    results['wall_thickness_data'] = wt_records
-                    results['centerline_perimeter_data'] = wt_records
-            sess['results'] = results
-        except Exception as _enrich_err:
-            logger.exception(
-                "tubes_save: manual_segments 富化失败，将回退到原始 results 保存 (err=%s)",
-                _enrich_err,
-            )
+        if isinstance(manual_segments, dict):
+            ms_clean = copy.deepcopy(manual_segments)
+            ms_clean['centerline_length_mm'] = float(results.get('centerline_length') or 0.0)
+            ms_clean['final_curve'] = [
+                {'s': r['中心线长度(mm)'], 'wall_thickness': r.get('壁厚(mm)')}
+                for r in wt_records
+            ]
+            ms_clean['perimeter_curve'] = [
+                {
+                    's': r['中心线长度(mm)'],
+                    'perimeter': r['外径周长(mm)'],
+                    'wall_thickness': r.get('壁厚(mm)'),
+                }
+                for r in wt_records
+            ]
+            results['manual_segments'] = ms_clean
+    except Exception as _enrich_err:
+        logger.exception(
+            "tubes_save: 权威形线与壁厚合并失败，保留 QA 覆盖结果 (err=%s)",
+            _enrich_err,
+        )
+
+    # 3) 研磨余量（仅壁厚 +a，外径周长不变；自动与人工形线统一生效）
     apply_grind_allowance(results, data.get('grind_allowance_mm'))
+
+    # 4) 同步分段参数与报警状态
+    results['segments'] = _build_segments_for_optimization(results)
+    from core.pp.tube.measurement_alarms import sync_wall_jump_alarms_with_manual_confirmation
+    sync_wall_jump_alarms_with_manual_confirmation(results)
+
+    # 5) 分区留存第三套数据（手工上传形线）
+    if isinstance(qa.get('manual_profile'), dict) and qa['manual_profile'].get('s_mm'):
+        results['manual_upload_data'] = {
+            'profile': copy.deepcopy(qa['manual_profile']),
+            'generation': copy.deepcopy(qa.get('manual_generation')),
+            'override': copy.deepcopy(qa.get('manual_override')),
+        }
+
+    # 6) 固化第二套数据（修改并保存后的权威工程数据，供工艺优化/下游模具/RFM 统一读取）
+    results['saved_process_data'] = {
+        'version': 1,
+        'saved_at': datetime.now(timezone.utc).isoformat(),
+        'profile_choice': qa.get('profile_choice'),
+        'profile_source': qa.get('profile_source'),
+        'centerline_length': float(process_length(results)),
+        'L4': float(results.get('L4') or 0.0),
+        'formline_length': float(results.get('formline_length') or 0.0),
+        'grind_allowance_mm': float(results.get('grind_allowance_mm') or 0.0),
+        'segments': copy.deepcopy(results.get('segments') or {}),
+        'wall_thickness': copy.deepcopy((qa.get('wall_thickness') or {}).get('parsed') or {}),
+        'length_validation': copy.deepcopy(qa.get('length_validation') or {}),
+        'key_section_records': copy.deepcopy(qa.get('key_section_records') or []),
+        'wall_thickness_data': copy.deepcopy(results.get('wall_thickness_data') or []),
+        'centerline_perimeter_data': copy.deepcopy(results.get('centerline_perimeter_data') or []),
+    }
     sess['results'] = results
     original_name = sess.get('original_filename') or 'unknown'
     src_path = sess.get('file_path') or ''
@@ -2125,6 +2517,10 @@ def tubes_save():
     saved_path, file_hash = _persist_source_file_copy(
         src_path, original_name, fallback_ext=src_type
     )
+    if src_type in ('stp', 'step') and saved_path:
+        from core.rfm import shaping_pregen
+        orig_src = sess.get('original_file_path') or src_path
+        shaping_pregen.bind_canonical_step(orig_src, saved_path)
 
     try:
         tube_id, err = save_full_analysis(
@@ -3652,6 +4048,12 @@ def design_save():
         return jsonify({'success': False, 'message': '缺少车种号'}), 400
     if not tube_number:
         return jsonify({'success': False, 'message': '缺少管件号'}), 400
+    if design_display_name_exists(display_name):
+        return jsonify({
+            'success': False,
+            'code': 'DUPLICATE_NAME',
+            'message': f'设计名称「{display_name}」已存在，请更换名称或先删除旧设计',
+        }), 409
 
     # 取出用户在总参数表里最终敲定的值（如果有）
     edited_all = data.get('all_data') or []
@@ -3693,6 +4095,14 @@ def design_save():
     )
 
     extra_params = {'Taper段壁厚过渡': taper_thick}
+    # 同步留档关键截面校验记录、研磨余量与形线来源（供工艺设计回溯）
+    saved_proc = results.get('saved_process_data') if isinstance(results.get('saved_process_data'), dict) else {}
+    qa_bundle = results.get('qa') if isinstance(results.get('qa'), dict) else {}
+    key_records = saved_proc.get('key_section_records') or qa_bundle.get('key_section_records') or []
+    if key_records:
+        extra_params['关键截面校验记录'] = key_records
+    extra_params['研磨余量(mm)'] = float(results.get('grind_allowance_mm') or saved_proc.get('grind_allowance_mm') or 0.0)
+    extra_params['形线来源'] = saved_proc.get('profile_choice') or qa_bundle.get('profile_choice') or ''
     # 用户编辑的壁厚数据表（含修改后壁厚列）同步回写给下游 RFM 使用的 centerline_perimeter_data，
     # 同时留存原始表以便追溯。
     modified_wt = data.get('modified_wt_data')
@@ -3767,10 +4177,19 @@ def design_rename():
         return jsonify({'success': False, 'message': '缺少 design_id'}), 400
     if not new_name:
         return jsonify({'success': False, 'message': '缺少新的设计名称'}), 400
-    ok = rename_pp_design(int(design_id), new_name)
-    if not ok:
-        return jsonify({'success': False, 'message': '重命名失败'}), 500
-    return jsonify({'success': True, 'design_id': int(design_id), 'display_name': new_name})
+    try:
+        if design_display_name_exists(new_name, exclude_id=int(design_id)):
+            return jsonify({
+                'success': False,
+                'code': 'DUPLICATE_NAME',
+                'message': f'设计名称「{new_name}」已存在，请更换名称',
+            }), 409
+        ok = rename_pp_design(int(design_id), new_name)
+        if not ok:
+            return jsonify({'success': False, 'message': '重命名失败'}), 500
+        return jsonify({'success': True, 'design_id': int(design_id), 'display_name': new_name})
+    except ValueError as e:
+        return jsonify({'success': False, 'code': 'DUPLICATE_NAME', 'message': str(e)}), 409
 
 
 @pp_bp.route('/design/delete', methods=['POST'])

@@ -19,6 +19,14 @@
             :closable="false"
             class="flatten-alert"
           />
+          <el-alert
+            v-if="flatteningDefaults?.flare_length_warning"
+            :title="flatteningDefaults.flare_length_warning"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="flatten-alert"
+          />
           <el-form :model="config" label-width="170px">
             <el-form-item label="剔除大径端直管段">
               <el-switch v-model="config.exclude_large_end_straight" />
@@ -30,22 +38,34 @@
               </span>
             </el-form-item>
             <el-form-item label="压扁段长度 (mm)">
-              <el-input-number v-model="config.flattening_length" :min="1" :max="10000" :step="5" :precision="1" />
-              <span class="form-hint">从大径端（+X 端）向小径端方向计算</span>
-            </el-form-item>
-            <el-form-item label="过渡段长度 (mm)">
-              <el-input-number v-model="config.transition_length" :min="0" :max="2000" :step="5" :precision="1" />
+              <el-input-number v-model="config.flattening_length" :min="1" :max="maxEffLen(flatteningDefaults)" :step="5" :precision="2" />
+              <span class="form-hint">
+                从大径端（+X 端）向小径端方向计算；前段自动保持正圆截面
+                <template v-if="flatteningDefaults?.detected_flare_length_mm > 0">
+                  （识别大端扩口陡增区 {{ fmt(flatteningDefaults.detected_flare_length_mm, 1) }} mm，推荐 ≥ {{ fmt(flatteningDefaults.recommended_flare_flattening_mm, 1) }} mm）
+                </template>
+                <template v-else-if="flatteningDefaults?.effective_length_mm > 0">
+                  （有效总长 {{ fmt(flatteningDefaults.effective_length_mm, 2) }} mm）
+                </template>
+              </span>
             </el-form-item>
             <el-form-item label="整管长度 (mm)">
               <el-input-number
                 v-model="config.total_length"
                 :min="0"
-                :max="10000"
+                :max="maxEffLen(flatteningDefaults)"
                 :step="10"
-                :precision="1"
-                placeholder="不填则按原始数据"
+                :precision="2"
+                placeholder="不填则按有效总长"
               />
-              <span class="form-hint">不填时使用数据范围；不能超出有效测量长度</span>
+              <span class="form-hint">
+                <template v-if="flatteningDefaults?.effective_length_mm > 0">
+                  当前有效总长 {{ fmt(flatteningDefaults.effective_length_mm, 2) }} mm（QA 修正后<template v-if="flatteningDefaults?.large_end_straight_mm > 0 && Boolean(config.exclude_large_end_straight)">，已扣大端直管段 {{ fmt(flatteningDefaults.large_end_straight_mm, 2) }} mm</template>）；不填则自动采用有效总长
+                </template>
+                <template v-else>
+                  不填时使用数据范围；不能超出有效测量长度
+                </template>
+              </span>
             </el-form-item>
             <el-form-item label="外径周长增量 (mm)">
               <div class="ratio-row">
@@ -65,7 +85,7 @@
                 />
               </div>
               <p class="form-hint-block">
-                全管所有站位统一增加 ΔP，默认 2.0 mm（范围 1.0 ~ 8.0 mm）；压扁段、过渡段与圆管段共享增容后周长。
+                全管所有站位统一增加 ΔP，默认 2.0 mm（范围 1.0 ~ 8.0 mm）；圆截面段与压扁段共享增容后周长。
               </p>
             </el-form-item>
             <div class="flatten-summary">
@@ -73,12 +93,12 @@
               <div class="summary-grid">
                 <div><span>最大截面原始 ΔY / ΔZ</span><strong>{{ fmt(flatteningDefaults?.max_section_dy_mm) }} / {{ fmt(flatteningDefaults?.max_section_dz_mm) }} mm</strong></div>
                 <div><span>自动锁定长轴 / 压板方向</span><strong>{{ axisLabel(flatteningDefaults?.major_axis) }} / {{ pressLabel(flatteningDefaults?.press_axis) }}</strong></div>
-                <div><span>固定长轴 A0</span><strong>{{ fmt(flatteningDefaults?.fixed_major_axis_mm) }} mm</strong></div>
+                <div><span>默认末端长轴 A0</span><strong>{{ fmt(flatteningDefaults?.default_major_axis_mm ?? flatteningDefaults?.fixed_major_axis_mm) }} mm<template v-if="Number(flatteningDefaults?.default_major_axis_mm) > Number(flatteningDefaults?.fixed_major_axis_mm) + 0.05">（基准 {{ fmt(flatteningDefaults?.fixed_major_axis_mm) }}，已保短轴递减抬升）</template></strong></div>
                 <div><span>增容后最大周长 P′max</span><strong>{{ fmt(flatteningDefaults?.max_perimeter_adjusted_mm) }} mm</strong></div>
                 <div><span>等效圆直径 Deq</span><strong>{{ fmt(flatteningDefaults?.equiv_circle_diameter_mm) }} mm</strong></div>
                 <div><span>默认短轴 B0</span><strong>{{ fmt(flatteningDefaults?.default_minor_axis_mm) }} mm</strong></div>
                 <div><span>默认扁度 K_default</span><strong>{{ fmt(flatteningDefaults?.default_k, 3) }}</strong></div>
-                <div><span>当前 K 对应最大截面短轴 B</span><strong>{{ shortAxisAt(config.flattening_ratio, flatteningDefaults) }} mm</strong></div>
+                <div><span>当前 K 对应末端长轴 A / 短轴 B</span><strong>{{ axesAt(config.flattening_ratio, flatteningDefaults) }} mm</strong></div>
               </div>
             </div>
             <el-form-item label="扁度 K">
@@ -108,7 +128,7 @@
                 >恢复默认 K</el-button>
               </div>
               <p class="form-hint-block">
-                固定最大截面长轴，调整 K 仅改变短轴长度（不要求保周长）；过渡段平滑过渡至增容后的圆形段。允许范围 {{ fmt(flatteningDefaults?.k_min, 3) }} ~ {{ fmt(flatteningDefaults?.k_max, 3) }}，步长 0.05。
+                保周长联动黑箱：调整 K 时保持末端周长 ≥ 数据库周长 + ΔP，长轴平滑递增、短轴平滑递减（无鼓包反弹）。允许范围 {{ fmt(flatteningDefaults?.k_min, 3) }} ~ {{ fmt(flatteningDefaults?.k_max, 3) }}，步长 0.05。
               </p>
             </el-form-item>
             <el-form-item label="压板方向">
@@ -151,11 +171,47 @@ function pressLabel(axis) {
   return '待判定'
 }
 
-function shortAxisAt(k, defaults) {
-  const major = Number(defaults?.fixed_major_axis_mm)
+function ellipsePerimeterUnit(k) {
+  // 单位短半轴 b=1, 长半轴 a=k 时椭圆周长（Gauss-Legendre AGM 精确计算完全椭圆积分 E(m)）
+  const a = Math.max(1, k)
+  const m = 1 - 1 / (a * a)
+  let agmA = 1
+  let agmB = 1 / a
+  let sum = 0.5 * m
+  let pow2 = 1
+  for (let i = 0; i < 20; i++) {
+    const c = (agmA - agmB) * 0.5
+    sum += pow2 * c * c
+    const nextA = (agmA + agmB) * 0.5
+    const nextB = Math.sqrt(agmA * agmB)
+    agmA = nextA
+    agmB = nextB
+    pow2 *= 2
+    if (Math.abs(c) < 1e-13) break
+  }
+  const E = (Math.PI / (2 * agmA)) * (1 - sum)
+  return 4 * a * E
+}
+
+function axesAt(k, defaults) {
+  const p = Number(defaults?.max_perimeter_adjusted_mm)
   const ratio = Number(k)
-  if (!Number.isFinite(major) || !Number.isFinite(ratio) || ratio <= 0) return '—'
-  return (major / ratio).toFixed(2)
+  if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(ratio) || ratio < 1) return '— / —'
+  const bFull = (2 * p) / ellipsePerimeterUnit(ratio)
+  const aFull = bFull * ratio
+  return `${aFull.toFixed(2)} / ${bFull.toFixed(2)}`
+}
+
+function floor2(value) {
+  return Math.floor(Number(value) * 100 + 1e-9) / 100
+}
+
+function maxEffLen(defaults) {
+  const rec = Number(defaults?.recommended_total_length_mm)
+  if (Number.isFinite(rec) && rec > 0) return rec
+  const eff = Number(defaults?.effective_length_mm)
+  if (Number.isFinite(eff) && eff > 0) return floor2(eff)
+  return 10000
 }
 </script>
 

@@ -121,7 +121,7 @@
         <div v-else class="selection-hint">请从上方选择工艺方法</div>
         <div class="selection-actions">
           <el-button @click="resetRoute">重置</el-button>
-          <el-button @click="showHistory = !showHistory">查看历史</el-button>
+          <el-button data-press-only="true" @click="showHistory = !showHistory">查看历史</el-button>
         </div>
       </div>
 
@@ -278,7 +278,7 @@
           :disabled="!sessionId"
           @click="startOptimization()"
         >
-          开始优化工艺参数
+          {{ optimizing ? '优化计算中...' : '开始优化工艺参数' }}
         </el-button>
         <span v-if="!sessionId" class="hint">请先从数据库加载分析数据</span>
       </div>
@@ -331,10 +331,10 @@
             :value="idx"
           />
         </el-select>
-        <el-button @click="toggleEdit">{{ editing ? '取消编辑' : '编辑参数' }}</el-button>
+        <el-button data-press-only="true" @click="toggleEdit">{{ editing ? '取消编辑' : '编辑参数' }}</el-button>
         <el-button :disabled="!editing" @click="resetEdit">重置参数</el-button>
         <el-button type="primary" :disabled="!editing || recalcing" :loading="recalcing" @click="applyRecalc">
-          应用更改
+          {{ recalcing ? '重算中...' : '应用更改' }}
         </el-button>
       </div>
 
@@ -525,9 +525,9 @@
 
         <div class="save-actions">
           <el-button type="success" :loading="saving" size="large" @click="confirmSaveDesign">
-            保存设计到工艺设计数据库
+            {{ saving ? '保存中...' : '保存设计到工艺设计数据库' }}
           </el-button>
-          <el-button :loading="previewing" @click="refreshPreview">刷新表格</el-button>
+          <el-button :loading="previewing" @click="refreshPreview">{{ previewing ? '刷新中...' : '刷新表格' }}</el-button>
         </div>
       </div>
     </el-card>
@@ -744,6 +744,16 @@ const taskId = ref(null)
 const fitnessHistory = ref({ best: [], average: [] })
 const editing = ref(false)
 const editModel = reactive({})
+let pollTimer = null
+let activeOptRun = 0
+let previewSeq = 0
+
+function clearPollTimer() {
+  if (pollTimer != null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
 
 const configForm = reactive({
   dPrecision: 1,
@@ -1295,7 +1305,33 @@ const fitnessChart = computed(() => {
   }
 })
 
+function clearPreviewAndResults() {
+  solutions.value = []
+  selectedSolutionIdx.value = 0
+  fitnessHistory.value = { best: [], average: [] }
+  progressPct.value = 0
+  progressMessage.value = ''
+  warningText.value = ''
+  isFeasible.value = false
+  status.value = ''
+  taskId.value = null
+  editing.value = false
+  previewSeq += 1
+  previewSections.value = []
+  previewSegments2.value = {}
+  modifiedWtData.value = []
+  allDataRows.value = []
+  wtPage.value = 1
+  if (modifiedWtChart) {
+    modifiedWtChart.destroy()
+    modifiedWtChart = null
+  }
+}
+
 function resetRoute() {
+  clearPollTimer()
+  activeOptRun += 1
+  optimizing.value = false
   draftSteps.value = []
   confirmedSteps.value = []
   confirmedMethod.value = ''
@@ -1319,16 +1355,10 @@ function loadHistory(h) {
 }
 
 function resetOptimizationState() {
-  solutions.value = []
-  selectedSolutionIdx.value = 0
-  fitnessHistory.value = { best: [], average: [] }
-  progressPct.value = 0
-  progressMessage.value = ''
-  warningText.value = ''
-  isFeasible.value = false
-  status.value = ''
-  taskId.value = null
-  editing.value = false
+  clearPollTimer()
+  activeOptRun += 1
+  optimizing.value = false
+  clearPreviewAndResults()
   applyDefaultWeights()
 }
 
@@ -1464,6 +1494,9 @@ async function startOptimization(forceMethod = '') {
     confirmedSteps.value = METHOD_TO_PROCESS[forceMethod] || confirmedSteps.value
     draftSteps.value = [...confirmedSteps.value]
   }
+  clearPollTimer()
+  const runId = ++activeOptRun
+  clearPreviewAndResults()
   optimizing.value = true
   progressPct.value = 0
   progressMessage.value = '启动优化...'
@@ -1484,36 +1517,42 @@ async function startOptimization(forceMethod = '') {
       material_allowance: Number(confirmedAllowance.value),
       weights: buildWeightsPayload(),
     })
+    if (runId !== activeOptRun) return
     if (!res.data.success) {
       ElMessage.error(res.data.message || '优化启动失败')
       optimizing.value = false
       return
     }
     taskId.value = res.data.task_id
-    await pollOptimizeStatus()
+    await pollOptimizeStatus(runId, res.data.task_id)
   } catch (e) {
+    if (runId !== activeOptRun) return
     optimizing.value = false
     ElMessage.error(e.response?.data?.message || '优化启动失败')
   }
 }
 
-async function pollOptimizeStatus() {
-  if (!taskId.value) return
+async function pollOptimizeStatus(runId, tid) {
+  if (!tid || runId !== activeOptRun) return
   const poll = async (retryLeft = 2) => {
+    if (runId !== activeOptRun || taskId.value !== tid) return
     try {
-      const res = await ppApi.optimizeStatus(taskId.value)
+      const res = await ppApi.optimizeStatus(tid)
+      if (runId !== activeOptRun || taskId.value !== tid) return
       if (!res.data.success) return
       const p = res.data.progress
       progressPct.value = p.pct || 0
       progressMessage.value = p.message || ''
       if (p.done) {
+        clearPollTimer()
         optimizing.value = false
         if (p.error) {
           warningText.value = p.error
           ElMessage.error(`优化失败：${p.error}`)
           return
         }
-        const rr = await ppApi.optimizeResult(taskId.value)
+        const rr = await ppApi.optimizeResult(tid)
+        if (runId !== activeOptRun || taskId.value !== tid) return
         if (rr.data.success && rr.data.result) {
           const r = rr.data.result
           solutions.value = normalizeSolutions(r.solutions || [])
@@ -1524,6 +1563,8 @@ async function pollOptimizeStatus() {
           fitnessHistory.value = r.fitness_history || { best: [], average: [] }
           editing.value = false
           if (solutions.value.length) {
+            await refreshPreview()
+            if (runId !== activeOptRun) return
             ElMessage.success(`优化完成：${solutions.value.length} 个方案`)
           } else if (r.error) {
             ElMessage.error(`优化失败：${r.error}`)
@@ -1535,21 +1576,23 @@ async function pollOptimizeStatus() {
         }
         return
       }
-      setTimeout(() => poll(2), 1000)
+      pollTimer = setTimeout(() => poll(2), 1000)
     } catch (e) {
+      if (runId !== activeOptRun || taskId.value !== tid) return
       // 常见：后端线程刚创建任务/短暂卡顿/网络抖动导致 status 404/timeout。
       // 给少量重试，并把真实错误信息展示出来，避免“偶发且无法定位”。
       const status = e?.response?.status
       const msg = e?.response?.data?.message || e?.message || '轮询优化状态失败'
       if (retryLeft > 0) {
-        setTimeout(() => poll(retryLeft - 1), 800)
+        pollTimer = setTimeout(() => poll(retryLeft - 1), 800)
         return
       }
+      clearPollTimer()
       optimizing.value = false
       ElMessage.error(status ? `轮询优化状态失败(${status})：${msg}` : `轮询优化状态失败：${msg}`)
     }
   }
-  setTimeout(() => poll(2), 1000)
+  pollTimer = setTimeout(() => poll(2), 1000)
 }
 
 async function applyRecalc() {
@@ -1633,6 +1676,7 @@ async function onModifiedWtAreaCheckToggle(enabled) {
 
 async function refreshPreview() {
   if (!props.sessionId || !selectedSolution.value || !confirmedMethod.value) return
+  const seq = ++previewSeq
   previewing.value = true
   try {
     const merged = { ...selectedSolution.value }
@@ -1644,6 +1688,7 @@ async function refreshPreview() {
       taper_thick: taperThick.value,
       solution: merged,
     })
+    if (seq !== previewSeq || !selectedSolution.value) return
     if (res.data.success) {
       const updates = res.data.solution_updates
       if (updates && selectedSolution.value) {
@@ -1665,9 +1710,10 @@ async function refreshPreview() {
       ElMessage.warning(res.data.message || '刷新表格失败')
     }
   } catch (e) {
+    if (seq !== previewSeq) return
     ElMessage.error(e.response?.data?.message || '刷新表格失败')
   } finally {
-    previewing.value = false
+    if (seq === previewSeq) previewing.value = false
   }
 }
 
@@ -1747,18 +1793,21 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearPollTimer()
+  activeOptRun += 1
   if (modifiedWtChart) modifiedWtChart.destroy()
 })
 
 watch(() => props.sessionId, (sid) => {
-  if (!sid) {
-    resetOptimizationState()
-    previewSections.value = []
-    previewSegments2.value = {}
-    modifiedWtData.value = []
-    allDataRows.value = []
-    recommendInfo.value = null
-  } else {
+  resetRoute()
+  freeSteps.value = []
+  saveForm.display_name = ''
+  saveForm.vehicle_spec = ''
+  saveForm.tube_number = ''
+  taperThick.value = false
+  recommendInfo.value = null
+  recommendedMethod.value = ''
+  if (sid) {
     loadRecommend()
   }
 })

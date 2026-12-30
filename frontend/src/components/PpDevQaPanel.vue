@@ -23,10 +23,10 @@
     <p v-if="stats.present && !stats.cache_valid" class="warn">STP 文件指纹已变化，请「重新读取 STP + QA」。</p>
     <div class="btns">
       <el-button type="primary" :loading="busyQa" :disabled="!stats.present" @click="rerunQa">
-        重新运行 QA
+        {{ busyQa ? '运行 QA 中...' : '重新运行 QA' }}
       </el-button>
       <el-button :loading="busyStp" :disabled="!stats.present" @click="rereadStp">
-        重新读取 STP + QA
+        {{ busyStp ? '读取中...' : '重新读取 STP + QA' }}
       </el-button>
     </div>
     <div v-if="fixtures.length" class="fixtures">

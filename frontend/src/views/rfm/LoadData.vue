@@ -61,7 +61,7 @@
               :loading="loadingId === d.id"
               @click.stop="doLoad(d)"
             >
-              加载
+              {{ loadingId === d.id ? '加载中...' : '加载' }}
             </el-button>
           </div>
         </div>
