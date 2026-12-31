@@ -95,10 +95,10 @@ def test_defaults_use_single_max_section_span_not_whole_tube_arch():
     assert info['press_axis'] == 'y'
     assert info['max_section_dy_mm'] == pytest.approx(10.0, abs=1e-6)
     assert info['max_section_dz_mm'] == pytest.approx(30.0, abs=1e-6)
-    assert info['fixed_major_axis_mm'] == pytest.approx(34.0, abs=1e-6)
-    assert info['default_minor_axis_mm'] == pytest.approx(34.0 / info['default_k'], rel=1e-9)
+    assert info['fixed_major_axis_mm'] == pytest.approx(33.0, abs=1e-6)
+    assert info['default_minor_axis_mm'] == pytest.approx(33.0 / info['default_k'], rel=1e-9)
     assert info['max_perimeter_adjusted_mm'] == pytest.approx(float(np.max(p)) + 2.0)
-    assert ellipse_perimeter(17.0, info['default_minor_axis_mm'] / 2.0) == pytest.approx(
+    assert ellipse_perimeter(16.5, info['default_minor_axis_mm'] / 2.0) == pytest.approx(
         float(np.max(p)) + 2.0, abs=1e-8)
 
     sections_y, rows_y = _canonical_tube(
@@ -113,7 +113,7 @@ def test_defaults_use_single_max_section_span_not_whole_tube_arch():
     assert info_y['press_axis'] == 'z'
     assert info_y['max_section_dy_mm'] == pytest.approx(40.0, abs=1e-6)
     assert info_y['max_section_dz_mm'] == pytest.approx(20.0, abs=1e-6)
-    assert info_y['fixed_major_axis_mm'] == pytest.approx(44.0, abs=1e-6)
+    assert info_y['fixed_major_axis_mm'] == pytest.approx(43.0, abs=1e-6)
 
 
 def test_equivalent_circle_and_physical_limit_return_clear_alarms():
@@ -126,7 +126,7 @@ def test_equivalent_circle_and_physical_limit_return_clear_alarms():
     info = flattening_defaults_from_sections(sections, s, p, 2.0)
     assert info['valid'] is False
     assert info['default_k'] is None and info['default_minor_axis_mm'] is None
-    assert info['fixed_major_axis_mm'] == pytest.approx(19.0)
+    assert info['fixed_major_axis_mm'] == pytest.approx(18.0)
     assert '报警' in info['warning']
     assert '小于增容后等效圆直径' in info['warning']
     assert '禁止进入下一步' in info['warning']
@@ -519,7 +519,7 @@ def test_rfm_api_flattening_defaults_precompute_and_invalid_blocking(tmp_path, m
     assert init_good['config']['flattening_ratio'] == pytest.approx(defaults['default_k'])
     assert init_good['config']['press_axis'] == defaults['press_axis'] == 'z'
     assert defaults['major_axis'] == 'y'
-    assert defaults['fixed_major_axis_mm'] == pytest.approx(100.0 / np.pi + 4.0, rel=1e-6)
+    assert defaults['fixed_major_axis_mm'] == pytest.approx(100.0 / np.pi + 3.0, rel=1e-6)
     sid_good = init_good['session_id']
 
     # 通过 design_id 路径实时预计算，默认增量 2.0 / 传入值 2.5 生效。
@@ -696,3 +696,143 @@ def test_flattening_rounding_tolerance_clamp_and_clear_overflow_error():
     proc.flattening_length = length + 5.0
     with pytest.raises(ValueError, match='超出当前有效总长'):
         proc._ordered_perimeter_from_small_end()
+
+
+def test_blackbox_enforces_major_under_4mm_and_all_stations_perimeter_under_10mm():
+    """常规长过渡扩口扁管（模拟 H0A2Z3-DT）：长轴 +3mm <= 4mm，全管每站周长增量 [2, 10]mm，短轴递减、长轴递增。"""
+    length = 631.0
+
+    def p_curve(s_val):
+        if s_val <= 527.0:
+            return 145.0 + 6.0 * (s_val / 527.0)
+        u = (s_val - 527.0) / (length - 527.0)
+        return 151.0 + (212.77 - 151.0) * (u ** 1.15)
+
+    sections, rows = _canonical_tube(
+        length=length, count=160,
+        ry_fn=lambda _s: 0.0, rz_fn=lambda _s: 0.0,
+        p_fn=p_curve,
+    )
+    for section in sections:
+        radius = p_curve(float(section['cumulative_length'])) / (2.0 * np.pi)
+        section['outer_2d'] = _outline(radius, radius)
+    sections[-1]['outer_2d'] = _outline(85.0 / 2.0, 50.0 / 2.0)
+
+    proc = FlatteningProcessor()
+    proc.set_session_data(None, rows)
+    proc.set_sections(sections)
+    proc.canonical_align = True
+    proc.total_length = length
+    proc.flattening_length = 200.0
+    proc.num_sections = 200
+    proc.perimeter_offset_mm = 2.0
+    proc.flattening_ratio = None
+
+    grid, dims = proc.canonical_section_dimensions()
+    info = proc.flattening_info
+    assert info['valid'] is True
+    assert info['major_axis_raised_for_minor'] is False
+    assert 0.0 < info['default_major_axis_mm'] - 85.0 <= 4.0
+    assert info['default_major_axis_mm'] == pytest.approx(88.0, abs=1e-4)
+    assert info['default_minor_axis_mm'] < info['start_circle_diameter_mm']
+
+    _grid, per, total, fl, _tl, _small = proc._ordered_perimeter_from_small_end()
+    x0 = total - fl
+    margins = np.array([ellipse_perimeter(a, b) - float(pm) for (a, b), pm in zip(dims, per)])
+    assert float(np.min(margins)) >= 2.0 - 1e-6
+    assert float(np.max(margins)) <= 10.0 + 1e-6
+
+    # 圆截面段严格正圆
+    mask_circ = grid <= x0 + 1e-9
+    assert np.max(np.abs(dims[mask_circ, 0] - dims[mask_circ, 1])) < 1e-8
+
+    # 压扁段短轴严格单调递减，长轴单调不减
+    mask_flat = grid >= x0 - 1e-9
+    assert np.all(np.diff(dims[mask_flat, 1]) < 0.0)
+    assert np.all(np.diff(dims[mask_flat, 0]) >= -1e-9)
+
+
+def test_flattened_centerline_bending_preserves_exact_blackbox_axes_and_perimeter_bounds():
+    """先压扁后沿中心线压弯：各站椭圆与前一道压扁 100% 同源，绝不被四线保凸器改写周长。"""
+    from core.entity import checks as entity_checks
+
+    length = 631.0
+    n_pts = 160
+    s_pts = np.linspace(0.0, length, n_pts)
+    # 沿 xOy 平面光滑单向弯曲中心线（小端原点、起始切向 +X、拱起朝 +Y）
+    theta = 0.22 * (s_pts / length) ** 1.6
+    cx = np.r_[0.0, np.cumsum(np.cos(0.5 * (theta[:-1] + theta[1:])) * np.diff(s_pts))]
+    cy = np.r_[0.0, np.cumsum(np.sin(0.5 * (theta[:-1] + theta[1:])) * np.diff(s_pts))]
+    positions = np.column_stack([cx, cy, np.zeros_like(cx)])
+
+    def p_curve(s_val):
+        if s_val <= 527.0:
+            return 145.0 + 6.0 * (s_val / 527.0)
+        u = (s_val - 527.0) / (length - 527.0)
+        return 151.0 + (212.77 - 151.0) * (u ** 1.15)
+
+    sections = []
+    rows = []
+    for sv, pos in zip(s_pts, positions):
+        pv = float(p_curve(float(sv)))
+        rad = pv / (2.0 * np.pi)
+        sections.append({
+            'position': pos.tolist(),
+            'normal': [1.0, 0.0, 0.0],
+            'basis_u': [0.0, 1.0, 0.0],
+            'basis_v': [0.0, 0.0, 1.0],
+            'outer_2d': _outline(rad, rad),
+            'cumulative_length': float(sv),
+            'perimeter': pv,
+            'wall_thickness': 2.0,
+            'measurement_status': 'measured',
+        })
+        rows.append({'中心线长度(mm)': float(sv), '外径周长(mm)': pv, '壁厚(mm)': 2.0})
+    sections[-1]['outer_2d'] = _outline(85.0 / 2.0, 50.0 / 2.0)
+
+    flat = FlatteningProcessor()
+    flat.set_session_data(positions, rows)
+    flat.set_sections(sections)
+    flat.canonical_align = True
+    flat.smooth_perimeter = False
+    flat.total_length = length
+    flat.flattening_length = 200.0
+    flat.num_sections = 200
+    flat.perimeter_offset_mm = 2.0
+    f_grid, f_dims = flat.canonical_section_dimensions()
+
+    bend = BendingProcessor()
+    bend.set_session_data(positions, rows)
+    bend.set_sections(sections)
+    bend.true_centerline = positions
+    bend.canonical_align = True
+    bend.smooth_perimeter = False
+    bend.bending_reference_mode = 'centerline'
+    bend.smooth_large_end_isocline = True
+    bend.trim_non_monotonic_bend = False
+    bend.flattening_executed = True
+    bend.flattening_length = 200.0
+    bend.num_sections = 200
+    bend.perimeter_offset_mm = 2.0
+    bend.bend_percent = 100
+    bend.generate_model()
+
+    rec = entity_checks.inspect_shape(bend.shape)
+    assert rec.faces == 3 and rec.solids == 1 and rec.free_edges == 0 and rec.valid is True
+    assert bend.belling_inheritance_info['source'] == 'flattening_qa_perimeter'
+    assert bend.isocline_fix_report['perimeter_preserved_for_flattening'] is True
+    assert bend.isocline_fix_report['max_delta_p_mm'] == pytest.approx(0.0)
+
+    # 末端长短轴与前一道压扁完全一致（误差 < 1e-3 mm），且保持 +3.00 mm <= 4 mm
+    b_dims = np.asarray(bend.generated_axes, float)
+    b_grid = np.asarray(bend.generated_stations, float)
+    assert 2.0 * b_dims[-1, 0] == pytest.approx(2.0 * f_dims[-1, 0], abs=1e-3)
+    assert 2.0 * b_dims[-1, 1] == pytest.approx(2.0 * f_dims[-1, 1], abs=1e-3)
+    assert 0.0 < 2.0 * b_dims[-1, 0] - 85.0 <= 4.0
+
+    # 全管每站椭圆周长严格在 [P_db + 2.0, P_db + 10.0] 内
+    p_db = np.array([p_curve(float(x)) for x in b_grid])
+    p_bend = np.array([ellipse_perimeter(a, b) for a, b in b_dims])
+    dp = p_bend - p_db
+    assert float(dp.min()) >= 2.0 - 1e-4
+    assert float(dp.max()) <= 10.0 + 1e-4

@@ -654,6 +654,10 @@ def _section_outline_in_canonical(section, origin, basis):
     return position_c + outer[:, :1] * basis_u_c + outer[:, 1:] * basis_v_c
 
 
+DEFAULT_MAJOR_AXIS_OFFSET_MM = 3.0
+MAX_PERIMETER_GAIN_MM = 10.0
+
+
 def flattening_defaults_from_sections(
     sections_full,
     s_qa,
@@ -723,10 +727,13 @@ def flattening_defaults_from_sections(
         perimeter_at = float(np.interp(key, s_arr, p_arr))
         dy = float(np.max(outline[:, 1]) - np.min(outline[:, 1]))
         dz = float(np.max(outline[:, 2]) - np.min(outline[:, 2]))
-        candidates.append((perimeter_at, dy, dz))
+        status = str(section.get('measurement_status') or '')
+        candidates.append((perimeter_at, dy, dz, status))
     if not candidates:
         raise ValueError(_MISSING_OUTLINE_ERROR)
-    _p_eff, max_dy, max_dz = max(candidates, key=lambda item: item[0])
+    measured_candidates = [c for c in candidates if c[3] not in ('extrapolated', 'rejected')]
+    pool = measured_candidates if measured_candidates else candidates
+    _p_eff, max_dy, max_dz, _status = max(pool, key=lambda item: item[0])
 
     max_perimeter_qa = float(np.max(p_arr))
     max_perimeter_adjusted = max_perimeter_qa + offset
@@ -734,11 +741,11 @@ def flattening_defaults_from_sections(
     if max_dy >= max_dz:
         major_axis, press_axis = 'y', 'z'
         max_section_span = max_dy
-        fixed_major_axis = max_dy + 4.0
+        fixed_major_axis = max_dy + DEFAULT_MAJOR_AXIS_OFFSET_MM
     else:
         major_axis, press_axis = 'z', 'y'
         max_section_span = max_dz
-        fixed_major_axis = max_dz + 4.0
+        fixed_major_axis = max_dz + DEFAULT_MAJOR_AXIS_OFFSET_MM
 
     detected_flare_len, rec_flare_fl = detect_flattening_flare_length(s_arr, p_arr)
 
@@ -777,6 +784,11 @@ def flattening_defaults_from_sections(
         'max_section_dy_mm': max_dy,
         'max_section_dz_mm': max_dz,
         'max_section_span_mm': max_section_span,
+        'raw_major_axis_mm': max_section_span,
+        'raw_minor_axis_mm': min(max_dy, max_dz),
+        'major_axis_gain_mm': None,
+        'major_axis_raised_for_minor': False,
+        'max_perimeter_cap_offset_mm': max(MAX_PERIMETER_GAIN_MM, offset + 2.0),
         'max_perimeter_qa_mm': max_perimeter_qa,
         'perimeter_offset_mm': offset,
         'max_perimeter_adjusted_mm': max_perimeter_adjusted,
@@ -862,6 +874,8 @@ def flattening_defaults_from_sections(
     result.update({
         'default_major_axis_mm': default_major_axis,
         'default_minor_axis_mm': default_minor_axis,
+        'major_axis_gain_mm': default_major_axis - max_section_span,
+        'major_axis_raised_for_minor': bool(default_major_axis > max_section_span + 4.0 + 0.05),
         'default_k': default_k,
         'k_min': k_min,
         'k_max': k_max,
@@ -968,6 +982,8 @@ def compute_blackbox_flattening_axes(
     chosen_k = max(1.0, float(ratio))
 
     p_min = p_qa + offset
+    cap_offset = max(MAX_PERIMETER_GAIN_MM, offset + 2.0)
+    p_cap = p_qa + cap_offset
     d_eq = p_min / np.pi
     a_end, b_end = ellipse_axes_from_ratio(float(p_min[-1]), chosen_k)
 
@@ -1049,6 +1065,23 @@ def compute_blackbox_flattening_axes(
     a_end_eff = max(float(a_end), float(np.max(a_req)))
     a_req[-1] = a_end_eff
 
+    # 逐站周长上界（确保全管每站周长增量 <= cap_offset）+ 保单调区间夹逼
+    a_ub_raw = np.array([
+        _solve_major_for_perimeter_and_minor(float(pc), float(bm))
+        for pc, bm in zip(p_cap[idx0:], bf)
+    ], dtype=float)
+    a_ub_raw[0] = d0
+    a_ub_raw[-1] = a_end_eff
+    a_ub_raw = np.minimum(a_ub_raw, a_end_eff)
+
+    l_tilde = np.maximum.accumulate(np.maximum(d0, a_req))
+    l_tilde[0] = d0
+    l_tilde[-1] = a_end_eff
+    u_tilde = np.minimum.accumulate(a_ub_raw[::-1])[::-1]
+    u_eff = np.maximum(l_tilde, u_tilde)
+    u_eff[0] = d0
+    u_eff[-1] = a_end_eff
+
     qp_ok = True
     if nf <= 2:
         af = np.array([d0, a_end_eff], dtype=float)[:nf]
@@ -1077,16 +1110,15 @@ def compute_blackbox_flattening_axes(
 
         w2 = 2000.0
         w_s0 = 5000.0 if has_left_collar else 0.0
-        a_req_int = a_req[1:-1]
+        a_req_int = l_tilde[1:-1]
         h_mat = 2.0 * w2 * (d2_mat.T @ (hm[:, None] * d2_mat)) + np.eye(m)
         g_vec = -2.0 * w2 * (d2_mat.T @ (hm * c2)) + a_req_int
         if w_s0 > 0.0:
             h_mat += 2.0 * w_s0 * np.outer(d1_mat[0], d1_mat[0])
             g_vec -= 2.0 * w_s0 * (d1_mat[0] * c1[0])
 
-        lb = np.maximum(d0, a_req_int)
-        ub = np.full(m, a_end_eff, dtype=float)
-        lb = np.minimum(lb, ub)
+        lb = l_tilde[1:-1]
+        ub = u_eff[1:-1]
         a_init = np.maximum(lb, d0 + (a_end_eff - d0) * (uf[1:-1] ** 1.8))
         a_init = np.clip(np.maximum.accumulate(a_init), lb, ub)
 
@@ -1110,10 +1142,8 @@ def compute_blackbox_flattening_axes(
         )
         qp_ok = bool(res.success)
         af = np.r_[d0, res.x, a_end_eff]
-        # 确定性安全投影兜底：保证 100% 满足周长下界与严格单调不减
-        af = np.maximum(af, a_req)
-        af = np.maximum.accumulate(af)
-        af = np.minimum(af, a_end_eff)
+        # 确定性安全投影兜底：保证 100% 满足周长上下界与严格单调不减
+        af = np.clip(np.maximum.accumulate(np.maximum(af, l_tilde)), l_tilde, u_eff)
         af[0] = d0
         af[-1] = a_end_eff
 
@@ -1130,6 +1160,7 @@ def compute_blackbox_flattening_axes(
         'end_ratio': float(a_end_eff / max(1e-9, b_end)),
         'min_perimeter_margin_mm': float(np.min(p_actual - p_qa)),
         'max_perimeter_margin_mm': float(np.max(p_actual - p_qa)),
+        'max_perimeter_cap_offset_mm': float(cap_offset),
         'qp_converged': qp_ok,
     }
     return np.column_stack([a_all / 2.0, b_all / 2.0]), meta
@@ -2499,7 +2530,8 @@ class BendingProcessor(FlatteningProcessor):
 
         if use_four_curve:
             from core.rfm.bending_centerline import regularize_bending_four_curves
-            p_scaled, p_mapped, iso_report = regularize_bending_four_curves(
+            p_flat_source = p_mapped.copy()
+            p_scaled, p_reg, iso_report = regularize_bending_four_curves(
                 grid,
                 p_ref_final,
                 p_mapped,
@@ -2509,6 +2541,22 @@ class BendingProcessor(FlatteningProcessor):
                 perimeter_offset_mm=(float(self.perimeter_offset_mm) if self.flattening_executed else 0.0),
             )
             p_scaled[:, 2] = 0.0
+            if self.flattening_executed:
+                # 先压扁时仅复用光滑基准型线，绝不让假想正圆保凸拟合改写压扁同源周长
+                p_mapped = p_flat_source
+                iso_report = dict(iso_report or {})
+                iso_report['max_delta_r_mm'] = 0.0
+                iso_report['end_delta_r_mm'] = 0.0
+                iso_report['max_delta_p_mm'] = 0.0
+                iso_report['end_delta_p_mm'] = 0.0
+                iso_report['perimeter_preserved_for_flattening'] = True
+                max_xy = float(iso_report.get('max_spine_xy_dev_mm') or 0.0)
+                iso_report['warning'] = (
+                    f'四线保凸/保凹拟合预警：主体脊线保凸拟合最大横向偏差 {max_xy:.2f} mm 超过提示阈值 2.5 mm（源管件可能存在宏观 S 弯或轻微反弯波动）。'
+                    if max_xy > 2.5 else ''
+                )
+            else:
+                p_mapped = p_reg
             self.isocline_fix_report = iso_report
         else:
             p_grid = np.column_stack([np.interp(grid, arc_p, p_ref_final[:, i]) for i in range(3)])
@@ -2582,62 +2630,76 @@ class BendingProcessor(FlatteningProcessor):
             if total_cl_len <= 1e-6:
                 raise ValueError('压弯有效中心线长度不足，无法生成模型')
 
-            # 链路一自动同源继承扩口外径母线（优先复用已保存扩口型腔会话，否则按同源算法提取）
+            # 压扁后压弯直接复用与 FlatteningProcessor 完全同源的 _effective_data() 周长序列；
+            # 纯圆管压弯保持原有扩口外径母线同源继承逻辑不动。
             exclude_ls = bool(getattr(self, 'exclude_large_end_straight', False))
-            inherited = getattr(self, 'inherited_belling_profile', None)
-            inherit_used = None
-            if (
-                isinstance(inherited, dict)
-                and inherited.get('stations_mm')
-                and inherited.get('diameters_mm')
-                and bool(inherited.get('exclude_large_end_straight', False)) == exclude_ls
-            ):
-                s_cand = np.asarray(inherited['stations_mm'], dtype=float)
-                d_cand = np.asarray(inherited['diameters_mm'], dtype=float)
-                if len(s_cand) >= 2 and len(s_cand) == len(d_cand) and np.all(np.isfinite(s_cand)) and np.all(np.isfinite(d_cand)) and np.all(d_cand > 0):
-                    s_small = s_cand - float(s_cand[0])
-                    p_small = np.pi * d_cand
-                    inherit_used = {
-                        'applied': True,
-                        'source': str(getattr(self, 'belling_inherit_source', None) or 'saved_belling_cavity'),
-                        'cavity_length_mm': round(float(s_small[-1]), 3),
-                        'large_end_straight_mm': round(float(inherited.get('large_end_straight_mm') or ls_mm), 3),
-                        'small_diameter_mm': round(float(d_cand[0]), 3),
-                        'large_diameter_mm': round(float(d_cand[-1]), 3),
-                    }
-            if inherit_used is None:
-                try:
-                    bell_prof = extract_belling_outer_profile(
-                        self.perimeter_data,
-                        sections_full=self.sections_full,
-                        end_straight_segments=getattr(self, 'end_straight_segments', None),
-                        exclude_large_end_straight=exclude_ls,
-                        smooth_perimeter=bool(getattr(self, 'smooth_perimeter', True)),
-                    )
-                    s_small = bell_prof['stations_mm']
-                    p_small = bell_prof['perimeters_mm']
-                    radii_b = bell_prof['radii_mm']
-                    inherit_used = {
-                        'applied': True,
-                        'source': 'auto_belling_outer',
-                        'cavity_length_mm': round(float(bell_prof['cavity_length_mm']), 3),
-                        'large_end_straight_mm': round(float(bell_prof['large_end_straight_mm']), 3),
-                        'small_diameter_mm': round(float(2.0 * radii_b[0]), 3),
-                        'large_diameter_mm': round(float(2.0 * radii_b[-1]), 3),
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning('扩口外径母线自动提取失败，回退当前有效周长：%s', exc)
-                    if small_end == 'end':
-                        s_small = np.sort(s[-1] - s)
-                        p_small = p[::-1]
-                    else:
-                        s_small = s.copy()
-                        p_small = p.copy()
-                    inherit_used = {
-                        'applied': False,
-                        'source': 'perimeter_fallback',
-                        'reason': str(exc),
-                    }
+            if self.flattening_executed:
+                if small_end == 'end':
+                    s_small = np.sort(float(s[-1]) - s)
+                    p_small = p[::-1]
+                else:
+                    s_small = s - float(s[0])
+                    p_small = p.copy()
+                inherit_used = {
+                    'applied': False,
+                    'source': 'flattening_qa_perimeter',
+                    'reason': '已开启先执行压扁工序，直接复用压扁同源数据库周长',
+                }
+            else:
+                inherited = getattr(self, 'inherited_belling_profile', None)
+                inherit_used = None
+                if (
+                    isinstance(inherited, dict)
+                    and inherited.get('stations_mm')
+                    and inherited.get('diameters_mm')
+                    and bool(inherited.get('exclude_large_end_straight', False)) == exclude_ls
+                ):
+                    s_cand = np.asarray(inherited['stations_mm'], dtype=float)
+                    d_cand = np.asarray(inherited['diameters_mm'], dtype=float)
+                    if len(s_cand) >= 2 and len(s_cand) == len(d_cand) and np.all(np.isfinite(s_cand)) and np.all(np.isfinite(d_cand)) and np.all(d_cand > 0):
+                        s_small = s_cand - float(s_cand[0])
+                        p_small = np.pi * d_cand
+                        inherit_used = {
+                            'applied': True,
+                            'source': str(getattr(self, 'belling_inherit_source', None) or 'saved_belling_cavity'),
+                            'cavity_length_mm': round(float(s_small[-1]), 3),
+                            'large_end_straight_mm': round(float(inherited.get('large_end_straight_mm') or ls_mm), 3),
+                            'small_diameter_mm': round(float(d_cand[0]), 3),
+                            'large_diameter_mm': round(float(d_cand[-1]), 3),
+                        }
+                if inherit_used is None:
+                    try:
+                        bell_prof = extract_belling_outer_profile(
+                            self.perimeter_data,
+                            sections_full=self.sections_full,
+                            end_straight_segments=getattr(self, 'end_straight_segments', None),
+                            exclude_large_end_straight=exclude_ls,
+                            smooth_perimeter=bool(getattr(self, 'smooth_perimeter', True)),
+                        )
+                        s_small = bell_prof['stations_mm']
+                        p_small = bell_prof['perimeters_mm']
+                        radii_b = bell_prof['radii_mm']
+                        inherit_used = {
+                            'applied': True,
+                            'source': 'auto_belling_outer',
+                            'cavity_length_mm': round(float(bell_prof['cavity_length_mm']), 3),
+                            'large_end_straight_mm': round(float(bell_prof['large_end_straight_mm']), 3),
+                            'small_diameter_mm': round(float(2.0 * radii_b[0]), 3),
+                            'large_diameter_mm': round(float(2.0 * radii_b[-1]), 3),
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning('扩口外径母线自动提取失败，回退当前有效周长：%s', exc)
+                        if small_end == 'end':
+                            s_small = np.sort(s[-1] - s)
+                            p_small = p[::-1]
+                        else:
+                            s_small = s.copy()
+                            p_small = p.copy()
+                        inherit_used = {
+                            'applied': False,
+                            'source': 'perimeter_fallback',
+                            'reason': str(exc),
+                        }
             self.belling_inheritance_info = inherit_used
             perim_eff_len = float(s_small[-1])
 
@@ -2703,7 +2765,8 @@ class BendingProcessor(FlatteningProcessor):
 
             if use_four_curve:
                 from core.rfm.bending_centerline import regularize_bending_four_curves
-                points, p_mapped, iso_report = regularize_bending_four_curves(
+                p_flat_source = p_mapped.copy()
+                points, p_reg, iso_report = regularize_bending_four_curves(
                     grid,
                     cl_final,
                     p_mapped,
@@ -2712,6 +2775,22 @@ class BendingProcessor(FlatteningProcessor):
                     bend_percent=float(self.bend_percent),
                     perimeter_offset_mm=(float(self.perimeter_offset_mm) if self.flattening_executed else 0.0),
                 )
+                if self.flattening_executed:
+                    # 先压扁时仅采用光滑无反弯的中心线脊线，保持各站周长与前一道压扁 100% 同源
+                    p_mapped = p_flat_source
+                    iso_report = dict(iso_report or {})
+                    iso_report['max_delta_r_mm'] = 0.0
+                    iso_report['end_delta_r_mm'] = 0.0
+                    iso_report['max_delta_p_mm'] = 0.0
+                    iso_report['end_delta_p_mm'] = 0.0
+                    iso_report['perimeter_preserved_for_flattening'] = True
+                    max_xy = float(iso_report.get('max_spine_xy_dev_mm') or 0.0)
+                    iso_report['warning'] = (
+                        f'四线保凸/保凹拟合预警：主体脊线保凸拟合最大横向偏差 {max_xy:.2f} mm 超过提示阈值 2.5 mm（源管件可能存在宏观 S 弯或轻微反弯波动）。'
+                        if max_xy > 2.5 else ''
+                    )
+                else:
+                    p_mapped = p_reg
                 self.isocline_fix_report = iso_report
             else:
                 s_cl_map = (grid / model_len) * total_cl_len

@@ -110,10 +110,6 @@
               </span>
             </el-form-item>
 
-            <el-form-item v-if="config.flattening_executed" label="截面数量（轴向）">
-              <el-input-number v-model="config.num_sections" :min="20" :max="500" :step="10" :precision="0" />
-            </el-form-item>
-
             <el-form-item label="先执行压扁工序">
               <el-switch v-model="config.flattening_executed" />
             </el-form-item>
@@ -141,6 +137,14 @@
                 show-icon
                 class="flatten-alert"
               />
+              <el-alert
+                v-if="flatteningDefaults?.major_axis_raised_for_minor"
+                :title="`当前管件大端强扩口或偏方形截面：为同时保证「外径周长略大于原截面」与「短轴型线从圆段平滑变小」，黑箱已将末端长轴自动放宽至 ${fmt(flatteningDefaults?.default_major_axis_mm)} mm。`"
+                type="info"
+                :closable="false"
+                show-icon
+                class="flatten-alert"
+              />
               <el-form-item label="压扁段长度 (mm)">
                 <el-input-number v-model="config.flattening_length" :min="1" :max="maxEffLen(flatteningDefaults)" :step="5" :precision="2" />
                 <span class="form-hint">
@@ -153,75 +157,18 @@
                   </template>
                 </span>
               </el-form-item>
-              <el-form-item label="外径周长增量 (mm)">
-                <div class="ratio-row">
-                  <el-slider
-                    v-model="config.perimeter_offset_mm"
-                    :min="1"
-                    :max="8"
-                    :step="0.5"
-                    style="flex: 1; min-width: 180px"
-                  />
-                  <el-input-number
-                    v-model="config.perimeter_offset_mm"
-                    :min="1"
-                    :max="8"
-                    :step="0.5"
-                    :precision="1"
-                  />
-                </div>
-                <p class="form-hint bend-hint">
-                  全管所有站位统一增加 ΔP，默认 2.0 mm（范围 1.0 ~ 8.0 mm）；仅开启先压扁时生效。
-                </p>
-              </el-form-item>
               <div class="flatten-summary">
-                <div class="summary-title">最大截面自动锁定</div>
+                <div class="summary-title">压扁黑箱自动计算参数</div>
                 <div class="summary-grid">
-                  <div><span>最大截面原始 ΔY / ΔZ</span><strong>{{ fmt(flatteningDefaults?.max_section_dy_mm) }} / {{ fmt(flatteningDefaults?.max_section_dz_mm) }} mm</strong></div>
+                  <div><span>原最大截面长轴 / 短轴</span><strong>{{ fmt(rawMajor(flatteningDefaults)) }} / {{ fmt(rawMinor(flatteningDefaults)) }} mm（ΔY {{ fmt(flatteningDefaults?.max_section_dy_mm) }} / ΔZ {{ fmt(flatteningDefaults?.max_section_dz_mm) }}）</strong></div>
                   <div><span>自动锁定长轴 / 压板方向</span><strong>{{ axisLabel(flatteningDefaults?.major_axis) }} / {{ pressLabel(flatteningDefaults?.press_axis) }}</strong></div>
-                  <div><span>默认末端长轴 A0</span><strong>{{ fmt(flatteningDefaults?.default_major_axis_mm ?? flatteningDefaults?.fixed_major_axis_mm) }} mm<template v-if="Number(flatteningDefaults?.default_major_axis_mm) > Number(flatteningDefaults?.fixed_major_axis_mm) + 0.05">（基准 {{ fmt(flatteningDefaults?.fixed_major_axis_mm) }}，已保短轴递减抬升）</template></strong></div>
-                  <div><span>增容后最大周长 P′max</span><strong>{{ fmt(flatteningDefaults?.max_perimeter_adjusted_mm) }} mm</strong></div>
-                  <div><span>等效圆直径 Deq</span><strong>{{ fmt(flatteningDefaults?.equiv_circle_diameter_mm) }} mm</strong></div>
-                  <div><span>默认短轴 B0</span><strong>{{ fmt(flatteningDefaults?.default_minor_axis_mm) }} mm</strong></div>
-                  <div><span>默认扁度 K_default</span><strong>{{ fmt(flatteningDefaults?.default_k, 3) }}</strong></div>
-                  <div><span>当前 K 对应末端长轴 A / 短轴 B</span><strong>{{ axesAt(config.flattening_ratio, flatteningDefaults) }} mm</strong></div>
+                  <div><span>压扁末端椭圆长轴 A</span><strong>{{ fmt(flatteningDefaults?.default_major_axis_mm) }} mm<template v-if="majorGain(flatteningDefaults) !== null">（较原长轴 +{{ fmt(majorGain(flatteningDefaults)) }} mm）</template></strong></div>
+                  <div><span>压扁末端椭圆短轴 B</span><strong>{{ fmt(flatteningDefaults?.default_minor_axis_mm) }} mm（交界圆径 {{ fmt(flatteningDefaults?.start_circle_diameter_mm) }} mm → 平滑变小）</strong></div>
+                  <div><span>外径周长控制</span><strong>末端 {{ fmt(flatteningDefaults?.max_perimeter_adjusted_mm) }} mm（较原截面 +{{ fmt(flatteningDefaults?.perimeter_offset_mm ?? 2.0) }} mm，全管 ≤ +10 mm）</strong></div>
+                  <div><span>自动锁定扁度 K = A / B</span><strong>{{ fmt(flatteningDefaults?.default_k, 3) }}</strong></div>
                 </div>
               </div>
-              <el-form-item label="扁度 K">
-                <div class="ratio-row">
-                  <el-slider
-                    v-model="config.flattening_ratio"
-                    :min="flatteningDefaults?.k_min ?? 1"
-                    :max="flatteningDefaults?.k_max ?? 2"
-                    :step="0.05"
-                    :disabled="generateBlocked"
-                    style="flex: 1; min-width: 180px"
-                  />
-                  <el-input-number
-                    v-model="config.flattening_ratio"
-                    :min="flatteningDefaults?.k_min ?? 1"
-                    :max="flatteningDefaults?.k_max ?? 2"
-                    :step="0.05"
-                    :precision="3"
-                    :disabled="generateBlocked"
-                  />
-                  <el-button
-                    v-if="flatteningDefaults?.valid !== false && flatteningDefaults?.default_k != null && Number(config.flattening_ratio) !== Number(flatteningDefaults.default_k)"
-                    size="small"
-                    text
-                    type="primary"
-                    @click="config.flattening_ratio = Number(flatteningDefaults.default_k)"
-                  >恢复默认 K</el-button>
-                </div>
-                <p class="form-hint bend-hint">
-                  保周长联动黑箱：调整 K 时保持末端周长 ≥ 数据库周长 + ΔP，长轴平滑递增、短轴平滑递减（无鼓包反弹）。允许范围 {{ fmt(flatteningDefaults?.k_min, 3) }} ~ {{ fmt(flatteningDefaults?.k_max, 3) }}，步长 0.05。
-                </p>
-              </el-form-item>
-              <el-form-item label="压板方向">
-                <el-tag type="info" effect="plain">{{ pressLabel(flatteningDefaults?.press_axis) }}</el-tag>
-                <p class="form-hint bend-hint">由最大截面单截面投影自动锁定，与长轴正交，不再手动修改。</p>
-              </el-form-item>
-              <p class="form-hint">参数默认继承自前一道压扁工序，原生直出 3 面连续光滑实体（2 个端面 + 1 张完整侧壁，无分型线）。</p>
+              <p class="form-hint">纯自动黑箱：参数默认继承自前一道压扁工序，自动求解长短轴与周长并原生直出 3 面连续光滑实体（2 个端面 + 1 张完整侧壁，无分型线）。</p>
             </template>
           </el-form>
         </template>
@@ -313,6 +260,30 @@ function axesAt(k, defaults) {
   const bFull = (2 * p) / ellipsePerimeterUnit(ratio)
   const aFull = bFull * ratio
   return `${aFull.toFixed(2)} / ${bFull.toFixed(2)}`
+}
+
+function rawMajor(defaults) {
+  const v = Number(defaults?.raw_major_axis_mm)
+  if (Number.isFinite(v)) return v
+  const dy = Number(defaults?.max_section_dy_mm)
+  const dz = Number(defaults?.max_section_dz_mm)
+  return Number.isFinite(dy) && Number.isFinite(dz) ? Math.max(dy, dz) : null
+}
+
+function rawMinor(defaults) {
+  const v = Number(defaults?.raw_minor_axis_mm)
+  if (Number.isFinite(v)) return v
+  const dy = Number(defaults?.max_section_dy_mm)
+  const dz = Number(defaults?.max_section_dz_mm)
+  return Number.isFinite(dy) && Number.isFinite(dz) ? Math.min(dy, dz) : null
+}
+
+function majorGain(defaults) {
+  const g = Number(defaults?.major_axis_gain_mm)
+  if (Number.isFinite(g)) return g
+  const a = Number(defaults?.default_major_axis_mm)
+  const r = rawMajor(defaults)
+  return Number.isFinite(a) && r !== null ? a - r : null
 }
 
 function floor2(value) {

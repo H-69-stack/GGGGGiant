@@ -143,6 +143,8 @@ entity_batch_out/
 part_viewer_out/
 part_viewer_out_v2/
 gnt管件/芯轴合并/
+flattening_viewer_out/
+bending_flatten_viewer_out/
 
 # ODA File Converter 打包缓存目录（80MB 二进制，不入库）
 tools/oda/

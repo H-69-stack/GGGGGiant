@@ -689,7 +689,11 @@ watch(
       if (config.exclude_large_end_straight === undefined || config.exclude_large_end_straight === null) {
         config.exclude_large_end_straight = false
       }
-      if (config.perimeter_offset_mm === undefined || config.perimeter_offset_mm === null) config.perimeter_offset_mm = 2.0
+      // 纯自动黑箱托管参数：强制固定周长基准增量 2.0 mm，压扁固定 200 站位
+      config.perimeter_offset_mm = 2.0
+      if (props.operation === 'flattening') {
+        config.num_sections = 200
+      }
       if (config.flattening_allowance === undefined || config.flattening_allowance === null) config.flattening_allowance = 0
     }
   },
@@ -971,14 +975,8 @@ async function refreshFlatteningDefaults() {
       flatteningDefaultsSyncedForDesignId.value = designId
     }
     if (data.valid && Number.isFinite(Number(data.default_k))) {
-      const kMin = Number(data.k_min)
-      const kMax = Number(data.k_max)
-      const followsDefault = !Number.isFinite(oldDefaultK)
-        || !Number.isFinite(currentK)
-        || Math.abs(currentK - oldDefaultK) <= 1e-6
-        || currentK < kMin - 1e-4
-        || currentK > kMax + 1e-4
-      if (followsDefault) config.flattening_ratio = Number(data.default_k)
+      config.flattening_ratio = Number(data.default_k)
+      config.perimeter_offset_mm = 2.0
     }
     if (data.press_axis && data.press_axis !== config.press_axis) {
       config.press_axis = data.press_axis

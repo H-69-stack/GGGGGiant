@@ -605,11 +605,11 @@ def test_canonical_flattening_auto_long_axis_native_4face_and_xoy_mirrored_parti
     assert rec.parting_edges == 0
     assert rec.valid is True
 
-    # 圆形最大截面 ΔY=ΔZ=50 -> 自动锁定长轴 Y，压板方向 Z，基准长轴 A0=54。
+    # 圆形最大截面 ΔY=ΔZ=50 -> 自动锁定长轴 Y，压板方向 Z，基准长轴 A0=53。
     info = proc.flattening_info
     assert info['valid'] is True
     assert proc.major_axis == 'y' and proc.press_axis == 'z'
-    assert info['fixed_major_axis_mm'] == pytest.approx(54.0, abs=1e-6)
+    assert info['fixed_major_axis_mm'] == pytest.approx(53.0, abs=1e-6)
     k_default = proc.resolved_flattening_ratio
     assert k_default == pytest.approx(info['default_k'])
 
@@ -621,7 +621,7 @@ def test_canonical_flattening_auto_long_axis_native_4face_and_xoy_mirrored_parti
     major_half, minor_half = proc.generated_axes[-1]
     assert ellipse_perimeter(major_half, minor_half) == pytest.approx(50.0 * np.pi + 2.0, rel=1e-6)
     assert major_half / minor_half == pytest.approx(k_default, rel=1e-6)
-    assert 2.0 * major_half >= 54.0 - 1e-6
+    assert 2.0 * major_half >= 53.0 - 1e-6
 
     # 3 面连续实体无分型边（STEP 往返保持 3 面闭合有效）
     step_file = tmp_path / 'flat_auto.step'
@@ -684,8 +684,10 @@ def test_canonical_bending_with_flattening_k_and_bend_percent_0_to_120_xoy_mirro
             assert volume(bend.shape) == pytest.approx(volume(flat.shape), rel=1e-3)
             assert bend.generated_centerline[-1] == pytest.approx([200.0, 0.0, 0.0], abs=1e-2)
         if pct == 100:
-            t0 = bend.generated_centerline[1] - bend.generated_centerline[0]
-            np.testing.assert_allclose(t0 / np.linalg.norm(t0), [1.0, 0.0, 0.0], atol=1e-6)
+            cl_pts = bend.generated_centerline
+            # 离散圆弧首段弦方向偏离起点微分切向约 Δθ/2，用二阶前向差分核验微分切向
+            t0 = -3.0 * cl_pts[0] + 4.0 * cl_pts[1] - cl_pts[2]
+            np.testing.assert_allclose(t0 / np.linalg.norm(t0), [1.0, 0.0, 0.0], atol=5e-4)
             assert bend.generated_centerline[-1, 1] > 0.0
 
     assert peak_y[0] < 1e-9
@@ -734,7 +736,7 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     assert defaults['valid'] is True
     assert defaults['major_axis'] == 'y'
     assert defaults['press_axis'] == 'z'
-    assert defaults['fixed_major_axis_mm'] == pytest.approx(54.0, abs=1e-6)
+    assert defaults['fixed_major_axis_mm'] == pytest.approx(53.0, abs=1e-6)
     assert init_json['config']['flattening_ratio'] == pytest.approx(defaults['default_k'])
     assert init_json['config']['press_axis'] == 'z'
     assert init_json['config']['perimeter_offset_mm'] == pytest.approx(2.0)
@@ -775,6 +777,6 @@ def test_rfm_api_flattening_k_and_native_4face_output(tmp_path, monkeypatch):
     assert summary['flattening_ratio'] == pytest.approx(chosen_k)
     assert summary['press_axis'] == 'z'
     assert summary['major_axis'] == 'y'
-    assert summary['fixed_major_axis_mm'] == pytest.approx(54.0)
+    assert summary['fixed_major_axis_mm'] == pytest.approx(53.0)
     assert summary['default_k'] == pytest.approx(fl_pre['default_k'])
     assert summary['perimeter_offset_mm'] == pytest.approx(2.0)
