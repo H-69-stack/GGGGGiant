@@ -538,6 +538,17 @@ def _analyze_tube_impl(
                     skip_start_end_treatment=True,
                     compute_backend=resolved_backend,
                 )
+            elif isinstance(body_result, dict) and not body_result.get("error"):
+                try:
+                    from .hole_bridge import recover_cloud_gpu_gaps
+                    body_result = recover_cloud_gpu_gaps(
+                        body_result,
+                        body_path,
+                        shape=(aligned_shape if body_path == work_path else None),
+                        sparse_step_mm=sparse_step_mm,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("云端 GPU（直管切分后主体）缺口本地 OCP 补切异常（保留原结果）：%s", exc)
             if isinstance(body_result, dict) and isinstance(body_result.get("analysis_quality"), dict):
                 body_result["analysis_quality"].setdefault("backend", "local_ocp")
             body_result = _attach_fallback_note(body_result, fallback_reason)
@@ -567,6 +578,17 @@ def _analyze_tube_impl(
             on_gpu_dispatch=on_cloud_gpu_dispatch,
         )
         if gpu_result is not None:
+            if isinstance(gpu_result, dict) and not gpu_result.get("error"):
+                try:
+                    from .hole_bridge import recover_cloud_gpu_gaps
+                    gpu_result = recover_cloud_gpu_gaps(
+                        gpu_result,
+                        work_path,
+                        shape=aligned_shape,
+                        sparse_step_mm=sparse_step_mm,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("云端 GPU 缺口本地 OCP 补切异常（保留原结果）：%s", exc)
             gpu_result = _attach_end_straight_meta(gpu_result, detect_info)
             if isinstance(gpu_result, dict) and "algorithm" in gpu_result:
                 gpu_result["algorithm"] = "C"

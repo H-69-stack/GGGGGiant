@@ -73,6 +73,7 @@ def compute_canonical_transform(
     window_mm: float = 5.0,
     size_delta_mm: float = 0.5,
     small_end_normal: Optional[np.ndarray] = None,
+    surface_points: Optional[np.ndarray] = None,
 ) -> dict:
     """求取「小径端原点、小径端内法向 +X、弯管在 xOy 拱向 +Y」刚体变换。
 
@@ -120,35 +121,57 @@ def compute_canonical_transform(
             raise ValueError("小径端前 5 mm 中心线退化，无法确定 +X 方向")
         ex = tangent / np.linalg.norm(tangent)
 
-    # 在垂直于小径端内法向的方向中找弯曲主平面，使弯管位于 xOy 且拱起朝 +Y
-    proj = (rel @ ex)[:, None] * ex[None, :]
-    lateral = rel - proj
-    lat_norms = np.linalg.norm(lateral, axis=1)
-    max_lat = float(np.max(lat_norms)) if len(lat_norms) else 0.0
-    is_bent = bool(max_lat > max(1e-5 * chord_len, 1e-6))
+    # 在垂直于首尾弦线的方向计算真实弯曲矢高（避免小端 5 mm 切向采样噪声在长管远端被线性放大成伪偏距）。
+    # 提高有效弯管阈值（≥ max(0.001*chord_len, 0.5 mm)），避免直异形管因 0.02 mm 粗截面噪声乱转滚转角。
+    chord_dir = chord / chord_len
+    chord_lat = rel - (rel @ chord_dir)[:, None] * chord_dir[None, :]
+    chord_lat_norms = np.linalg.norm(chord_lat, axis=1)
+    max_lat = float(np.max(chord_lat_norms)) if len(chord_lat_norms) else 0.0
+    is_bent = bool(max_lat > max(1e-3 * chord_len, 0.5))
 
     ey = None
     if is_bent:
-        _, _, vt = np.linalg.svd(lateral, full_matrices=False)
+        _, _, vt = np.linalg.svd(chord_lat, full_matrices=False)
         cand = vt[0] - float(np.dot(vt[0], ex)) * ex
         cand_norm = float(np.linalg.norm(cand))
         if cand_norm > 1e-9:
             ey = cand / cand_norm
+    elif surface_points is not None:
+        # 直管/微弯异形管：按垂直于 +X 的截面轮廓主轴（长轴）对齐到 Y 轴，确保关于 xOy 对称
+        sp = np.asarray(surface_points, dtype=float)
+        if sp.ndim == 2 and sp.shape[1] == 3 and len(sp) >= 6:
+            sp_rel = sp - p_small
+            sp_lat = sp_rel - (sp_rel @ ex)[:, None] * ex[None, :]
+            sp_lat = sp_lat - sp_lat.mean(axis=0)
+            _, svals, vt = np.linalg.svd(sp_lat, full_matrices=False)
+            if len(svals) >= 2 and svals[1] > 1e-6 and svals[0] > 1.02 * svals[1]:
+                cand = vt[0] - float(np.dot(vt[0], ex)) * ex
+                cand_norm = float(np.linalg.norm(cand))
+                if cand_norm > 1e-9:
+                    ey = cand / cand_norm
+                    # 保证方向确定性：选世界 Y 分量（或 Z 分量）为正的一侧
+                    ref_axis = np.array([0.0, 1.0, 0.0]) if abs(float(ey[1])) >= abs(float(ey[2])) else np.array([0.0, 0.0, 1.0])
+                    if float(np.dot(ey, ref_axis)) < 0.0:
+                        ey = -ey
 
     if ey is None:
         ref = np.array([0.0, 1.0, 0.0]) if abs(float(ex[1])) <= 0.9 else np.array([0.0, 0.0, 1.0])
         ey = ref - float(np.dot(ref, ex)) * ex
         ey /= np.linalg.norm(ey)
     else:
-        signed = lateral @ ey
-        mean_signed = float(np.mean(signed))
-        if abs(mean_signed) > 1e-6 * max_lat:
-            if mean_signed < 0.0:
-                ey = -ey
-        else:
-            peak = float(signed[int(np.argmax(np.abs(signed)))])
-            if peak < 0.0:
-                ey = -ey
+        if is_bent:
+            # 判定 +Y 拱起正负号仍以相对小端切向 ex 的横向偏移为准（单调弯管/J形弯管大端必落在 +Y 侧）
+            ex_lat = rel - (rel @ ex)[:, None] * ex[None, :]
+            signed = ex_lat @ ey
+            mean_signed = float(np.mean(signed))
+            ref_scale = max(float(np.max(np.abs(signed))), 1e-12)
+            if abs(mean_signed) > 1e-6 * ref_scale:
+                if mean_signed < 0.0:
+                    ey = -ey
+            else:
+                peak = float(signed[int(np.argmax(np.abs(signed)))])
+                if peak < 0.0:
+                    ey = -ey
 
     ez = np.cross(ex, ey)
     ez /= np.linalg.norm(ez)
@@ -194,7 +217,7 @@ def apply_rigid_transform_points(
 
 
 def transform_ocp_shape(shape, R: np.ndarray, t: Optional[np.ndarray] = None):
-    """对 OCP TopoDS_Shape 施加严格刚体变换（拷贝几何，不修改原 shape）。"""
+    """对 OCP TopoDS_Shape 施加严格刚体变换（不修改原 shape 的 Location）。"""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.gp import gp_Trsf
 
@@ -206,7 +229,10 @@ def transform_ocp_shape(shape, R: np.ndarray, t: Optional[np.ndarray] = None):
         float(R_orth[1, 0]), float(R_orth[1, 1]), float(R_orth[1, 2]), float(tv[1]),
         float(R_orth[2, 0]), float(R_orth[2, 1]), float(R_orth[2, 2]), float(tv[2]),
     )
-    builder = BRepBuilderAPI_Transform(shape, trsf, True)
+    # 矩阵已通过 _orthonormalize_rotation 保证严格正交且 det=+1（纯刚体变换，无缩放/镜像）。
+    # copy=False 通过 TopLoc_Location 施加无损刚体变换而不重算底层 BSplineSurface/SurfaceOfExtrusion 几何，
+    # 避免 Siemens NX 等导出的周期闭合曲面在 copy=True 深拷贝变换时出现参数域/PCurve 畸变；原 shape 不被修改。
+    builder = BRepBuilderAPI_Transform(shape, trsf, False)
     builder.Build()
     if not builder.IsDone():
         raise ValueError("STEP 实体刚体变换失败")
@@ -425,7 +451,7 @@ def canonicalize_step_file(
     progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> dict:
     """对 STEP 文件执行粗截面快速预定位 + 刚体变换并写出独立规范化副本。"""
-    from .brep_sections import read_shape
+    from .brep_sections import read_shape, shape_points
 
     src = os.path.abspath(step_path)
     _progress(progress_callback, 1, "坐标系预处理：粗截面快速定位...")
@@ -437,7 +463,14 @@ def canonicalize_step_file(
     small_normal = None
     if end_planes is not None and len(end_planes) == 2:
         small_normal = end_planes[-1 if small_side == "end" else 0]["normal"]
-    tf = compute_canonical_transform(centers, perims, small_end_normal=small_normal)
+    surf_pts = None
+    try:
+        surf_pts = shape_points(shape)
+    except Exception:  # noqa: BLE001
+        surf_pts = None
+    tf = compute_canonical_transform(
+        centers, perims, small_end_normal=small_normal, surface_points=surf_pts
+    )
 
     created_temp = False
     if output_path:
@@ -459,6 +492,9 @@ def canonicalize_step_file(
         _progress(progress_callback, 2, "坐标系预处理：刚体变换实体至规范坐标系...")
         aligned_shape = transform_ocp_shape(shape, tf["R"], tf["t"])
         write_step_shape(aligned_shape, dst)
+        # 往返落盘后重新读回，可将 TopLoc_Location 归零并规范化周期闭合面参数域，
+        # 确保内存 _aligned_shape 与 canonical_*.stp、多进程 worker 及 GPU 插件读取到的实体一致。
+        aligned_shape = read_shape(dst)
         bbox = shape_bounding_box(aligned_shape)
 
     canon_centers = apply_rigid_transform_points(centers, tf["R"], tf["t"])

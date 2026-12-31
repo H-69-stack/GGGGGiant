@@ -178,7 +178,11 @@
             <el-tag v-if="statusCounts.failed" size="small" type="danger">失败 {{ statusCounts.failed }}</el-tag>
           </div>
           <div class="card-head-actions">
-            <el-button size="small" :loading="refreshing" @click="fetchTasks">{{ refreshing ? '刷新中...' : '刷新' }}</el-button>
+            <label class="auto-refresh-toggle" title="有排队或测量中任务时每 2.5 秒后台静默更新进度">
+              <span class="auto-refresh-label">自动刷新</span>
+              <el-switch v-model="autoRefresh" size="small" />
+            </label>
+            <el-button size="small" :loading="refreshing" @click="fetchTasks({ manual: true })">{{ refreshing ? '刷新中...' : '刷新' }}</el-button>
             <el-button
               size="small"
               type="warning"
@@ -304,7 +308,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import GpuPluginBar from '@/components/GpuPluginBar.vue'
@@ -316,9 +320,12 @@ const pendingFiles = ref([])
 const bulkProfileRef = ref('shorter')
 const submitting = ref(false)
 const refreshing = ref(false)
+const autoRefresh = ref(true)
 const tasks = ref([])
 const parallelCount = ref(1)
 let pollTimer = null
+let inFlight = false
+let unmounted = false
 
 const totalPlannedTasks = computed(() =>
   pendingFiles.value.reduce((acc, item) => acc + (item.algorithms?.length || 0), 0),
@@ -439,8 +446,7 @@ async function submitBatch() {
     }
     ElMessage.success(`已提交 ${res.data.tasks?.length || 0} 个排队测量任务`)
     pendingFiles.value = []
-    await fetchTasks()
-    ensurePolling()
+    await fetchTasks({ manual: false })
   } catch (e) {
     ElMessage.error(e.response?.data?.message || e.message || '提交失败')
   } finally {
@@ -448,44 +454,57 @@ async function submitBatch() {
   }
 }
 
-async function fetchTasks() {
-  refreshing.value = true
+function hasActiveTasks() {
+  return tasks.value.some((t) => t.status === 'queued' || t.status === 'running')
+}
+
+async function fetchTasks({ manual = false } = {}) {
+  if (!manual && inFlight) return
+  stopPolling()
+  inFlight = true
+  if (manual) refreshing.value = true
   try {
     const res = await ppApi.batchMeasureTasks()
     if (res.data?.success) {
       tasks.value = res.data.tasks || []
       if (res.data.parallel) parallelCount.value = res.data.parallel
-      const active = tasks.value.some((t) => t.status === 'queued' || t.status === 'running')
-      if (!active) stopPolling()
-      else ensurePolling()
     }
   } catch {
     // quiet on background poll
   } finally {
-    refreshing.value = false
+    inFlight = false
+    if (manual) refreshing.value = false
+    if (!unmounted && autoRefresh.value && hasActiveTasks()) {
+      scheduleNextPoll()
+    }
   }
 }
 
-function ensurePolling() {
-  if (pollTimer) return
-  pollTimer = setInterval(() => {
-    fetchTasks()
-  }, 1500)
+function scheduleNextPoll() {
+  stopPolling()
+  pollTimer = setTimeout(() => {
+    fetchTasks({ manual: false })
+  }, 2500)
 }
 
 function stopPolling() {
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
 }
+
+watch(autoRefresh, (enabled) => {
+  if (enabled) fetchTasks({ manual: false })
+  else stopPolling()
+})
 
 async function cancelOne(taskId) {
   try {
     const res = await ppApi.batchMeasureCancel(taskId)
     if (res.data?.success) {
       ElMessage.success('已取消该排队任务')
-      await fetchTasks()
+      await fetchTasks({ manual: false })
     }
   } catch {
     ElMessage.error('取消失败')
@@ -497,7 +516,7 @@ async function cancelAllQueued() {
     const res = await ppApi.batchMeasureCancel('')
     if (res.data?.success) {
       ElMessage.success(`已取消 ${res.data.cancelled || 0} 个排队任务`)
-      await fetchTasks()
+      await fetchTasks({ manual: false })
     }
   } catch {
     ElMessage.error('取消排队失败')
@@ -509,7 +528,7 @@ async function clearFinishedTasks() {
     const res = await ppApi.batchMeasureClear()
     if (res.data?.success) {
       ElMessage.success(`已清空 ${res.data.removed || 0} 条已结束记录`)
-      await fetchTasks()
+      await fetchTasks({ manual: false })
     }
   } catch {
     ElMessage.error('清空记录失败')
@@ -549,10 +568,11 @@ function statusText(st) {
 }
 
 onMounted(() => {
-  fetchTasks()
+  fetchTasks({ manual: false })
 })
 
 onUnmounted(() => {
+  unmounted = true
   stopPolling()
 })
 </script>
@@ -590,6 +610,17 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.auto-refresh-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  cursor: pointer;
+}
+.auto-refresh-label {
+  font-size: 12px;
+  color: #606266;
 }
 .queue-title-wrap {
   display: flex;

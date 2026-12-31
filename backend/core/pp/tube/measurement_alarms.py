@@ -34,7 +34,8 @@ CODE_B_END_FACE_TILT = "B_END_FACE_TILT_OVER_LIMIT"
 
 _SIDE_LABEL = {"small": "小径端", "large": "大径端"}
 _EXCLUDED_STATUSES = {"extrapolated", "interpolated", "missing", "rejected", "failed", "empty"}
-_EXCLUDED_SOURCES = {"interpolated", "straight_fill", "extrapolated"}
+_EXCLUDED_SOURCES = {"interpolated", "straight_fill", "extrapolated", "hole_interpolated"}
+HOLE_GAP_MAX_MM = 30.0
 
 
 def _r(value: Any, digits: int = 6) -> float:
@@ -88,10 +89,28 @@ def detect_wall_thickness_jumps(
         measured.append((s, index, wall, status, source))
     measured.sort(key=lambda item: (item[0], item[1]))
 
+    # 收集被 hole_interpolated 桥接覆盖的轴向区间：用户已确认 ≤ 30 mm 销孔/腰型孔自动平滑补齐，
+    # 跳过插值点后不得直接拿孔两侧实测站做单站跳变对比而误报壁厚突变。
+    hole_s_values: list[float] = []
+    for row in sections:
+        if isinstance(row, dict) and (
+            row.get("hole_interpolated")
+            or str(row.get("station_source") or "").strip().lower() == "hole_interpolated"
+        ):
+            try:
+                sv = float(row.get("cumulative_length"))
+                if math.isfinite(sv):
+                    hole_s_values.append(sv)
+            except (TypeError, ValueError):
+                pass
+
     alarms: list[dict] = []
     for left, right in zip(measured, measured[1:]):
         s0, i0, t0, st0, src0 = left
         s1, i1, t1, st1, src1 = right
+        gap_mm = s1 - s0
+        if gap_mm <= HOLE_GAP_MAX_MM + 1e-6 and any(s0 - 1e-6 < hs < s1 + 1e-6 for hs in hole_s_values):
+            continue
         delta = t1 - t0
         if abs(delta) + 1e-12 < float(threshold_mm):
             continue
@@ -217,6 +236,7 @@ def inspect_b_end_faces(shape, axis=(1.0, 0.0, 0.0)) -> dict:
             planar_faces.append({
                 "face_index": face_index,
                 "axial_mm": axial,
+                "centroid": centroid,
                 "wires": int(wires),
                 "area_mm2": float(prop.Mass()),
                 "normal": normal.tolist(),
@@ -225,9 +245,36 @@ def inspect_b_end_faces(shape, axis=(1.0, 0.0, 0.0)) -> dict:
             })
         ex.Next()
 
-    candidates = [
-        f for f in planar_faces if f["wires"] >= 2 and f["axial_normal"]
+    # 兼容对称拼合生成的左右共面半环端面（两个 wires==1 共面合并后等效为双环平面端面）
+    from .end_treatment import _group_coplanar_end_patches
+    patch_dicts_for_merge = [
+        {
+            "point": f["centroid"].tolist(),
+            "normal": f["normal"],
+            "area_mm2": f["area_mm2"],
+            "wires": f["wires"],
+            "axial_mm": f["axial_mm"],
+        }
+        for f in planar_faces
+        if f["axial_normal"] and (f["wires"] >= 2 or f["area_mm2"] > 0.5)
     ]
+    merged_end_groups = _group_coplanar_end_patches(patch_dicts_for_merge)
+    candidates = []
+    for g in merged_end_groups:
+        gn = np.asarray(g["normal"], dtype=float)
+        axial_dot = abs(float(gn @ axis_arr))
+        angle_deg = math.degrees(math.acos(min(1.0, max(0.0, axial_dot))))
+        gc = np.asarray(g["point"], dtype=float)
+        candidates.append({
+            "axial_mm": float(gc @ axis_arr),
+            "wires": int(g["wires"]),
+            "area_mm2": float(g["area_mm2"]),
+            "normal": gn.tolist(),
+            "angle_to_axis_deg": float(angle_deg),
+            "axial_normal": True,
+            "merged_patch_count": int(g.get("merged_patch_count", 1)),
+            "split_ring_merged": bool(g.get("split_ring_merged", False)),
+        })
     # B uses the lowest and highest axial candidate as its two annular ends
     # (same ordering as end_treatment.planar_end_faces).
     candidates.sort(key=lambda f: f["axial_mm"])

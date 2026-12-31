@@ -176,7 +176,9 @@ def _section_shape_once(shape, origin, normal, *, details=True, deflection=0.003
     if not edges.Length():
         return {"valid": False, "reason": "empty_section"}
     wires = TopTools_HSequenceOfShape()
-    ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(edges, 1e-5, False, wires)
+    # 连线容差不得小于布尔模糊容差 fuzzy，避免模糊求交救出的微缝边仍被判为 open_contour
+    connect_tol = max(1e-5, float(fuzzy) * 2.0) if fuzzy else 1e-5
+    ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(edges, connect_tol, False, wires)
     rings = []
     for i in range(1, wires.Length() + 1):
         wire = TopoDS.Wire_s(wires.Value(i))

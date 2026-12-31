@@ -33,8 +33,64 @@ def end_options(value=None):
     return result
 
 
+def _group_coplanar_end_patches(patches: list[dict], *, angle_tol_deg: float = 1.0, dist_tol_mm: float = 0.05) -> list[dict]:
+    """合并同一轴向位置、法向一致且共面的平面面片（兼容对称拼合生成的左右半环双面片）。"""
+    cos_tol = float(np.cos(np.radians(angle_tol_deg)))
+    groups: list[list[dict]] = []
+    for p in patches:
+        pn = np.asarray(p["normal"], dtype=float)
+        pn = pn / max(float(np.linalg.norm(pn)), 1e-15)
+        pc = np.asarray(p["point"], dtype=float)
+        matched = None
+        for g in groups:
+            gn = np.asarray(g[0]["normal"], dtype=float)
+            gn = gn / max(float(np.linalg.norm(gn)), 1e-15)
+            gc = np.asarray(g[0]["point"], dtype=float)
+            if abs(float(np.dot(pn, gn))) >= cos_tol and abs(float(np.dot(pc - gc, gn))) <= dist_tol_mm:
+                matched = g
+                break
+        if matched is None:
+            groups.append([p])
+        else:
+            matched.append(p)
+
+    merged: list[dict] = []
+    for g in groups:
+        total_area = sum(max(float(item.get("area_mm2", 0.0)), 0.0) for item in g)
+        if total_area <= 0.0:
+            total_area = float(len(g))
+        # 单张双环面（wires >= 2）可直接认定；多张单环面（wires == 1）共面合并后也视为有效环形端面
+        has_double = any(int(item.get("wires", 0)) >= 2 for item in g)
+        is_split_ring = (not has_double) and len(g) >= 2
+        if not (has_double or is_split_ring):
+            continue
+        weights = [max(float(item.get("area_mm2", 0.0)), 1e-9) for item in g]
+        wsum = sum(weights)
+        centroid = sum(np.asarray(item["point"], dtype=float) * w for item, w in zip(g, weights)) / wsum
+        ref_n = np.asarray(g[0]["normal"], dtype=float)
+        ref_n = ref_n / max(float(np.linalg.norm(ref_n)), 1e-15)
+        n_sum = np.zeros(3, dtype=float)
+        for item, w in zip(g, weights):
+            ni = np.asarray(item["normal"], dtype=float)
+            ni = ni / max(float(np.linalg.norm(ni)), 1e-15)
+            if float(np.dot(ni, ref_n)) < 0.0:
+                ni = -ni
+            n_sum += ni * w
+        n_avg = n_sum / max(float(np.linalg.norm(n_sum)), 1e-15)
+        merged.append({
+            "point": centroid.tolist(),
+            "normal": n_avg.tolist(),
+            "area_mm2": float(total_area),
+            "wires": int(max(item.get("wires", 0) for item in g)) if has_double else int(len(g)),
+            "merged_patch_count": int(len(g)),
+            "split_ring_merged": bool(is_split_ring),
+            "source": "cad_planar_end_face" if has_double else "cad_split_planar_end_face",
+        })
+    return merged
+
+
 def planar_end_faces(shape, axis):
-    """Prefer annular CAD end faces; curved/non-planar ends use support planes."""
+    """Prefer annular CAD end faces (single double-wire or merged coplanar split halves)."""
     from OCP.TopAbs import TopAbs_FACE, TopAbs_WIRE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
@@ -43,25 +99,33 @@ def planar_end_faces(shape, axis):
     from OCP.BRepGProp import BRepGProp
     from OCP.GProp import GProp_GProps
     axis = np.asarray(axis, float)
-    candidates = []
+    patches = []
     ex = TopExp_Explorer(shape, TopAbs_FACE)
     while ex.More():
         face = TopoDS.Face_s(ex.Current())
         surface = BRepAdaptor_Surface(face)
         if surface.GetType() == GeomAbs_Plane:
             plane = surface.Plane()
-            normal = np.array(plane.Axis().Direction().Coord())
+            normal = np.array(plane.Axis().Direction().Coord(), dtype=float)
             wires, count = TopExp_Explorer(face, TopAbs_WIRE), 0
             while wires.More():
                 count += 1
                 wires.Next()
-            if count >= 2 and abs(normal @ axis) > .35:
+            if count >= 1 and abs(float(normal @ axis)) > .35:
                 prop = GProp_GProps()
                 BRepGProp.SurfaceProperties_s(face, prop)
-                point = np.array(prop.CentreOfMass().Coord())
-                candidates.append({'point': point.tolist(), 'normal': normal.tolist(),
-                                   'source': 'cad_planar_end_face'})
+                point = np.array(prop.CentreOfMass().Coord(), dtype=float)
+                area = float(prop.Mass())
+                if count >= 2 or area > 0.5:
+                    patches.append({
+                        'point': point.tolist(),
+                        'normal': normal.tolist(),
+                        'area_mm2': area,
+                        'wires': int(count),
+                        'source': 'cad_planar_end_face',
+                    })
         ex.Next()
+    candidates = _group_coplanar_end_patches(patches)
     if len(candidates) < 2:
         return None
     candidates.sort(key=lambda p: np.dot(p['point'], axis))

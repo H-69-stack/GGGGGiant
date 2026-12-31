@@ -1011,7 +1011,24 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="C", sparse_step_mm=25., pro
     _progress(progress_callback, 98, "校核局部中心线法向与实际截面...")
     original_rejected = rejected
     sections, rejected, recovered = recover_missing_sections(shape, sections, step_mm=step_mm)
+    from .hole_bridge import HOLE_GAP_MAX_MM, bridge_small_hole_gaps
+    sections, hole_bridged_gaps = bridge_small_hole_gaps(
+        sections, step_mm=step_mm, max_gap_mm=HOLE_GAP_MAX_MM
+    )
+    if hole_bridged_gaps:
+        rejected = [
+            r for r in rejected
+            if not any(
+                g["from_s_mm"] - 1e-6 <= float(r.get("requested_length_mm", -1e9)) <= g["to_s_mm"] + 1e-6
+                for g in hole_bridged_gaps
+            )
+        ]
     for failure in original_rejected:
+        if hole_bridged_gaps and any(
+            g["from_s_mm"] - 1e-6 <= float(failure.get("requested_length_mm", -1e9)) <= g["to_s_mm"] + 1e-6
+            for g in hole_bridged_gaps
+        ):
+            continue
         if min(np.linalg.norm(np.array(s['position'])-failure['position']) for s in sections) > .55:
             if not any(np.linalg.norm(np.array(r['position'])-failure['position']) < .55 for r in rejected):
                 rejected.append(failure)
@@ -1128,6 +1145,14 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="C", sparse_step_mm=25., pro
         warnings.insert(0, f"实测站位按 {step_mm:g} mm 布点、过渡段补 1 mm：{grid_info['interpolated']} 个 1 mm 站位由 PCHIP 插值（周长/壁厚），其截面轮廓沿用最近实测站，不能当作独立读数点。")
     if grid_step > 1. + 1e-9:
         warnings.insert(0, f"归档站位按 {grid_step:g} mm 抽稀（{len(sections)} 行，GTAPP_STATION_GRID）：表格与入库 payload 只保留这一层；形线质检、壁厚分段、工艺优化仍按 1 mm 网格计算，读数不受影响。")
+    if hole_bridged_gaps:
+        desc = "、".join(
+            f"s={g['from_s_mm']:.1f}→{g['to_s_mm']:.1f} mm ({g['gap_mm']:.1f} mm)"
+            for g in hole_bridged_gaps
+        )
+        warnings.append(
+            f"【销孔/孔洞补齐】已对 ≤ {HOLE_GAP_MAX_MM:g} mm 的内部缺口平滑插值补齐：{desc}（已单独标记）。"
+        )
     if rejected:
         warnings.append(f"有效范围内 {len(rejected)} 个截面测量失败；保留缺测记录，不填造数值。")
     if residual > .2:
@@ -1168,6 +1193,7 @@ def _analyze_brep_tube_impl(file_path, *, algorithm="C", sparse_step_mm=25., pro
         "rejected_sections": rejected,
         "excluded_end_rejections": excluded_rejections,
         "recovered_stations": recovered,
+        "hole_bridged_gaps": hole_bridged_gaps,
         "rejection_counts": dict(Counter(s["reason"] for s in rejected)),
         "max_centroid_residual_mm": residual, "iteration_max_shift_mm": iteration_shift,
         "warnings": warnings, "requires_review": bool(review_count or rejected),

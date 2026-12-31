@@ -418,3 +418,66 @@ def test_real_2052_oblique_step_algorithm_b_keeps_reference_with_alarms(tmp_path
     assert result["analysis_quality"].get("requires_review") is True
     assert result["end_straight_segments"]["enabled"] is False
     assert result["end_straight_segments"]["large_end"]["detected"] is False
+
+
+@pytest.mark.skipif(not (GNT_DIR / "24TK_1442-1.stp").is_file(), reason="缺少真实样件 24TK_1442-1.stp")
+def test_real_1442_1_algorithm_a_seam_offset_recovery(monkeypatch):
+    """真实样件 24TK_1442-1：对称面存在拼缝时自动微偏移避缝完成算法 A 测量。"""
+    monkeypatch.setenv("GTAPP_STATION_MM", "10")
+    res = tube_mod.analyze_tube(
+        str(GNT_DIR / "24TK_1442-1.stp"),
+        "stp",
+        algorithm="A",
+        use_gpu=False,
+        trim_large_straight=True,
+    )
+    assert "error" not in res, res
+    assert res["algorithm"] == "A"
+    pl = res["profile_lines"]
+    assert 724.0 <= pl["upper"]["length_mm"] <= 728.0
+    assert 724.0 <= pl["lower"]["length_mm"] <= 728.0
+    assert abs(pl.get("section_z_offset_mm", 0.0)) <= 0.1
+    assert res["analysis_quality"]["rejected_sections"] == []
+
+
+@pytest.mark.skipif(
+    not (GNT_DIR / "5329911- MY26 CP ALR DT.stp").is_file(),
+    reason="缺少真实样件 5329911- MY26 CP ALR DT.stp",
+)
+def test_real_5329911_algorithm_a_canonical_and_full_sections(monkeypatch):
+    """真实样件 5329911：无损刚体变换 + 落盘规范化后算法 A 全管无缺测通过。"""
+    monkeypatch.setenv("GTAPP_STATION_MM", "10")
+    res = tube_mod.analyze_tube(
+        str(GNT_DIR / "5329911- MY26 CP ALR DT.stp"),
+        "stp",
+        algorithm="A",
+        use_gpu=False,
+        trim_large_straight=True,
+    )
+    assert "error" not in res, res
+    assert res["algorithm"] == "A"
+    pl = res["profile_lines"]
+    assert 723.0 <= pl["upper"]["length_mm"] <= 728.0
+    assert 723.0 <= pl["lower"]["length_mm"] <= 728.0
+    assert res["analysis_quality"]["rejected_sections"] == []
+    assert len(res["sections_full"]) >= 60
+
+
+def test_algorithm_a_solid_cylinder_gives_clear_error_no_silent_fallback(tmp_path):
+    """实心（非中空）圆柱无法切出双闭环纵剖时，明确报错并提示改用算法 C，绝不静默回退。"""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from core.pp.tube.canonical import transform_ocp_shape
+
+    cyl = BRepPrimAPI_MakeCylinder(15.0, 100.0).Shape()
+    # 旋转至沿 +X 轴，确保 xOy 切出单一闭合矩形纵剖环
+    rot_y90 = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    cyl_x = transform_ocp_shape(cyl, rot_y90)
+    with pytest.raises(ValueError, match="建议改用算法 C"):
+        extract_xoy_profile_lines(cyl_x)
+
+    solid_stp = tmp_path / "solid_cyl.stp"
+    write_step(cyl, solid_stp)
+    res = tube_mod.analyze_tube(str(solid_stp), "stp", algorithm="A", use_gpu=False)
+    assert isinstance(res, dict) and "error" in res
+    assert res.get("algorithm") != "C"
+

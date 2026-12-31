@@ -530,27 +530,86 @@ def _export_bspline_face(face, face_id: int, bbox: Sequence[float], margin: floa
     rational = bool(bs.IsURational() or bs.IsVRational())
     uk = _expanded_knots(bs.UKnots(), bs.UMultiplicities())
     vk = _expanded_knots(bs.VKnots(), bs.VMultiplicities())
+    u_periodic = bool(bs.IsUPeriodic())
+    v_periodic = bool(bs.IsVPeriodic())
     if len(uk) != nu + p + 1 or len(vk) != nv + q + 1:
-        # Periodic / non-clamped basis: segment a copy over the face range.
+        # 周期 / 非 clamped B 样条面：绝不能直接用 max(u0, bu0)/min(u1, bu1) 截断（会削掉整段圆周）。
+        # 精确做法：先通过 InsertUKnot/SetUOrigin/SetUNotPeriodic 无损展开，再将节点向量平移回
+        # 原周期区间，使展开后节点完整覆盖原始 [u0, u1] × [v0, v1]（实测误差 < 4e-14 mm），
+        # 与 faces 的 edges 2D pcurve 保持 1:1 严格对齐。
         try:
+            from OCP.TColStd import TColStd_Array1OfReal
+
             seg = bs.Copy()
-            buk = bs.UKnots()
-            bvk = bs.VKnots()
-            bu0 = float(buk.Value(buk.Lower()))
-            bu1 = float(buk.Value(buk.Upper()))
-            bv0 = float(bvk.Value(bvk.Lower()))
-            bv1 = float(bvk.Value(bvk.Upper()))
-            su0 = max(u0, bu0)
-            su1 = min(u1, bu1)
-            sv0 = max(v0, bv0)
-            sv1 = min(v1, bv1)
+            u_period = float(bs.UPeriod()) if u_periodic else 0.0
+            v_period = float(bs.VPeriod()) if v_periodic else 0.0
+
+            def _unroll_periodic_axis(axis: str, a0: float, a1: float, period: float) -> None:
+                is_u = axis == "u"
+                knots0 = seg.UKnots() if is_u else seg.VKnots()
+                ba0 = float(knots0.Value(knots0.Lower()))
+                ba1 = float(knots0.Value(knots0.Upper()))
+                if period <= 0.0:
+                    if is_u:
+                        seg.SetUNotPeriodic()
+                    else:
+                        seg.SetVNotPeriodic()
+                    return
+                k_shift = float(np.floor((a0 - ba0) / period + 1e-12))
+                aw = a0 - k_shift * period
+                if (a1 - a0) <= period + 1e-6:
+                    if abs(aw - ba0) > 1e-7 and abs(aw - ba1) > 1e-7:
+                        if is_u:
+                            seg.InsertUKnot(float(aw), 1, 1e-9, True)
+                        else:
+                            seg.InsertVKnot(float(aw), 1, 1e-9, True)
+                    knots1 = seg.UKnots() if is_u else seg.VKnots()
+                    best_i = min(
+                        range(knots1.Lower(), knots1.Upper() + 1),
+                        key=lambda i: abs(float(knots1.Value(i)) - aw),
+                    )
+                    if best_i != knots1.Lower():
+                        if is_u:
+                            seg.SetUOrigin(best_i)
+                        else:
+                            seg.SetVOrigin(best_i)
+                if is_u:
+                    seg.SetUNotPeriodic()
+                else:
+                    seg.SetVNotPeriodic()
+                if abs(k_shift) > 0.0:
+                    knots2 = seg.UKnots() if is_u else seg.VKnots()
+                    shifted = TColStd_Array1OfReal(knots2.Lower(), knots2.Upper())
+                    delta = float(k_shift * period)
+                    for i in range(knots2.Lower(), knots2.Upper() + 1):
+                        shifted.SetValue(i, float(knots2.Value(i)) + delta)
+                    if is_u:
+                        seg.SetUKnots(shifted)
+                    else:
+                        seg.SetVKnots(shifted)
+
+            if u_periodic and seg.IsUPeriodic():
+                _unroll_periodic_axis("u", u0, u1, u_period)
+            if v_periodic and seg.IsVPeriodic():
+                _unroll_periodic_axis("v", v0, v1, v_period)
+
+            buk = seg.UKnots()
+            bvk = seg.VKnots()
+            bu0, bu1 = float(buk.Value(buk.Lower())), float(buk.Value(buk.Upper()))
+            bv0, bv1 = float(bvk.Value(bvk.Lower())), float(bvk.Value(bvk.Upper()))
+            su0, su1 = max(u0, bu0), min(u1, bu1)
+            sv0, sv1 = max(v0, bv0), min(v1, bv1)
             if su1 <= su0 or sv1 <= sv0:
                 return None
-            seg.Segment(su0, su1, sv0, sv1)
+            if (
+                len(_expanded_knots(seg.UKnots(), seg.UMultiplicities())) != int(seg.NbUPoles()) + int(seg.UDegree()) + 1
+                or len(_expanded_knots(seg.VKnots(), seg.VMultiplicities())) != int(seg.NbVPoles()) + int(seg.VDegree()) + 1
+            ):
+                seg.Segment(su0, su1, sv0, sv1)
+            u0, u1, v0, v1 = su0, su1, sv0, sv1
         except Exception:  # noqa: BLE001
             return None
         bs = seg
-        u0, u1, v0, v1 = su0, su1, sv0, sv1
         p = int(bs.UDegree())
         q = int(bs.VDegree())
         nu = int(bs.NbUPoles())

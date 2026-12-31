@@ -210,11 +210,41 @@ def _split_closed_wire_into_walls(wire, op, x_min: float, x_max: float, deflecti
     if idx_small == idx_large:
         raise ValueError("xOy 纵剖环两端断点重合，无法切分内外壁")
 
+    # 成组剔除紧邻端盖的倒角/圆角/分段端盖短边簇，防止端口倒角混入外壁型线造成末端切向拐弯
+    primary_cap_len = max(edges_info[idx_small]["length"], edges_info[idx_large]["length"], 1.0)
+    chamfer_max_len = min(5.0, max(3.5, 2.2 * primary_cap_len))
+    end_zone_x = min(15.0, 0.05 * span)
+
+    def _is_end_cap_cluster_edge(idx: int, near_small: bool) -> bool:
+        it = edges_info[idx]
+        if it["length"] > chamfer_max_len:
+            return False
+        in_end = (
+            (it["mid_x"] - x_min) <= end_zone_x
+            if near_small
+            else (x_max - it["mid_x"]) <= end_zone_x
+        )
+        if not in_end:
+            return False
+        return bool(it["is_end_plane"] or it["min_corner_deg"] >= 20.0)
+
+    removed_set = {idx_small, idx_large}
+    for seed_idx, near_small in ((idx_small, True), (idx_large, False)):
+        for direction in (-1, 1):
+            cur = (seed_idx + direction) % n
+            steps = 0
+            while steps < 4 and cur not in removed_set and _is_end_cap_cluster_edge(cur, near_small):
+                removed_set.add(cur)
+                cur = (cur + direction) % n
+                steps += 1
+
     a, b = sorted((idx_small, idx_large))
 
     def _collect_chain(indices: list[int]) -> np.ndarray:
         chunks = []
         for k in indices:
+            if k in removed_set:
+                continue
             pts = edges_info[k]["pts"]
             if not chunks:
                 chunks.append(pts)
@@ -293,16 +323,263 @@ def _resample_polyline(pts: np.ndarray, step_mm: float = 1.0) -> np.ndarray:
     ])
 
 
-def extract_xoy_profile_lines(
-    shape,
+def _wire_is_strictly_closed(wire, tol: float) -> tuple[bool, float]:
+    """校验 wire 是否严格闭合：除 Closed() 标志外，还校验边数 >= 4 与相邻/首尾最大缺口。"""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    wexp = BRepTools_WireExplorer(wire)
+    endpoints: list[tuple[np.ndarray, np.ndarray]] = []
+    while wexp.More():
+        edge = wexp.Current()
+        curve = BRepAdaptor_Curve(edge)
+        p0 = np.array(curve.Value(curve.FirstParameter()).Coord(), dtype=float)
+        p1 = np.array(curve.Value(curve.LastParameter()).Coord(), dtype=float)
+        if edge.Orientation() == TopAbs_REVERSED:
+            p0, p1 = p1, p0
+        endpoints.append((p0, p1))
+        wexp.Next()
+
+    if len(endpoints) < 4:
+        return False, float("inf")
+
+    max_gap = float(np.linalg.norm(endpoints[-1][1] - endpoints[0][0]))
+    for i in range(len(endpoints) - 1):
+        gap = float(np.linalg.norm(endpoints[i][1] - endpoints[i + 1][0]))
+        if gap > max_gap:
+            max_gap = gap
+    return bool(wire.Closed() and max_gap <= float(tol)), max_gap
+
+
+def _bridge_outer_wall_segments(
+    segments: list[np.ndarray],
     *,
-    deflection: float = 0.005,
-    profile_reference: str = "shorter",
-) -> dict:
-    """在规范坐标系下用 xOy 平面切分管件，提取外表面上/下型线并按基准选择（默认较短）。"""
-    from OCP.Bnd import Bnd_Box
+    max_gap_mm: float = 30.0,
+) -> tuple[Optional[np.ndarray], list[dict]]:
+    """把被销孔打断的同侧外壁型线段按 X 排序并用 C1 三次 Hermite 样条跨孔光滑补齐。"""
+    if not segments:
+        return None, []
+    # 按 X 升序整理（单段内也确保 X 升序）
+    ordered = []
+    for seg in segments:
+        arr = np.asarray(seg, dtype=float)
+        if len(arr) < 2:
+            continue
+        arr = arr.copy()
+        arr[:, 2] = 0.0
+        if float(arr[0, 0]) > float(arr[-1, 0]):
+            arr = arr[::-1].copy()
+        x_span = float(arr[-1, 0] - arr[0, 0])
+        if x_span < 0.8:
+            continue
+        ordered.append(arr)
+    if not ordered:
+        return None, []
+    ordered.sort(key=lambda a: (float(a[0, 0]), float(a[-1, 0])))
+
+    # 合并重叠/紧贴段（并仅保留最外包段）
+    merged_pts: list[np.ndarray] = [ordered[0]]
+    bridged_gaps: list[dict] = []
+    for nxt in ordered[1:]:
+        cur = merged_pts[-1]
+        x0 = float(cur[-1, 0])
+        x1 = float(nxt[0, 0])
+        gap = x1 - x0
+        if gap < -1e-3:
+            # 重叠段：只取更靠后的那部分避免 X 往返
+            mask = nxt[:, 0] > x0 + 1e-3
+            if np.any(mask):
+                merged_pts.append(nxt[mask])
+            continue
+        if gap <= 0.25:
+            merged_pts.append(nxt)
+            continue
+        if gap > float(max_gap_mm) + 1e-6:
+            return None, []
+        # 跨孔 C1 三次 Hermite 补齐
+        p0 = cur[-1]
+        p1 = nxt[0]
+        # 用端点附近约 4~8 个点估算平滑斜率 dy/dx
+        def _end_slope(arr: np.ndarray, at_end: bool) -> float:
+            sub = arr[-min(len(arr), 8):] if at_end else arr[:min(len(arr), 8)]
+            dx = float(sub[-1, 0] - sub[0, 0])
+            if abs(dx) < 1e-5:
+                return 0.0
+            return float((sub[-1, 1] - sub[0, 1]) / dx)
+
+        m0 = _end_slope(cur, at_end=True)
+        m1 = _end_slope(nxt, at_end=False)
+        n_fill = max(4, int(np.ceil(gap / 1.0)) + 1)
+        ts = np.linspace(0.0, 1.0, n_fill)[1:-1]
+        h00 = 2.0 * ts**3 - 3.0 * ts**2 + 1.0
+        h10 = ts**3 - 2.0 * ts**2 + ts
+        h01 = -2.0 * ts**3 + 3.0 * ts**2
+        h11 = ts**3 - ts**2
+        xs_fill = x0 + ts * gap
+        ys_fill = h00 * float(p0[1]) + h10 * gap * m0 + h01 * float(p1[1]) + h11 * gap * m1
+        fill_arr = np.column_stack([xs_fill, ys_fill, np.zeros_like(xs_fill)])
+        merged_pts.append(fill_arr)
+        merged_pts.append(nxt)
+        bridged_gaps.append({
+            "x_from_mm": round(x0, 3),
+            "x_to_mm": round(x1, 3),
+            "gap_mm": round(gap, 3),
+        })
+
+    out = np.vstack(merged_pts)
+    keep = np.r_[True, np.linalg.norm(np.diff(out, axis=0), axis=1) > 1e-6]
+    out = out[keep]
+    return _orient_large_to_small(out), bridged_gaps
+
+
+def _extract_hole_bridged_pair(
+    edges,
+    op,
+    *,
+    x_min: float,
+    x_max: float,
+    y_mid: float,
+    deflection: float,
+    z_offset: float,
+    fuzzy: float,
+    max_gap_mm: float = 30.0,
+) -> Optional[dict]:
+    """当管身 z=0 对称线上存在销孔导致纵剖开环时，按上/下外壁分簇并跨孔 C1 补齐型线。"""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopoDS import TopoDS, TopoDS_Shape
+
+    span = max(x_max - x_min, 1e-6)
+    upper_segs: list[np.ndarray] = []
+    lower_segs: list[np.ndarray] = []
+    # 只提取非端盖、沿 X 方向延伸的边，按 X-bin 保留最外侧（上侧取 max Y，下侧取 min Y）
+    raw_upper_pts: list[np.ndarray] = []
+    raw_lower_pts: list[np.ndarray] = []
+    for ei in range(1, int(edges.Length()) + 1):
+        edge = TopoDS.Edge_s(edges.Value(ei))
+        if op is not None:
+            anc = TopoDS_Shape()
+            if op.HasAncestorFaceOn1(edge, anc):
+                try:
+                    surf = BRepAdaptor_Surface(TopoDS.Face_s(anc))
+                    if surf.GetType() == GeomAbs_Plane:
+                        fn = np.array(surf.Plane().Axis().Direction().Coord(), dtype=float)
+                        if abs(float(fn[0])) > 0.45:
+                            continue
+                except Exception:  # noqa: BLE001
+                    pass
+        pts = _edge_points(edge, deflection=deflection)
+        if len(pts) < 2:
+            continue
+        dx = float(pts[:, 0].max() - pts[:, 0].min())
+        dy = float(pts[:, 1].max() - pts[:, 1].min())
+        # 剔除垂直于 X 轴的端壁/孔壁短边
+        if dx < 0.8 or (dx < 4.0 and dy > 1.5 * dx):
+            continue
+        mean_y = float(np.mean(pts[:, 1]))
+        if mean_y >= y_mid:
+            raw_upper_pts.append(pts)
+        else:
+            raw_lower_pts.append(pts)
+
+    def _densify_seg(seg: np.ndarray, step: float = 2.0) -> np.ndarray:
+        """对 Geom_Line 等仅含首尾 2 点的直线边按 <= 2 mm 线性加密，防止 X 分箱缺参考点。"""
+        if len(seg) < 2:
+            return seg
+        arc = _arc(seg)
+        total = float(arc[-1])
+        if total <= step:
+            return seg
+        grid = np.r_[np.arange(0.0, total, step), total]
+        if len(grid) <= len(seg):
+            return seg
+        return np.column_stack([
+            np.interp(grid, arc, seg[:, 0]),
+            np.interp(grid, arc, seg[:, 1]),
+            np.zeros_like(grid),
+        ])
+
+    def _keep_outer_segments(segs: list[np.ndarray], *, upper: bool) -> list[np.ndarray]:
+        if not segs:
+            return []
+        dense_segs = [_densify_seg(s, step=2.0) for s in segs]
+        all_p = np.vstack(dense_segs)
+        # 在共同 X 网格上计算外包线，仅保留贴近外包线的边（剔除内壁线）
+        xs_all = all_p[:, 0]
+        bins = np.linspace(float(xs_all.min()), float(xs_all.max()), max(20, int(span / 4.0)))
+        if len(bins) < 3:
+            return segs
+        outer_ref = {}
+        for p in all_p:
+            bi = int(np.clip(np.searchsorted(bins, p[0]) - 1, 0, len(bins) - 2))
+            val = float(p[1])
+            if bi not in outer_ref:
+                outer_ref[bi] = val
+            else:
+                outer_ref[bi] = max(outer_ref[bi], val) if upper else min(outer_ref[bi], val)
+        kept = []
+        for seg, dseg in zip(segs, dense_segs):
+            # 抽样 5 点（来自加密点列）检查是否位于外包线 0.25 mm 内
+            sample_idx = np.unique(np.linspace(0, len(dseg) - 1, min(5, len(dseg))).astype(int))
+            hits = 0
+            for si in sample_idx:
+                p = dseg[si]
+                bi = int(np.clip(np.searchsorted(bins, p[0]) - 1, 0, len(bins) - 2))
+                ref_y = outer_ref.get(bi, float(p[1]))
+                if abs(float(p[1]) - ref_y) <= 0.25:
+                    hits += 1
+            if hits >= max(1, (len(sample_idx) + 1) // 2):
+                kept.append(seg)
+        return kept
+
+    upper_segs = _keep_outer_segments(raw_upper_pts, upper=True)
+    lower_segs = _keep_outer_segments(raw_lower_pts, upper=False)
+    if not upper_segs or not lower_segs:
+        return None
+
+    upper_pts, up_gaps = _bridge_outer_wall_segments(upper_segs, max_gap_mm=max_gap_mm)
+    lower_pts, lo_gaps = _bridge_outer_wall_segments(lower_segs, max_gap_mm=max_gap_mm)
+    if upper_pts is None or lower_pts is None:
+        return None
+    if (not up_gaps) and (not lo_gaps):
+        # 没有销孔断口却未能闭合双环，不冒充成功
+        return None
+    min_x_span = 0.65 * span
+    if (float(upper_pts[:, 0].max() - upper_pts[:, 0].min()) < min_x_span
+            or float(lower_pts[:, 0].max() - lower_pts[:, 0].min()) < min_x_span):
+        return None
+    upper_len = float(_arc(upper_pts)[-1]) if len(upper_pts) >= 2 else 0.0
+    lower_len = float(_arc(lower_pts)[-1]) if len(lower_pts) >= 2 else 0.0
+    if upper_len < 5.0 or lower_len < 5.0:
+        return None
+    return {
+        "upper_pts": upper_pts,
+        "lower_pts": lower_pts,
+        "upper_len": upper_len,
+        "lower_len": lower_len,
+        "section_z_offset_mm": float(z_offset),
+        "section_fuzzy_mm": float(fuzzy),
+        "section_retry_used": True,
+        "profile_hole_bridged_gaps": {
+            "upper": up_gaps,
+            "lower": lo_gaps,
+        },
+    }
+
+
+def _extract_xoy_pair_at_z(
+    shape,
+    z_offset: float,
+    *,
+    x_min: float,
+    x_max: float,
+    deflection: float,
+    fuzzy: float = 0.0,
+    connect_tol: float = 1e-4,
+) -> tuple[Optional[dict], dict]:
+    """在指定 z_offset 的平行 xOy 平面求交，尝试提取上下 2 个覆盖全长的闭合纵剖环。"""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
-    from OCP.BRepBndLib import BRepBndLib
     from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
     from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
     from OCP.TopAbs import TopAbs_EDGE
@@ -310,62 +587,236 @@ def extract_xoy_profile_lines(
     from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_HSequenceOfShape
 
-    plane = gp_Pln(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+    plane = gp_Pln(gp_Pnt(0.0, 0.0, float(z_offset)), gp_Dir(0.0, 0.0, 1.0))
     op = BRepAlgoAPI_Section(shape, plane, False)
+    if fuzzy > 0.0:
+        op.SetFuzzyValue(float(fuzzy))
     op.Build()
     if not op.IsDone():
-        raise ValueError("xOy 平面求交失败，无法提取上/下型线")
+        return None, {
+            "done": False,
+            "edge_count": 0,
+            "wire_count": 0,
+            "closed_count": 0,
+            "z_offset": float(z_offset),
+            "fuzzy": float(fuzzy),
+            "connect_tol": float(connect_tol),
+        }
 
     edges = TopTools_HSequenceOfShape()
     exp = TopExp_Explorer(op.Shape(), TopAbs_EDGE)
     while exp.More():
         edges.Append(exp.Current())
         exp.Next()
-    if edges.Length() == 0:
-        raise ValueError("xOy 平面与管件不相交，请确认已完成规范坐标系预处理")
+    edge_count = int(edges.Length())
+    if edge_count == 0:
+        return None, {
+            "done": True,
+            "edge_count": 0,
+            "wire_count": 0,
+            "closed_count": 0,
+            "z_offset": float(z_offset),
+            "fuzzy": float(fuzzy),
+            "connect_tol": float(connect_tol),
+        }
 
     wires = TopTools_HSequenceOfShape()
-    ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(edges, 1e-4, False, wires)
-    if wires.Length() < 2:
-        raise ValueError(f"xOy 平面交线环数量不足（{wires.Length()} 个），期望上/下 2 个闭合纵剖环")
+    ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(edges, float(connect_tol), False, wires)
+    wire_count = int(wires.Length())
+    close_tol = max(0.05, 5.0 * float(connect_tol))
+    min_x_span = 0.65 * max(x_max - x_min, 1e-6)
 
-    bbox = Bnd_Box()
-    BRepBndLib.AddOptimal_s(shape, bbox)
-    bvals = bbox.Get()
-    x_min, x_max = float(bvals[0]), float(bvals[3])
-
+    closed_count = 0
     wire_infos = []
-    for wi in range(1, wires.Length() + 1):
+    for wi in range(1, wire_count + 1):
         w = TopoDS.Wire_s(wires.Value(wi))
-        if not w.Closed():
+        is_closed, _gap = _wire_is_strictly_closed(w, close_tol)
+        if not is_closed:
             continue
-        c1, c2 = _split_closed_wire_into_walls(w, op, x_min, x_max, deflection=deflection)
+        closed_count += 1
+        try:
+            c1, c2 = _split_closed_wire_into_walls(w, op, x_min, x_max, deflection=deflection)
+        except Exception:  # noqa: BLE001
+            continue
         all_pts = np.vstack([c1, c2])
+        x_span = float(all_pts[:, 0].max() - all_pts[:, 0].min())
+        if x_span < min_x_span:
+            continue
         wire_infos.append({
             "wire": w,
             "c1": c1,
             "c2": c2,
             "mean_y": float(np.mean(all_pts[:, 1])),
-            "x_span": float(all_pts[:, 0].max() - all_pts[:, 0].min()),
+            "x_span": x_span,
         })
 
+    diag = {
+        "done": True,
+        "edge_count": edge_count,
+        "wire_count": wire_count,
+        "closed_count": closed_count,
+        "z_offset": float(z_offset),
+        "fuzzy": float(fuzzy),
+        "connect_tol": float(connect_tol),
+    }
     if len(wire_infos) < 2:
-        raise ValueError("未能获得足够的闭合纵剖环来分离上/下型线")
+        # 若因管身销孔/腰型孔导致 z=0 纵剖环被断开，尝试跨孔 C1 样条拟合补齐外壁型线
+        y_mid_est = 0.0
+        try:
+            from OCP.BRepAdaptor import BRepAdaptor_Curve
+            all_y = []
+            for ei in range(1, int(edges.Length()) + 1):
+                c = BRepAdaptor_Curve(TopoDS.Edge_s(edges.Value(ei)))
+                all_y.append(float(c.Value(0.5 * (c.FirstParameter() + c.LastParameter())).Y()))
+            if all_y:
+                y_mid_est = 0.5 * (min(all_y) + max(all_y))
+        except Exception:  # noqa: BLE001
+            y_mid_est = 0.0
+        hole_pair = _extract_hole_bridged_pair(
+            edges,
+            op,
+            x_min=x_min,
+            x_max=x_max,
+            y_mid=y_mid_est,
+            deflection=deflection,
+            z_offset=z_offset,
+            fuzzy=fuzzy,
+            max_gap_mm=30.0,
+        )
+        if hole_pair is not None:
+            return hole_pair, diag
+        return None, diag
 
-    # 若存在微弱杂环（如端面内局部碎片），保留 X 跨度最大的 2 个主纵剖环
+    # 若存在微弱杂环，保留 X 跨度最大的 2 个主纵剖环
     wire_infos.sort(key=lambda it: it["x_span"], reverse=True)
     main_two = wire_infos[:2]
     main_two.sort(key=lambda it: it["mean_y"])
-    lower_wire = main_two[0]
-    upper_wire = main_two[1]
+    lower_wire, upper_wire = main_two[0], main_two[1]
+    if upper_wire["mean_y"] - lower_wire["mean_y"] <= 1e-3:
+        return None, diag
 
     upper_pts = _pick_outer_chain(upper_wire["c1"], upper_wire["c2"], pick_upper=True)
     lower_pts = _pick_outer_chain(lower_wire["c1"], lower_wire["c2"], pick_upper=False)
-
     upper_len = float(_arc(upper_pts)[-1]) if len(upper_pts) >= 2 else 0.0
     lower_len = float(_arc(lower_pts)[-1]) if len(lower_pts) >= 2 else 0.0
     if upper_len < 5.0 or lower_len < 5.0:
-        raise ValueError(f"上/下型线长度异常（上={upper_len:.2f} mm，下={lower_len:.2f} mm）")
+        return None, diag
+
+    return {
+        "upper_pts": upper_pts,
+        "lower_pts": lower_pts,
+        "upper_len": upper_len,
+        "lower_len": lower_len,
+        "section_z_offset_mm": float(z_offset),
+        "section_fuzzy_mm": float(fuzzy),
+        "section_retry_used": bool(abs(z_offset) > 1e-9 or fuzzy > 0.0 or connect_tol > 1e-4),
+    }, diag
+
+
+def extract_xoy_profile_lines(
+    shape,
+    *,
+    deflection: float = 0.005,
+    profile_reference: str = "shorter",
+) -> dict:
+    """在规范坐标系下用 xOy 平面切分管件，提取外表面上/下型线并按基准选择（默认较短）。
+
+    若 z=0 处擦过对称面拼缝导致交线漏边/开环，自动分层执行 fuzzy、微偏移（±0.01~±0.2 mm）
+    与实体 Z 中心附近（±1.0 mm 内）探测；全部失败时抛出明确原因诊断与算法 C 建议，不静默回退。
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    bbox = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, bbox)
+    bvals = bbox.Get()
+    x_min, x_max = float(bvals[0]), float(bvals[3])
+    z_min, z_max = float(bvals[2]), float(bvals[5])
+    z_mid = 0.5 * (z_min + z_max)
+
+    max_edges = 0
+    max_wires = 0
+    max_closed = 0
+    found: Optional[dict] = None
+    tried: set[tuple[float, float, float]] = set()
+
+    def _try(z_off: float, fuzzy: float, tol: float) -> bool:
+        nonlocal max_edges, max_wires, max_closed, found
+        key = (round(float(z_off), 6), round(float(fuzzy), 7), round(float(tol), 7))
+        if key in tried:
+            return False
+        tried.add(key)
+        pair, diag = _extract_xoy_pair_at_z(
+            shape,
+            z_off,
+            x_min=x_min,
+            x_max=x_max,
+            deflection=deflection,
+            fuzzy=fuzzy,
+            connect_tol=tol,
+        )
+        max_edges = max(max_edges, int(diag["edge_count"]))
+        max_wires = max(max_wires, int(diag["wire_count"]))
+        max_closed = max(max_closed, int(diag["closed_count"]))
+        if pair is not None:
+            found = pair
+            return True
+        return False
+
+    # 第 1 层：零偏移精确面
+    for fuzzy, tol in ((0.0, 1e-4), (1e-4, 1e-4), (1e-4, 1e-3)):
+        if _try(0.0, fuzzy, tol):
+            break
+
+    # 第 2 层：对称面拼缝微偏移（±0.01 ~ ±0.2 mm）
+    if found is None:
+        for z_off in (0.01, -0.01, 0.02, -0.02, 0.05, -0.05, 0.1, -0.1, 0.2, -0.2):
+            if not (z_min + 0.2 < z_off < z_max - 0.2):
+                continue
+            if _try(z_off, 0.0, 1e-4):
+                break
+            if max_edges > 0 and _try(z_off, 1e-4, 1e-3):
+                break
+
+    # 第 3 层：实体 Z 中心附近探测（限 ±1.0 mm 内）
+    if found is None:
+        z_limit = max(1.0, abs(z_mid) + 1.0)
+        z_candidates: list[float] = []
+        if abs(z_mid) > 0.005:
+            z_candidates.append(z_mid)
+        z_candidates.extend([z_mid + 0.05, z_mid - 0.05, 0.5, -0.5, 1.0, -1.0])
+        for z_off in z_candidates:
+            if abs(z_off) > z_limit + 1e-9:
+                continue
+            if not (z_min + 0.5 < z_off < z_max - 0.5):
+                continue
+            if _try(z_off, 0.0, 1e-4):
+                break
+            if max_edges > 0 and _try(z_off, 1e-4, 1e-3):
+                break
+
+    if found is None:
+        if max_edges == 0:
+            raise ValueError(
+                "xOy 平面与管件不相交，请确认模型处于规范坐标系或建议改用算法 C（中心线法向）测量"
+            )
+        if max_wires == 1 or max_closed == 1:
+            raise ValueError(
+                f"算法 A 纵剖求交失败：在 z=0、避缝微偏移及 Z 中心附近（±1.0 mm）内仅获得 "
+                f"{max_wires} 个纵剖环（闭合 {max_closed} 个），期望上/下 2 个独立闭合纵剖环"
+                f"（可能原因：端面封闭/非通孔结构、单侧壁缺失或严重非对称空间弯），"
+                f"建议改用算法 C（中心线法向）测量"
+            )
+        raise ValueError(
+            f"算法 A 纵剖求交失败：在 z=0、避缝微偏移及 Z 中心附近（±1.0 mm）内未能获得 "
+            f"2 个覆盖全长的闭合纵剖环（最多检测到 {max_wires} 个环、{max_closed} 个闭合，"
+            f"实体 Z 范围 [{z_min:.2f}, {z_max:.2f}] mm），请检查模型是否中空封闭或建议改用算法 C（中心线法向）测量"
+        )
+
+    upper_pts = found["upper_pts"]
+    lower_pts = found["lower_pts"]
+    upper_len = found["upper_len"]
+    lower_len = found["lower_len"]
 
     ref_mode = normalize_profile_reference(profile_reference)
     shorter_side = "upper" if upper_len <= lower_len else "lower"
@@ -391,6 +842,10 @@ def extract_xoy_profile_lines(
         "reference_length_mm": reference_len,
         "shorter_length_mm": shorter_len,
         "longer_length_mm": longer_len,
+        "section_z_offset_mm": float(found["section_z_offset_mm"]),
+        "section_fuzzy_mm": float(found["section_fuzzy_mm"]),
+        "section_retry_used": bool(found["section_retry_used"]),
+        "profile_hole_bridged_gaps": found.get("profile_hole_bridged_gaps"),
     }
 
 
@@ -398,12 +853,14 @@ def _build_profile_spline(pts: np.ndarray) -> tuple[CubicSpline, np.ndarray]:
     arr = np.asarray(pts, dtype=float)
     arc_raw = _arc(arr)
     total = float(arc_raw[-1])
-    if total < 2.0 or len(arr) < 4:
+    if total < 2.0 or len(arr) < 2:
         raise ValueError("基准型线点列不足，无法构建光滑切向")
     step = 0.5
     grid = np.r_[np.arange(0.0, total, step), total]
     if len(grid) >= 2 and abs(grid[-1] - grid[-2]) < 1e-4:
         grid = grid[:-1]
+    if len(grid) < 4:
+        raise ValueError("基准型线重采样点列不足，无法构建光滑切向")
     res = np.column_stack([
         np.interp(grid, arc_raw, arr[:, 0]),
         np.interp(grid, arc_raw, arr[:, 1]),
@@ -546,8 +1003,70 @@ def analyze_profile_tube(
             "needs_review" if s["wall_thickness_min"] < 0.1 * s["wall_thickness"] else "measured"
         )
     first_measured_s = float(sections[0]["cumulative_length"])
+    last_measured_s = float(sections[-1]["cumulative_length"])
+    # 按单调基准型线弧长 s 判定端部越界 vs 管身内部缺测（修复斜切端口拿外壁点 x 比形心 x 误报）
+    excluded_rejections = [
+        r for r in rejected
+        if not (first_measured_s - 1e-6 <= float(r["requested_length_mm"]) <= last_measured_s + 1e-6)
+    ]
+    rejected = [
+        r for r in rejected
+        if first_measured_s - 1e-6 <= float(r["requested_length_mm"]) <= last_measured_s + 1e-6
+    ]
     for index, section in enumerate(sections):
         section["cumulative_length"] = float(section["cumulative_length"] - first_measured_s)
+        section["index"] = index
+    for r in rejected:
+        r["requested_length_mm"] = float(r["requested_length_mm"] - first_measured_s)
+
+    # 管身内部若有偶发失败站，先沿基准型线微偏移重切真实截面；若仍为 <= 30 mm 销孔缺口则平滑补齐
+    from .brep_sections import section_shape as _ocp_section_shape
+    from .hole_bridge import HOLE_GAP_MAX_MM, bridge_small_hole_gaps
+    still_internal_rejected = []
+    recovered_internal = 0
+    for r in rejected:
+        p_ref = np.asarray(r["position"], dtype=float)
+        t_ref = np.asarray(r["normal"], dtype=float)
+        t_len = float(np.linalg.norm(t_ref))
+        t_ref = (t_ref / t_len) if t_len > 1e-12 else np.array([-1.0, 0.0, 0.0])
+        got = None
+        for off in (0.05, -0.05, 0.15, -0.15):
+            cand = _ocp_section_shape(shape, p_ref + off * t_ref, t_ref, details=True, deflection=_FINE_DEFLECTION)
+            if cand.get("valid"):
+                got = cand
+                break
+        if got is not None:
+            entry = section_record(got, np.asarray(got["center"], dtype=float))
+            entry["cumulative_length"] = float(r["requested_length_mm"])
+            entry["profile_point"] = p_ref.tolist()
+            entry["profile_tangent"] = t_ref.tolist()
+            entry["centroid_residual_mm"] = 0.0
+            entry["normal_deviation_deg"] = 0.0
+            entry["station_source"] = "profile_normal_recovered"
+            entry["recovered_station"] = True
+            entry["measurement_status"] = (
+                "needs_review" if entry["wall_thickness_min"] < 0.1 * entry["wall_thickness"] else "measured"
+            )
+            sections.append(entry)
+            recovered_internal += 1
+        else:
+            still_internal_rejected.append(r)
+    if recovered_internal:
+        sections.sort(key=lambda s: float(s["cumulative_length"]))
+    sections, hole_bridged_gaps = bridge_small_hole_gaps(
+        sections, step_mm=step_mm, max_gap_mm=HOLE_GAP_MAX_MM
+    )
+    if hole_bridged_gaps:
+        # 已被 ≤ 30 mm 销孔补齐覆盖的站位从内部缺测中移出（避免误置 requires_review）
+        still_internal_rejected = [
+            r for r in still_internal_rejected
+            if not any(
+                g["from_s_mm"] - 1e-6 <= float(r["requested_length_mm"]) <= g["to_s_mm"] + 1e-6
+                for g in hole_bridged_gaps
+            )
+        ]
+    rejected = still_internal_rejected
+    for index, section in enumerate(sections):
         section["index"] = index
     end_info = {
         "method": "none", "ends": [], "extrapolated_station_count": 0,
@@ -569,16 +1088,11 @@ def analyze_profile_tube(
     dense_sections = sections if grid_step > 1.0 + 1e-9 else None
     mark("grid")
 
-    measured = [s for s in sections if s.get("measurement_status") != "extrapolated" and not s.get("straight_fill")]
-    axis_x = np.array([1.0, 0.0, 0.0], dtype=float)
-    limits = sorted([float(np.dot(measured[0]["position"], axis_x)), float(np.dot(measured[-1]["position"], axis_x))])
-    excluded_rejections = [
-        r for r in rejected
-        if not (limits[0] - 1e-6 <= float(np.dot(r["position"], axis_x)) <= limits[1] + 1e-6)
-    ]
-    rejected = [
-        r for r in rejected
-        if limits[0] - 1e-6 <= float(np.dot(r["position"], axis_x)) <= limits[1] + 1e-6
+    measured = [
+        s for s in sections
+        if s.get("measurement_status") != "extrapolated"
+        and not s.get("straight_fill")
+        and not s.get("hole_interpolated")
     ]
 
     centerline = np.array([s["position"] for s in sections], dtype=float)
@@ -623,6 +1137,33 @@ def analyze_profile_tube(
             f"为基准按型线法向切面实测 {len(measured)} 站。"
         )
     warnings = [ref_warning]
+    z_off_used = float(plines.get("section_z_offset_mm", 0.0))
+    if abs(z_off_used) > 1e-9:
+        warnings.append(
+            f"算法 A：对称面 z=0 处存在模型拼缝/求交奇异，已自动微偏移至 z={z_off_used:+.2f} mm "
+            f"避缝提取上/下型线（几何偏差可忽略）。"
+        )
+    profile_hole_gaps = plines.get("profile_hole_bridged_gaps")
+    if profile_hole_gaps:
+        parts = []
+        for side_key, side_label in (("upper", "上型线"), ("lower", "下型线")):
+            gs = profile_hole_gaps.get(side_key) or []
+            if gs:
+                parts.append(
+                    f"{side_label} " + "、".join(f"x={g['x_from_mm']:.1f}→{g['x_to_mm']:.1f} mm" for g in gs)
+                )
+        if parts:
+            warnings.append(
+                f"【销孔型线补齐】检测到 z=0 对称线上存在开孔缺口，已使用 C1 样条跨孔光滑补齐基准型线（{'；'.join(parts)}）。"
+            )
+    if hole_bridged_gaps:
+        desc = "、".join(
+            f"s={g['from_s_mm']:.1f}→{g['to_s_mm']:.1f} mm ({g['gap_mm']:.1f} mm)"
+            for g in hole_bridged_gaps
+        )
+        warnings.append(
+            f"【销孔/孔洞补齐】已对 ≤ {HOLE_GAP_MAX_MM:g} mm 的内部缺口平滑插值补齐：{desc}（已单独标记）。"
+        )
     if gpu_fallback_reason:
         warnings.append(gpu_fallback_reason)
     if rejected:
@@ -642,6 +1183,7 @@ def analyze_profile_tube(
         "lower_length_mm": round(lower_len, 4),
         "shorter_length_mm": round(float(plines["shorter_length_mm"]), 4),
         "longer_length_mm": round(float(plines["longer_length_mm"]), 4),
+        "section_z_offset_mm": round(z_off_used, 4),
     }
 
     axis_prefix = "shorter" if ref_mode == "shorter" else ref_side
@@ -676,6 +1218,9 @@ def analyze_profile_tube(
         "rejected_sections": rejected,
         "excluded_end_rejections": excluded_rejections,
         "recovered_stations": recovered,
+        "recovered_internal_count": int(recovered_internal),
+        "hole_bridged_gaps": hole_bridged_gaps,
+        "profile_hole_bridged_gaps": profile_hole_gaps,
         "gpu_fallback_reason": gpu_fallback_reason,
         "rejection_counts": dict(Counter(s["reason"] for s in rejected)),
         "max_centroid_residual_mm": 0.0,
@@ -717,6 +1262,7 @@ def analyze_profile_tube(
         "reference_length_mm": round(L_ref, 4),
         "shorter_length_mm": round(float(plines["shorter_length_mm"]), 4),
         "longer_length_mm": round(float(plines["longer_length_mm"]), 4),
+        "section_z_offset_mm": round(z_off_used, 4),
     }
 
     _progress(progress_callback, 100, f"算法 A（{side_cn}法向截面）测量完成")

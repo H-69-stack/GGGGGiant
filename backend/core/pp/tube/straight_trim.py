@@ -52,7 +52,9 @@ def _find_end_planar_faces(shape) -> tuple[Optional[dict], Optional[dict], float
     x_min, x_max = float(vals[0]), float(vals[3])
     span = max(x_max - x_min, 1e-6)
 
-    candidates = []
+    from .end_treatment import _group_coplanar_end_patches
+
+    patches = []
     ex = TopExp_Explorer(shape, TopAbs_FACE)
     while ex.More():
         face = TopoDS.Face_s(ex.Current())
@@ -65,18 +67,23 @@ def _find_end_planar_faces(shape) -> tuple[Optional[dict], Optional[dict], float
             while wires_ex.More():
                 wire_count += 1
                 wires_ex.Next()
-            # 环形端面至少包含内外 2 条 wire，且法向与管件总方向 (+X) 不近垂直
-            if wire_count >= 2 and abs(float(normal[0])) > 0.25:
+            # 环形端面为单张双环（wires>=2）或对称拼合的共面半环组（wires==1）
+            if wire_count >= 1 and abs(float(normal[0])) > 0.25:
                 prop = GProp_GProps()
                 BRepGProp.SurfaceProperties_s(face, prop)
                 point = np.array(prop.CentreOfMass().Coord(), dtype=float)
-                candidates.append({
-                    "point": point.tolist(),
-                    "normal": normal.tolist(),
-                    "source": "cad_planar_end_face",
-                })
+                area = float(prop.Mass())
+                if wire_count >= 2 or area > 0.5:
+                    patches.append({
+                        "point": point.tolist(),
+                        "normal": normal.tolist(),
+                        "area_mm2": area,
+                        "wires": int(wire_count),
+                        "source": "cad_planar_end_face",
+                    })
         ex.Next()
 
+    candidates = _group_coplanar_end_patches(patches)
     if not candidates:
         return None, None, x_min, x_max
 
