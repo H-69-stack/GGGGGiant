@@ -5,7 +5,7 @@
         <h2 class="page-title">批量排队测量</h2>
         <p class="page-desc">
           一次选择多个 .stp / .step / .stl 管件，可按件独立勾选 A / B / C 测量算法并配置大径端直管段分离，
-          排队测量完成后自动写入管件分析数据库（保留原始 STEP 模型供后续成型使用）。
+          排队测量完成后保存为「待确认测量记录」（不会进入工艺优化库），需点击「查看/确认壁厚」完成壁厚与形线确认并保存后才进入工艺优化库。
         </p>
       </div>
     </div>
@@ -85,6 +85,26 @@
         </div>
       </div>
 
+      <!-- 重名冲突横幅 -->
+      <el-alert
+        v-if="pendingConflictState.conflicts.length"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="conflict-alert"
+      >
+        <template #title>
+          <div class="conflict-alert-inner">
+            <span>
+              检测到 <b>{{ pendingConflictState.conflicts.length }}</b> 个待测任务存在重名冲突（数据库已存在、测量队列中或待测列表重复），不会开始测量。
+            </span>
+            <el-button size="small" type="warning" plain @click="removeAllConflicts">
+              一键清除冲突项
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
+
       <!-- 待测列表 -->
       <el-table
         v-if="pendingFiles.length"
@@ -101,6 +121,9 @@
               <el-tag size="small" :type="row.isStl ? 'warning' : 'info'" effect="plain">
                 {{ row.isStl ? 'STL' : 'STEP' }}
               </el-tag>
+              <el-tag v-if="rowAllConflict(row)" size="small" type="danger">
+                重名冲突
+              </el-tag>
               <span class="size-hint">{{ fmtSize(row.size) }}</span>
             </div>
           </template>
@@ -113,6 +136,16 @@
               <el-checkbox value="B">B：+X向切片</el-checkbox>
               <el-checkbox value="C">C：中心线法向</el-checkbox>
             </el-checkbox-group>
+            <div v-if="rowConflicts(row).length" class="row-conflict-list">
+              <span
+                v-for="item in rowConflicts(row)"
+                :key="item.alg"
+                class="row-conflict-chip"
+                :title="`目标入库名：${item.displayName}`"
+              >
+                {{ item.alg }}算法：{{ item.label }}
+              </span>
+            </div>
           </template>
         </el-table-column>
 
@@ -149,7 +182,13 @@
 
       <div v-if="pendingFiles.length" class="submit-bar">
         <span class="submit-summary">
-          已选 <b>{{ pendingFiles.length }}</b> 个管件，将生成 <b>{{ totalPlannedTasks }}</b> 个排队测量任务
+          已选 <b>{{ pendingFiles.length }}</b> 个管件，共 <b>{{ totalPlannedTasks }}</b> 个任务
+          <template v-if="pendingConflictState.conflicts.length">
+            （其中 <b class="conflict-num">{{ pendingConflictState.conflicts.length }}</b> 个重名冲突，可正常测量 <b>{{ pendingConflictState.validTaskCount }}</b> 个）
+          </template>
+          <template v-else>
+            ，将生成 <b>{{ totalPlannedTasks }}</b> 个排队测量任务
+          </template>
         </span>
         <el-button
           type="primary"
@@ -171,7 +210,7 @@
             <el-tag size="small" type="info" effect="plain">并发路数：{{ parallelCount }}</el-tag>
             <el-tag v-if="statusCounts.running" size="small" type="warning">测量中 {{ statusCounts.running }}</el-tag>
             <el-tag v-if="statusCounts.queued" size="small" type="info">排队中 {{ statusCounts.queued }}</el-tag>
-            <el-tag v-if="statusCounts.done" size="small" type="success">已入库 {{ statusCounts.done }}</el-tag>
+            <el-tag v-if="statusCounts.done" size="small" type="primary">待确认 {{ statusCounts.done }}</el-tag>
             <el-tag v-if="alarmTaskCount" size="small" type="danger" effect="dark" data-testid="batch-alarm-count">
               含报警需复核 {{ alarmTaskCount }}
             </el-tag>
@@ -241,7 +280,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="测量与入库摘要" min-width="250">
+        <el-table-column label="测量结果摘要" min-width="250">
           <template #default="{ row }">
             <span v-if="row.status === 'failed'" class="err-text">
               {{ row.error || row.message || '测量失败' }}
@@ -268,7 +307,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="后续操作" width="225" align="center">
+        <el-table-column label="后续操作" width="140" align="center">
           <template #default="{ row }">
             <template v-if="row.status === 'done' && row.tube_id">
               <el-button
@@ -278,14 +317,6 @@
                 @click="goModelUpload(row.tube_id)"
               >
                 查看/确认壁厚
-              </el-button>
-              <el-button
-                link
-                type="success"
-                size="small"
-                @click="goOptimization(row.tube_id)"
-              >
-                去工艺优化
               </el-button>
             </template>
             <el-button
@@ -308,15 +339,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import GpuPluginBar from '@/components/GpuPluginBar.vue'
 import { ppApi } from '@/api/pp'
 
 const router = useRouter()
 
 const pendingFiles = ref([])
+const existingTubeNames = ref(new Set())
 const bulkProfileRef = ref('shorter')
 const submitting = ref(false)
 const refreshing = ref(false)
@@ -326,10 +358,116 @@ const parallelCount = ref(1)
 let pollTimer = null
 let inFlight = false
 let unmounted = false
+let lastDoneCount = 0
+
+function expectedBatchDisplayName(filename, alg) {
+  const raw = String(filename || '').trim()
+  const dotIdx = raw.lastIndexOf('.')
+  const stem = (dotIdx > 0 ? raw.slice(0, dotIdx) : raw) || raw
+  return `${stem} [${String(alg || '').trim().toUpperCase()}算法]`
+}
 
 const totalPlannedTasks = computed(() =>
   pendingFiles.value.reduce((acc, item) => acc + (item.algorithms?.length || 0), 0),
 )
+
+const activeQueueDisplayNames = computed(() => {
+  const set = new Set()
+  for (const t of tasks.value) {
+    if (t.status === 'queued' || t.status === 'running') {
+      set.add(expectedBatchDisplayName(t.filename, t.algorithm))
+    }
+  }
+  return set
+})
+
+const pendingConflictState = computed(() => {
+  const byRowKey = {}
+  const conflicts = []
+  const seenInBatch = new Set()
+  let validTaskCount = 0
+
+  for (const row of pendingFiles.value) {
+    const rowItems = []
+    const algMap = {}
+    for (const alg of row.algorithms || []) {
+      const displayName = expectedBatchDisplayName(row.name, alg)
+      let reason = ''
+      let label = ''
+      if (existingTubeNames.value.has(displayName)) {
+        reason = 'db'
+        label = '数据库已存在'
+      } else if (activeQueueDisplayNames.value.has(displayName)) {
+        reason = 'queue'
+        label = '测量队列中'
+      } else if (seenInBatch.has(displayName)) {
+        reason = 'batch'
+        label = '待测列表重复'
+      }
+      if (reason) {
+        const entry = { rowKey: row.key, filename: row.name, alg, displayName, reason, label }
+        rowItems.push(entry)
+        algMap[alg] = entry
+        conflicts.push(entry)
+      } else {
+        seenInBatch.add(displayName)
+        validTaskCount += 1
+      }
+    }
+    byRowKey[row.key] = { items: rowItems, algMap }
+  }
+
+  return { byRowKey, conflicts, validTaskCount }
+})
+
+function rowConflicts(row) {
+  return pendingConflictState.value.byRowKey[row?.key]?.items || []
+}
+
+function rowAllConflict(row) {
+  const algs = row?.algorithms || []
+  if (!algs.length) return false
+  return rowConflicts(row).length >= algs.length
+}
+
+function removeAllConflicts() {
+  const next = []
+  let removed = 0
+  for (const row of pendingFiles.value) {
+    const conflictMap = pendingConflictState.value.byRowKey[row.key]?.algMap || {}
+    const keptAlgs = (row.algorithms || []).filter((alg) => {
+      if (conflictMap[alg]) {
+        removed += 1
+        return false
+      }
+      return true
+    })
+    if (keptAlgs.length) {
+      row.algorithms = keptAlgs
+      next.push(row)
+    }
+  }
+  pendingFiles.value = next
+  if (removed > 0) {
+    ElMessage.success(`已清除 ${removed} 个重名冲突项`)
+  }
+}
+
+async function fetchExistingTubeNames() {
+  try {
+    const res = await ppApi.listTubes('')
+    if (res.data?.success && Array.isArray(res.data.tubes)) {
+      const nextSet = new Set()
+      for (const t of res.data.tubes) {
+        const norm = String(t.显示名称 || t.文件名 || '').trim()
+        if (norm) nextSet.add(norm)
+      }
+      existingTubeNames.value = nextSet
+    }
+  } catch {
+    // 预检拉取失败时不阻塞页面；后端提交与启动前仍会强制校验
+  }
+}
 
 const statusCounts = computed(() => {
   const counts = { queued: 0, running: 0, done: 0, failed: 0, cancelled: 0 }
@@ -415,6 +553,14 @@ function applyBulkProfileRef(val) {
   }
 }
 
+function formatConflictLines(conflicts, maxShow = 6) {
+  const lines = conflicts.slice(0, maxShow).map((c) => `• ${c.displayName}（${c.label}）`)
+  if (conflicts.length > maxShow) {
+    lines.push(`• 其余 ${conflicts.length - maxShow} 项未逐一列出`)
+  }
+  return lines.join('\n')
+}
+
 async function submitBatch() {
   if (!pendingFiles.value.length) return
   const emptyRows = pendingFiles.value.filter((item) => !item.algorithms || !item.algorithms.length)
@@ -425,18 +571,59 @@ async function submitBatch() {
 
   submitting.value = true
   try {
+    // 提交前先刷新一次最新数据库记录与队列状态，防止页面停留过久导致预检陈旧
+    await Promise.all([fetchExistingTubeNames(), fetchTasks({ manual: false })])
+    const { byRowKey, conflicts, validTaskCount } = pendingConflictState.value
+
+    if (conflicts.length > 0 && validTaskCount === 0) {
+      await ElMessageBox.alert(
+        `以下 ${conflicts.length} 个任务均存在重名冲突，已阻止开始测量：\n${formatConflictLines(conflicts, 8)}\n\n请先删除数据库旧记录、等待当前队列完成或更换算法后再测。`,
+        '无法开始测量（全部重名）',
+        { confirmButtonText: '知道了', type: 'warning', customStyle: { whiteSpace: 'pre-line' } },
+      )
+      return
+    }
+
+    let skipConflicts = false
+    if (conflicts.length > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `检测到以下 ${conflicts.length} 个任务存在重名冲突：\n${formatConflictLines(conflicts, 6)}\n\n是否跳过冲突项，仅测量其余 ${validTaskCount} 个正常任务？（冲突项将保留在待测列表中）`,
+          '发现重名冲突',
+          {
+            confirmButtonText: `跳过冲突项，仅测其余 ${validTaskCount} 个`,
+            cancelButtonText: '取消',
+            type: 'warning',
+            customStyle: { whiteSpace: 'pre-line' },
+          },
+        )
+        skipConflicts = true
+      } catch {
+        return
+      }
+    }
+
     const fd = new FormData()
     const specs = []
-    pendingFiles.value.forEach((item, idx) => {
+    const submittedByRow = {}
+    let fileIdx = 0
+    for (const item of pendingFiles.value) {
+      const conflictMap = byRowKey[item.key]?.algMap || {}
+      const sendAlgs = skipConflicts
+        ? (item.algorithms || []).filter((alg) => !conflictMap[alg])
+        : [...(item.algorithms || [])]
+      if (!sendAlgs.length) continue
       fd.append('files', item.raw, item.name)
       specs.push({
-        file_index: idx,
+        file_index: fileIdx,
         filename: item.name,
-        algorithms: item.algorithms,
+        algorithms: sendAlgs,
         trim_large_straight: item.trimLargeStraight,
         profile_reference: item.profileReference,
       })
-    })
+      submittedByRow[item.key] = new Set(sendAlgs)
+      fileIdx += 1
+    }
     fd.append('specs', JSON.stringify(specs))
 
     const res = await ppApi.batchMeasureSubmit(fd)
@@ -444,11 +631,46 @@ async function submitBatch() {
       ElMessage.error(res.data?.message || '提交批量测量失败')
       return
     }
-    ElMessage.success(`已提交 ${res.data.tasks?.length || 0} 个排队测量任务`)
-    pendingFiles.value = []
+
+    const queuedCount = Number(res.data.queued_count ?? res.data.tasks?.length ?? 0)
+    const rejectedCount = Number(res.data.rejected_count || 0)
+
+    if (skipConflicts) {
+      const remaining = []
+      for (const item of pendingFiles.value) {
+        const sentSet = submittedByRow[item.key]
+        if (!sentSet) {
+          remaining.push(item)
+          continue
+        }
+        const leftAlgs = (item.algorithms || []).filter((alg) => !sentSet.has(alg))
+        if (leftAlgs.length) {
+          item.algorithms = leftAlgs
+          remaining.push(item)
+        }
+      }
+      pendingFiles.value = remaining
+      if (rejectedCount > 0) {
+        ElMessage.warning(`已提交 ${queuedCount} 个任务；已跳过 ${conflicts.length} 个本地冲突项，另有 ${rejectedCount} 项被后端拦截`)
+      } else {
+        ElMessage.success(`已提交 ${queuedCount} 个正常任务，已跳过 ${conflicts.length} 个重名冲突项（仍保留在待测列表）`)
+      }
+    } else {
+      pendingFiles.value = []
+      if (rejectedCount > 0) {
+        ElMessage.warning(`已提交 ${queuedCount} 个排队测量任务，另有 ${rejectedCount} 项被拦截（请查看队列状态）`)
+      } else {
+        ElMessage.success(`已提交 ${queuedCount} 个排队测量任务`)
+      }
+    }
     await fetchTasks({ manual: false })
   } catch (e) {
-    ElMessage.error(e.response?.data?.message || e.message || '提交失败')
+    if (e?.response?.status === 409) {
+      ElMessage.warning(e.response?.data?.message || '存在重名冲突，已阻止开始测量')
+      await Promise.all([fetchExistingTubeNames(), fetchTasks({ manual: false })])
+    } else {
+      ElMessage.error(e.response?.data?.message || e.message || '提交失败')
+    }
   } finally {
     submitting.value = false
   }
@@ -466,8 +688,14 @@ async function fetchTasks({ manual = false } = {}) {
   try {
     const res = await ppApi.batchMeasureTasks()
     if (res.data?.success) {
-      tasks.value = res.data.tasks || []
+      const nextTasks = res.data.tasks || []
+      tasks.value = nextTasks
       if (res.data.parallel) parallelCount.value = res.data.parallel
+      const nextDone = nextTasks.filter((t) => t.status === 'done').length
+      if (manual || nextDone !== lastDoneCount) {
+        lastDoneCount = nextDone
+        fetchExistingTubeNames()
+      }
     }
   } catch {
     // quiet on background poll
@@ -539,10 +767,6 @@ function goModelUpload(tubeId) {
   router.push({ path: '/upload/model', query: { tube_id: String(tubeId) } })
 }
 
-function goOptimization(tubeId) {
-  router.push({ path: '/pp/optimization', query: { tube_id: String(tubeId) } })
-}
-
 function algTagType(alg) {
   if (alg === 'B') return 'success'
   if (alg === 'C') return 'warning'
@@ -550,7 +774,7 @@ function algTagType(alg) {
 }
 
 function statusTagType(st) {
-  if (st === 'done') return 'success'
+  if (st === 'done') return 'primary'
   if (st === 'running') return 'warning'
   if (st === 'failed') return 'danger'
   return 'info'
@@ -560,7 +784,7 @@ function statusText(st) {
   switch (st) {
     case 'queued': return '排队中'
     case 'running': return '测量中'
-    case 'done': return '已入库'
+    case 'done': return '待确认'
     case 'failed': return '失败'
     case 'cancelled': return '已取消'
     default: return st || '—'
@@ -568,6 +792,12 @@ function statusText(st) {
 }
 
 onMounted(() => {
+  fetchExistingTubeNames()
+  fetchTasks({ manual: false })
+})
+
+onActivated(() => {
+  fetchExistingTubeNames()
   fetchTasks({ manual: false })
 })
 
@@ -669,6 +899,35 @@ onUnmounted(() => {
 }
 .pending-table {
   margin-top: 12px;
+}
+.conflict-alert {
+  margin-top: 12px;
+}
+.conflict-alert-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.row-conflict-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.row-conflict-chip {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid #f5c2c7;
+  background: #fff2f0;
+  color: #cf1322;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.conflict-num {
+  color: #cf1322;
 }
 .file-cell {
   display: flex;

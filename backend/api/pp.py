@@ -1225,6 +1225,12 @@ def _public_batch_task(task: dict) -> dict:
     }
 
 
+def _batch_display_name(original_name: str, algorithm: str) -> str:
+    """Compute the canonical DB display name for a batch measurement task."""
+    stem = os.path.splitext(original_name)[0] or original_name
+    return f"{stem} [{algorithm}算法]"
+
+
 def _save_batch_result_to_db(
     *,
     effective_path: str,
@@ -1244,8 +1250,7 @@ def _save_batch_result_to_db(
     except Exception:
         logger.debug("batch wall recommendation summary skipped", exc_info=True)
 
-    stem = os.path.splitext(original_name)[0] or original_name
-    display_name = f"{stem} [{algorithm}算法]"
+    display_name = _batch_display_name(original_name, algorithm)
     if tube_display_name_exists(display_name, db_path=PP_TUBE_DB):
         raise RuntimeError(f"名称「{display_name}」已存在，请先删除旧记录")
     tube_id, err = save_full_analysis(
@@ -1256,7 +1261,7 @@ def _save_batch_result_to_db(
         file_hash=file_hash,
         payload=session_results,
         db_path=PP_TUBE_DB,
-        origin='pp',
+        origin='batch',
     )
     if tube_id < 0:
         raise RuntimeError(err or '写入管件数据库失败')
@@ -1293,6 +1298,11 @@ def _run_batch_task(task_id: str) -> None:
                 cur['message'] = str(msg or '')
 
     try:
+        # 任务在队列等待期间可能已有同名记录入库，启动测量前再做一次前置重名校验避免白测
+        expected_name = _batch_display_name(original_name, algorithm)
+        if tube_display_name_exists(expected_name, db_path=PP_TUBE_DB):
+            raise RuntimeError(f"名称「{expected_name}」已存在，请先删除旧记录后再测量（未开始测量）")
+
         session_results, effective_path, _elapsed, err_msg = _analyze_tube_file_to_session_results(
             save_path=save_path,
             canonical_path=canonical_path,
@@ -1336,7 +1346,7 @@ def _run_batch_task(task_id: str) -> None:
             if cur:
                 cur['status'] = 'done'
                 cur['pct'] = 100
-                cur['message'] = f'已入库：{display_name}'
+                cur['message'] = f'已完成待确认：{display_name}'
                 cur['error'] = None
                 cur['tube_id'] = tube_id
                 cur['display_name'] = display_name
@@ -1407,7 +1417,6 @@ def batch_measure_submit():
 
     batch_id = f"batch_{uuid.uuid4().hex[:10]}"
     batch_dir = os.path.join(PP_UPLOADS_DIR, batch_id)
-    os.makedirs(batch_dir, exist_ok=True)
 
     from core.pp.tube.profile_engine import normalize_profile_reference
 
@@ -1418,9 +1427,17 @@ def batch_measure_submit():
     pregen_enabled = shaping_pregen.is_auto_pregen_enabled(
         app_testing=bool(current_app.config.get('TESTING'))
     )
+    with _batch_lock:
+        active_display_names = {
+            _batch_display_name(t['filename'], t['algorithm'])
+            for t in _batch_tasks.values()
+            if t.get('status') in ('queued', 'running')
+        }
+    batch_reserved_names: set[str] = set()
     pregen_candidates: list[tuple[str, str]] = []
-    created_tasks: list[dict] = []
+    pending_records: list[tuple[dict, bool]] = []
     queued_ids: list[str] = []
+    duplicate_names: list[str] = []
 
     for idx, fobj in enumerate(uploaded_files):
         orig_name = os.path.basename((fobj.filename or '').strip())
@@ -1463,22 +1480,16 @@ def batch_measure_submit():
 
         safe_orig = secure_filename(orig_name) or f'tube_{idx}{ext}'
         item_dir = os.path.join(batch_dir, f'{idx}_{uuid.uuid4().hex[:6]}')
-        os.makedirs(item_dir, exist_ok=True)
         save_path = os.path.join(item_dir, safe_orig)
-        if is_stp or is_stl:
-            fobj.save(save_path)
-            if is_stp and pregen_enabled:
-                pregen_candidates.append((save_path, os.path.splitext(orig_name)[0]))
-
         file_type = 'stp' if is_stp else ('stl' if is_stl else ext.lstrip('.'))
         resolved_b, _b_src = resolve_compute_backend(task_compute_backend, use_gpu_override)
         is_cpu_task = is_stp and (resolved_b == 'local_ocp')
 
+        # 先做全算法预检（含前置重名拦截），仅当至少一个算法通过预检时才落盘和触发预生成
+        alg_checks: list[tuple[str, str | None, bool]] = []
         for alg in algorithms:
-            task_id = f"bm_{uuid.uuid4().hex[:12]}"
-            canonical_path = os.path.join(item_dir, f"canonical_{task_id}{ext}")
-            now_str = time.strftime('%Y-%m-%d %H:%M:%S')
             fail_reason = None
+            is_duplicate = False
             if not is_stp and not is_stl:
                 fail_reason = '仅支持 .stp / .step / .stl 文件'
             elif is_stp and not OCP_AVAILABLE:
@@ -1489,12 +1500,32 @@ def batch_measure_submit():
                 fail_reason = '算法 A（型线法向截面）仅支持 STEP 文件，不支持 STL'
             elif profile_ref_err and alg == 'A':
                 fail_reason = profile_ref_err
+            else:
+                expected_name = _batch_display_name(orig_name, alg)
+                if tube_display_name_exists(expected_name, db_path=PP_TUBE_DB):
+                    fail_reason = f'名称「{expected_name}」已存在，请先删除旧记录后再测量（未开始测量）'
+                    is_duplicate = True
+                elif expected_name in active_display_names or expected_name in batch_reserved_names:
+                    fail_reason = f'名称「{expected_name}」已在当前测量队列中，请勿重复提交（未开始测量）'
+                    is_duplicate = True
+                else:
+                    batch_reserved_names.add(expected_name)
+            if is_duplicate:
+                duplicate_names.append(_batch_display_name(orig_name, alg))
+            alg_checks.append((alg, fail_reason, is_duplicate))
 
+        has_valid_alg = any(reason is None for _alg, reason, _dup in alg_checks)
+        if has_valid_alg and (is_stp or is_stl):
+            os.makedirs(item_dir, exist_ok=True)
+            fobj.save(save_path)
+            if is_stp and pregen_enabled:
+                pregen_candidates.append((save_path, os.path.splitext(orig_name)[0]))
+
+        for alg, fail_reason, _is_dup in alg_checks:
+            task_id = f"bm_{uuid.uuid4().hex[:12]}"
+            canonical_path = os.path.join(item_dir, f"canonical_{task_id}{ext}")
+            now_str = time.strftime('%Y-%m-%d %H:%M:%S')
             hold_guard = bool(pregen_enabled and is_cpu_task and not fail_reason)
-            if hold_guard:
-                # 提前为每个待测 CPU 任务登记计数，防止批测相邻两件空隙误唤醒成型进程池
-                shaping_pregen.begin_cpu_measurement()
-
             record = {
                 'task_id': task_id,
                 'batch_id': batch_id,
@@ -1521,12 +1552,32 @@ def batch_measure_submit():
                 'created_at': now_str,
                 'finished_at': now_str if fail_reason else None,
             }
-            with _batch_lock:
-                _batch_tasks[task_id] = record
-                _batch_order.append(task_id)
-            created_tasks.append(_public_batch_task(record))
+            pending_records.append((record, hold_guard))
             if not fail_reason:
                 queued_ids.append(task_id)
+
+    if not pending_records:
+        return jsonify({'success': False, 'message': '未收到有效待测文件'}), 400
+
+    if not queued_ids and len(duplicate_names) == len(pending_records):
+        preview = '、'.join(duplicate_names[:5])
+        suffix = ' 等' if len(duplicate_names) > 5 else ''
+        return jsonify({
+            'success': False,
+            'code': 'DUPLICATE_NAME',
+            'message': f'以下名称已存在或已在测量队列中，已阻止开始测量：{preview}{suffix}（共 {len(duplicate_names)} 项）',
+            'duplicates': duplicate_names,
+        }), 409
+
+    created_tasks: list[dict] = []
+    for record, hold_guard in pending_records:
+        if hold_guard:
+            # 提前为每个待测 CPU 任务登记计数，防止批测相邻两件空隙误唤醒成型进程池
+            shaping_pregen.begin_cpu_measurement()
+        with _batch_lock:
+            _batch_tasks[record['task_id']] = record
+            _batch_order.append(record['task_id'])
+        created_tasks.append(_public_batch_task(record))
 
     if pregen_enabled and pregen_candidates:
         # 同一批内即使同份 STEP 选了 A/B/C 多算法，submit_pregen 也会按 SHA-256 自动去重仅算 1 次
@@ -1536,9 +1587,6 @@ def batch_measure_submit():
             except Exception:
                 logger.debug("batch shaping pregen submit skipped for %s", stp_path, exc_info=True)
 
-    if not created_tasks:
-        return jsonify({'success': False, 'message': '未收到有效待测文件'}), 400
-
     executor = _get_batch_executor()
     for tid in queued_ids:
         executor.submit(_run_batch_task, tid)
@@ -1547,6 +1595,8 @@ def batch_measure_submit():
         'success': True,
         'batch_id': batch_id,
         'parallel': _batch_parallel_count(),
+        'queued_count': len(queued_ids),
+        'rejected_count': len(created_tasks) - len(queued_ids),
         'tasks': created_tasks,
     })
 
@@ -2122,9 +2172,10 @@ def tubes_list():
     """List all saved tube analyses (with enriched metadata).
 
     查询参数 ``origin``：
-      - ``pp``（工艺优化页用）：只列「管件模型分析」页保存的分析；
+      - ``pp``（工艺优化页用）：只列已完成壁厚与形线确认并保存的分析；
+      - ``batch``：只列批量排队测量完成的待确认原测记录；
       - ``entity``：只列一体化流水线「导入主流程」写进来的；
-      - 省略：全部（「管件模型分析」的历史列表就是全部）。
+      - 省略：全部（「模型文件上传 → 数据库加载」的历史列表就是全部）。
     """
     search = request.args.get('search', '')
     origin = (request.args.get('origin') or '').strip() or None
@@ -2531,6 +2582,7 @@ def tubes_save():
             file_hash=file_hash,
             payload=results,
             db_path=PP_TUBE_DB,
+            origin='pp',
         )
         if tube_id < 0:
             logger.error("tubes_save: save_full_analysis failed (db=%s): %s", PP_TUBE_DB, err)

@@ -294,11 +294,27 @@ def test_batch_measure_multi_alg_stl_validation_db_and_cancel_clear(
         assert row["display_name"] == expected_name
         assert row["tube_id"] > 0
 
-    # 验证已写入 PP_TUBE_DB (origin='pp') 且可在工艺优化页列表与加载接口读取
-    list_res = client.get("/api/pp/tubes?origin=pp", headers=headers)
-    assert list_res.status_code == 200
-    saved_names = {t["显示名称"] for t in list_res.get_json()["tubes"]}
-    assert {"partA [A算法]", "partA [C算法]", "partB [C算法]"}.issubset(saved_names)
+    # 验证批量测量完成后仅写入 origin='batch'（待确认记录），绝不直接进入工艺优化库或硬模成型加载列表
+    expected_batch_names = {"partA [A算法]", "partA [C算法]", "partB [C算法]"}
+    pp_list_res = client.get("/api/pp/tubes?origin=pp", headers=headers)
+    assert pp_list_res.status_code == 200
+    pp_names = {t["显示名称"] for t in pp_list_res.get_json()["tubes"]}
+    assert expected_batch_names.isdisjoint(pp_names)
+
+    rfm_list_res = client.get("/api/rfm/db-tubes", headers=headers)
+    assert rfm_list_res.status_code == 200
+    rfm_names = {t["display_name"] for t in rfm_list_res.get_json()["tubes"]}
+    assert expected_batch_names.isdisjoint(rfm_names)
+
+    batch_list_res = client.get("/api/pp/tubes?origin=batch", headers=headers)
+    assert batch_list_res.status_code == 200
+    batch_rows = batch_list_res.get_json()["tubes"]
+    assert expected_batch_names.issubset({t["显示名称"] for t in batch_rows})
+    assert all(t["来源"] == "batch" for t in batch_rows if t["显示名称"] in expected_batch_names)
+
+    all_list_res = client.get("/api/pp/tubes", headers=headers)
+    assert all_list_res.status_code == 200
+    assert expected_batch_names.issubset({t["显示名称"] for t in all_list_res.get_json()["tubes"]})
 
     load_res = client.post(
         "/api/pp/tubes/load",

@@ -98,7 +98,7 @@
 </template>
 
 <script setup>
-import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, onActivated, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Tab3Optimization from './Tab3Optimization.vue'
@@ -165,9 +165,16 @@ onMounted(async () => {
         await loadTubeIntoOptimization(tube, { silent: true })
         return
       }
+      // 对应记录已被删除或归类为待确认（origin!='pp'），清理过期会话避免误加载
+      sessionStorage.removeItem('pp_session_id')
+      return
     }
     sessionId.value = savedSid
   }
+})
+
+onActivated(() => {
+  loadTubes(true)
 })
 
 function restoreLoadedTubeFromSession() {

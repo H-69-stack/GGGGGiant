@@ -254,7 +254,21 @@
                   >
                     <div class="db-row-main">
                       <span class="db-row-name">{{ tube.显示名称 || tube.文件名 }}</span>
-                      <span v-if="tube['来源'] === 'entity'" class="db-row-tag" title="一体化流水线「导入主流程」写入的记录">流水线</span>
+                      <span
+                        v-if="tube['来源'] === 'batch'"
+                        class="db-row-tag is-pending"
+                        title="批量测量生成的待确认记录，尚未进入工艺优化库；完成壁厚与形线确认并保存后才进入工艺优化库"
+                      >待确认</span>
+                      <span
+                        v-else-if="tube['来源'] === 'entity'"
+                        class="db-row-tag"
+                        title="一体化流水线「导入主流程」写入的记录"
+                      >流水线</span>
+                      <span
+                        v-else
+                        class="db-row-tag is-confirmed"
+                        title="已完成壁厚与形线确认并保存，已进入工艺优化库"
+                      >已入优化库</span>
                       <span class="db-row-meta">
                         <span>L {{ Number(tube['中心线长度(mm)'] || 0).toFixed(1) }} mm</span>
                         <span>{{ tube.截面数 || 0 }} 截面</span>
@@ -953,8 +967,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, computed, onMounted, onActivated, onUnmounted, watch, nextTick } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAppStore } from '../../stores/app'
 import { ppApi } from '../../api/pp'
@@ -987,6 +1001,7 @@ const sectionCollapsed = ref({ wall: false, length: false, key: false, qa: false
 
 // ── State ──
 const route = useRoute()
+const router = useRouter()
 const appStore = useAppStore()
 const isDevBuild = import.meta.env.DEV
 const qaPanelRef = ref(null)
@@ -1010,6 +1025,7 @@ const straightEndMm = ref(15)
 const straightSpanMm = ref(40)
 const selectedFile = ref(null)
 const isDragOver = ref(false)
+const precheckBusy = ref(false)
 const analyzing = ref(false)
 const grindAllowanceOn = ref(false)
 const grindAllowanceMm = ref(0.2)
@@ -2480,7 +2496,32 @@ function straightMeasurementPayload() {
 }
 
 async function handleAnalyze() {
-  if (!selectedFile.value) return
+  if (!selectedFile.value || analyzing.value || precheckBusy.value) return
+  precheckBusy.value = true
+  try {
+    const expectedName = formatDefaultSaveName(selectedFile.value.name, algorithm.value)
+    if (expectedName) {
+      const allTubes = await fetchAllTubeNames()
+      if (tubeNameExists(expectedName, null, allTubes)) {
+        try {
+          await ElMessageBox.confirm(
+            `数据库中已存在「${expectedName}」。继续测量不会覆盖旧记录，最终保存到数据库时需要修改名称（或先删除旧记录）。是否继续测量？`,
+            '数据库已存在同名记录',
+            {
+              confirmButtonText: '继续测量',
+              cancelButtonText: '取消',
+              type: 'warning',
+            },
+          )
+        } catch {
+          return
+        }
+      }
+    }
+  } finally {
+    precheckBusy.value = false
+  }
+
   analyzing.value = true
   progressPct.value = 0
   progressMsg.value = '开始分析...'
@@ -2662,7 +2703,7 @@ async function loadSessionInfo() {
 
     updateVisibility()
     statusText.value = `完成: ${sectionsFull.value.length} 个截面 (算法${d.algorithm || 'A'})${meshPreviewFailed ? ' · 原模型预览不可用' : ''}`
-    await qaPanelRef.value?.loadQa()
+    await qaPanelRef.value?.loadQa(true)
   } catch (e) {
     ElMessage.error('加载会话信息失败: ' + (e.message || '未知错误'))
   }
@@ -3254,6 +3295,16 @@ async function handleLoadTube(tube) {
     clearScene()
     sectionsFull.value = []
     infoReady.value = false
+    qaState.value = null
+    lengthHint.value = ''
+    needsTrimSide.value = false
+    keyCandidates.value = []
+    keySearchMessage.value = ''
+    selectedKeyCandidate.value = null
+    smallEndCorrection.value = null
+    csPanelVisible.value = false
+    csIdx.value = -1
+    csInfoText.value = ''
     statusText.value = '加载数据...'
     // Re-use the exact same post-analysis flow upload uses, so UX
     // (3D + charts + stats + interactive highlight) is identical.
@@ -3430,17 +3481,70 @@ async function handleSaveToDb() {
 }
 
 // ── Lifecycle ──
-onMounted(async () => {
-  initScene()
+let activeQueryLoadToken = 0
+let inFlightQueryTubeId = null
+
+async function consumeRouteTubeQuery() {
+  if (route.path !== '/upload/model') return false
   const qTubeId = Number(route.query?.tube_id || 0)
-  if (qTubeId > 0) {
-    loadMode.value = 'db'
-    await nextTick()
+  if (!(qTubeId > 0)) return false
+  if (inFlightQueryTubeId === qTubeId) return true
+  inFlightQueryTubeId = qTubeId
+  try {
+    const nextQuery = { ...route.query }
+    delete nextQuery.tube_id
+    router.replace({ path: route.path, query: nextQuery }).catch(() => {})
+
+    if (analyzing.value) {
+      ElMessage.warning('当前正在测量其他模型，请等待测量完成后再加载该记录')
+      return true
+    }
+
+    const token = ++activeQueryLoadToken
+    if (loadMode.value !== 'db') {
+      loadMode.value = 'db'
+      await nextTick()
+    }
     await loadTubes()
+    if (token !== activeQueryLoadToken) return true
     const matched = dbTubes.value.find((t) => Number(t.ID) === qTubeId)
     await handleLoadTube(matched || { ID: qTubeId })
-  } else {
+    if (token !== activeQueryLoadToken) return true
+    await nextTick()
+    onResize()
+    perimChart?.resize()
+    thickChart?.resize()
+    workspaceScrollRef.value?.scrollTo?.({ top: 0 })
+    return true
+  } finally {
+    if (inFlightQueryTubeId === qTubeId) {
+      inFlightQueryTubeId = null
+    }
+  }
+}
+
+onMounted(async () => {
+  initScene()
+  const handled = await consumeRouteTubeQuery()
+  if (!handled) {
     loadTubes()
+  }
+})
+
+onActivated(async () => {
+  const handled = await consumeRouteTubeQuery()
+  if (!handled && infoReady.value) {
+    nextTick(() => {
+      onResize()
+      perimChart?.resize()
+      thickChart?.resize()
+    })
+  }
+})
+
+watch(() => route.query?.tube_id, (val) => {
+  if (Number(val || 0) > 0) {
+    consumeRouteTubeQuery()
   }
 })
 
@@ -3988,6 +4092,16 @@ watch(
   color: #409eff;
   font-size: 11px;
   line-height: 16px;
+}
+.db-row-tag.is-pending {
+  background: #fdf6ec;
+  border-color: #f3d19e;
+  color: #e6a23c;
+}
+.db-row-tag.is-confirmed {
+  background: #f0f9eb;
+  border-color: #b3e19d;
+  color: #67c23a;
 }
 .db-row-meta { display: flex; flex-wrap: wrap; gap: 6px; color: #909399; font-size: 11px; }
 .db-row-time { color: #c0c4cc; font-size: 11px; }

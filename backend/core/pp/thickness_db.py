@@ -183,9 +183,67 @@ def check_and_upgrade_database(db_path=DEFAULT_DB_PATH):
             except sqlite3.Error as exc:
                 logger.error("移除 file_name UNIQUE 约束失败: %s", exc)
 
+            # 历史未确认记录归类为 origin='batch'，避免旧批量原测记录继续污染工艺优化与硬模成型库
+            try:
+                migrate_unconfirmed_batch_origins(conn)
+            except Exception as mig_exc:
+                logger.warning("迁移历史未确认记录 origin 失败: %s", mig_exc)
+
             conn.close()
     except Exception as e:
         logger.error(f"数据库升级失败: {e}")
+
+
+def migrate_unconfirmed_batch_origins(conn: sqlite3.Connection) -> int:
+    """将历史存量中未经确认保存的原始测量记录从 ``origin='pp'`` 归类为 ``origin='batch'``。
+
+    判定标准（全部满足才迁移，避免误伤人工已确认记录）：
+      1. 无非空 ``saved_process_data``（第二套权威工程数据）
+      2. ``qa.status != 'QA_PASS'``
+      3. 无 ``manual_segments``
+    """
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(tube_analysis)")
+    cols = {row[1] for row in cursor.fetchall()}
+    if not {'id', 'origin', 'analysis_payload', 'summary_payload'}.issubset(cols):
+        return 0
+
+    cursor.execute(
+        "SELECT id, summary_payload, analysis_payload "
+        "FROM tube_analysis WHERE COALESCE(origin, 'pp') = 'pp'"
+    )
+    to_migrate: list[tuple[int]] = []
+    for row_id, summary_blob, full_blob in cursor.fetchall():
+        blob = summary_blob if summary_blob is not None else full_blob
+        if blob is None:
+            continue
+        try:
+            payload = pickle.loads(blob)
+        except Exception:
+            logger.debug("migrate_unconfirmed_batch_origins: 跳过无法反序列化的记录 id=%s", row_id)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        has_saved_process = bool(isinstance(payload.get('saved_process_data'), dict) and payload.get('saved_process_data'))
+        qa_status = (payload.get('qa') or {}).get('status') if isinstance(payload.get('qa'), dict) else None
+        has_manual_segments = bool(payload.get('manual_segments'))
+        if not has_saved_process and qa_status != 'QA_PASS' and not has_manual_segments:
+            to_migrate.append((int(row_id),))
+
+    if to_migrate:
+        cursor.executemany("UPDATE tube_analysis SET origin = 'batch' WHERE id = ?", to_migrate)
+        conn.commit()
+        logger.info("已将 %d 条历史未确认测量记录的 origin 从 'pp' 迁移为 'batch'", len(to_migrate))
+    return len(to_migrate)
+
+
+def migrate_unconfirmed_batch_origins_db(db_path=DEFAULT_DB_PATH) -> int:
+    """按路径执行历史未确认记录 origin 迁移。"""
+    conn = sqlite3.connect(db_path)
+    try:
+        return migrate_unconfirmed_batch_origins(conn)
+    finally:
+        conn.close()
 
 
 def init_database(db_path=DEFAULT_DB_PATH):
@@ -461,8 +519,11 @@ def list_database_tubes(db_path=DEFAULT_DB_PATH, origin=None):
     Returns a DataFrame with columns: ID, 文件名, 显示名称,
     中心线长度(mm), 截面数, 算法, 文件类型, 来源, 创建时间.
 
-    ``origin`` 过滤来源：``'pp'`` = 只在「管件模型分析」页保存的（工艺优化页要的就是这一类），
-    ``'entity'`` = 一体化流水线「导入主流程」写进来的，``None`` = 全部（管件模型分析的历史列表）。
+    ``origin`` 过滤来源：
+      - ``'pp'``：已完成壁厚与形线确认并保存的记录（工艺优化 / 硬模成型使用），
+      - ``'batch'``：批量排队测量完成的待确认原测记录（未进入工艺优化库），
+      - ``'entity'``：一体化流水线「导入主流程」写进来的历史记录，
+      - ``None``：全部（「模型文件上传 → 数据库加载」历史列表）。
     """
     try:
         conn = init_database(db_path)

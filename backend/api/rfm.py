@@ -1626,6 +1626,9 @@ def load_db_tube():
 def list_db_tubes():
     tubes = []
     for row in list_database_tubes(PP_TUBE_DB).to_dict(orient='records'):
+        # 仅列出已完成壁厚与形线确认保存的记录（origin='pp'）；排除 batch 待确认与 entity 历史记录
+        if str(row.get('来源') or 'pp').strip() != 'pp':
+            continue
         length = float(row.get('中心线长度(mm)') or 0)
         tubes.append({'id': int(row['ID']),
                       'display_name': str(row.get('显示名称', row.get('文件名', ''))),
