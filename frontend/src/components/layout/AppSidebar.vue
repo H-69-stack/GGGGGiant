@@ -34,6 +34,7 @@
         </template>
         <el-menu-item index="/pp/introduction">模块介绍</el-menu-item>
         <el-menu-item index="/pp/optimization">工艺参数优化</el-menu-item>
+        <el-menu-item index="/pp/designs">工艺设计数据库</el-menu-item>
       </el-sub-menu>
 
       <!-- Normal -->

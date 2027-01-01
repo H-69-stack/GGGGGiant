@@ -71,6 +71,12 @@ const routes = [
         component: () => import('../views/pp/Optimization.vue'),
         meta: { group: '工艺优化', groupPath: '/pp/optimization', title: '工艺参数优化' }
       },
+      {
+        path: 'pp/designs',
+        name: 'PPDesignDatabase',
+        component: () => import('../views/pp/DesignDatabase.vue'),
+        meta: { group: '工艺优化', groupPath: '/pp/optimization', title: '工艺设计数据库' }
+      },
       // Normal
       {
         path: 'normal/introduction',

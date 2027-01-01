@@ -2,10 +2,12 @@
 import copy
 import gzip
 import hashlib
+import io
 import math
 import json
 import os
 import pickle
+import re
 import shutil
 import threading
 import time
@@ -49,6 +51,9 @@ from core.pp.design_db import (
     rename_design as rename_pp_design,
     delete_designs as delete_pp_designs,
     design_display_name_exists,
+    export_designs_xlsx_summary,
+    export_design_xlsx_detail,
+    export_designs_csv,
     DESIGN_PARAM_META,
     DESIGN_PARAM_ORDER,
     DESIGN_PARAM_DESC,
@@ -4254,3 +4259,86 @@ def design_delete():
         return jsonify({'success': False, 'message': '未提供要删除的 ids'}), 400
     count = delete_pp_designs(ids)
     return jsonify({'success': True, 'deleted': count})
+
+
+def _safe_export_stem(name: str, fallback: str = 'design') -> str:
+    raw = str(name or '').strip()
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', '_', raw).strip(' ._')
+    return cleaned or fallback
+
+
+@pp_bp.route('/design/export', methods=['POST'])
+def design_export():
+    """导出工艺设计数据库记录（支持单条双 Sheet Excel 与批量/全部 Excel、CSV 汇总）。"""
+    data = request.get_json(silent=True) or {}
+    raw_ids = data.get('ids')
+    if raw_ids is None:
+        id_list: list[int] = []
+    elif isinstance(raw_ids, (int, str)):
+        id_list = [int(raw_ids)]
+    elif isinstance(raw_ids, list):
+        id_list = []
+        seen: set[int] = set()
+        for item in raw_ids:
+            try:
+                val = int(item)
+            except (TypeError, ValueError):
+                return jsonify({'success': False, 'message': f'无效的设计 ID：{item}'}), 400
+            if val not in seen:
+                seen.add(val)
+                id_list.append(val)
+    else:
+        return jsonify({'success': False, 'message': 'ids 参数必须是数组'}), 400
+
+    fmt = str(data.get('format') or 'xlsx').strip().lower()
+    mode = str(data.get('mode') or 'summary').strip().lower()
+    if fmt not in ('xlsx', 'csv'):
+        return jsonify({'success': False, 'message': f'不支持的导出格式：{fmt}（仅支持 xlsx / csv）'}), 400
+    if mode not in ('summary', 'detail'):
+        return jsonify({'success': False, 'message': f'不支持的导出模式：{mode}（仅支持 summary / detail）'}), 400
+
+    try:
+        if mode == 'detail' and fmt == 'xlsx':
+            if len(id_list) != 1:
+                return jsonify({'success': False, 'message': '单条明细导出请指定恰好 1 个设计 ID'}), 400
+            rec = get_pp_design(id_list[0])
+            if rec is None:
+                return jsonify({'success': False, 'message': '未找到可导出的工艺设计记录'}), 404
+            payload = export_design_xlsx_detail(rec)
+            stem = _safe_export_stem(rec.get('display_name') or f"ID_{id_list[0]}", f"ID_{id_list[0]}")
+            return send_file(
+                io.BytesIO(payload),
+                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                as_attachment=True,
+                download_name=f'工艺设计_{stem}.xlsx',
+            )
+
+        if not id_list:
+            id_list = [int(r['id']) for r in list_pp_designs() if r.get('id') is not None]
+        records = []
+        for did in id_list:
+            rec = get_pp_design(did)
+            if rec is not None:
+                records.append(rec)
+        if not records:
+            return jsonify({'success': False, 'message': '未找到可导出的工艺设计记录'}), 404
+
+        ts = time.strftime('%Y%m%d_%H%M%S')
+        if fmt == 'csv':
+            payload = export_designs_csv(records)
+            return send_file(
+                io.BytesIO(payload),
+                mimetype='text/csv; charset=utf-8',
+                as_attachment=True,
+                download_name=f'工艺设计数据库导出_{ts}.csv',
+            )
+        payload = export_designs_xlsx_summary(records)
+        return send_file(
+            io.BytesIO(payload),
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            as_attachment=True,
+            download_name=f'工艺设计数据库导出_{ts}.xlsx',
+        )
+    except Exception as exc:
+        logger.error("design_export error: %s", exc, exc_info=True)
+        return jsonify({'success': False, 'message': f'导出失败：{exc}'}), 500

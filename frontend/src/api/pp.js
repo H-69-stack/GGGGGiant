@@ -235,6 +235,12 @@ export const ppApi = {
   deleteDesigns(ids) {
     return api.post('/api/pp/design/delete', { ids })
   },
+  exportDesigns({ ids = [], format = 'xlsx', mode = 'summary' } = {}) {
+    return api.post('/api/pp/design/export', { ids, format, mode }, {
+      responseType: 'blob',
+      timeout: 120000,
+    })
+  },
 }
 
 export default ppApi

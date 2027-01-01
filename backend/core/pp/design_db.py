@@ -332,22 +332,36 @@ def save_design(
 
 
 def list_designs(db_path: str = DEFAULT_DB_PATH) -> list:
-    """返回工艺设计列表（轻量摘要）。"""
+    """返回工艺设计列表（轻量摘要，含核心标量参数预览）。"""
     try:
         conn = init_database(db_path)
         cursor = conn.cursor()
         cursor.execute(
             '''
             SELECT id, display_name, vehicle_spec, tube_number, pp_method,
-                   source_tube_id, source_file_name, fitness, created_at
+                   source_tube_id, source_file_name, fitness, params_json, created_at
             FROM pp_design
             ORDER BY created_at DESC
             '''
         )
         rows = cursor.fetchall()
         conn.close()
-        return [
-            {
+        out = []
+        for r in rows:
+            params_summary: dict[str, Any] = {}
+            if r[8]:
+                try:
+                    parsed = json.loads(r[8])
+                    if isinstance(parsed, dict):
+                        for k in ('D0', 'T0', 'L0', 'LL', '研磨余量(mm)'):
+                            val = parsed.get(k)
+                            if val is not None and val != '':
+                                params_summary[k] = val
+                except Exception:
+                    params_summary = {}
+            raw_time = r[9]
+            created_at = '' if raw_time is None else str(raw_time).replace('T', ' ')[:19]
+            out.append({
                 'id': int(r[0]),
                 'display_name': r[1] or '',
                 'vehicle_spec': r[2] or '',
@@ -356,10 +370,10 @@ def list_designs(db_path: str = DEFAULT_DB_PATH) -> list:
                 'source_tube_id': r[5],
                 'source_file_name': r[6] or '',
                 'fitness': float(r[7] or 0),
-                'created_at': r[8],
-            }
-            for r in rows
-        ]
+                'params_summary': params_summary,
+                'created_at': created_at,
+            })
+        return out
     except Exception as exc:
         logger.error("list_designs 失败: %s", exc)
         return []
@@ -483,3 +497,195 @@ def delete_designs(design_ids: list, db_path: str = DEFAULT_DB_PATH) -> int:
     except Exception as exc:
         logger.error("delete_designs 失败: %s", exc)
         return 0
+
+
+def _fmt_export_val(value: Any) -> Any:
+    """将数据库字段转为 Excel/CSV 友好标量。"""
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return '是' if value else '否'
+    if isinstance(value, (int, float, str)):
+        return value
+    try:
+        return json.dumps(_to_jsonable(value), ensure_ascii=False)
+    except Exception:
+        return str(value)
+
+
+def _summary_headers_and_row(design: dict) -> tuple[list[str], list[Any]]:
+    params = design.get('params') if isinstance(design.get('params'), dict) else {}
+    headers = [
+        'ID', '设计名称', '车种号', '管件号', '抽管方式', '来源模型',
+        '适应度', '保存时间', '研磨余量(mm)', '形线来源', 'Taper段壁厚过渡',
+    ]
+    raw_time = design.get('created_at')
+    created_at = '' if raw_time is None else str(raw_time).replace('T', ' ')[:19]
+    row = [
+        design.get('id', ''),
+        design.get('display_name', ''),
+        design.get('vehicle_spec', ''),
+        design.get('tube_number', ''),
+        design.get('pp_method', ''),
+        design.get('source_file_name', ''),
+        design.get('fitness', ''),
+        created_at,
+        _fmt_export_val(params.get('研磨余量(mm)', '')),
+        _fmt_export_val(params.get('形线来源', '')),
+        _fmt_export_val(params.get('Taper段壁厚过渡', '')),
+    ]
+    for key in DESIGN_PARAM_ORDER:
+        headers.append(f'{key}({DESIGN_PARAM_DESC.get(key, "")})')
+        row.append(_fmt_export_val(params.get(key, '')))
+    return headers, row
+
+
+def _calc_display_width(value: Any) -> int:
+    text = str(value if value is not None else '')
+    width = 0
+    for ch in text:
+        width += 2 if ord(ch) > 127 else 1
+    return width
+
+
+def _style_sheet_header_and_widths(ws, header_rows: list[int], max_col: int) -> None:
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    header_fill = PatternFill(start_color='EEF2F7', end_color='EEF2F7', fill_type='solid')
+    header_font = Font(bold=True, color='1F2937')
+    thin = Side(border_style='thin', color='D1D5DB')
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    header_set = set(header_rows)
+    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=max_col):
+        is_header = row[0].row in header_set
+        for cell in row:
+            cell.border = border
+            cell.alignment = Alignment(vertical='center', horizontal='center' if is_header else 'left')
+            if is_header:
+                cell.fill = header_fill
+                cell.font = header_font
+
+    for col_idx in range(1, max_col + 1):
+        col_letter = ws.cell(row=1, column=col_idx).column_letter
+        best = 10
+        for row_idx in range(1, min(ws.max_row, 200) + 1):
+            val = ws.cell(row=row_idx, column=col_idx).value
+            if val is not None:
+                best = max(best, _calc_display_width(val) + 2)
+        ws.column_dimensions[col_letter].width = min(best, 48)
+
+
+def export_designs_xlsx_summary(designs: list[dict]) -> bytes:
+    """导出多条工艺设计记录的汇总 Excel（单 Sheet）。"""
+    import io
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = '工艺设计汇总表'
+
+    if designs:
+        headers, _ = _summary_headers_and_row(designs[0])
+        ws.append(headers)
+        for d in designs:
+            _, row = _summary_headers_and_row(d)
+            ws.append(row)
+        max_col = len(headers)
+    else:
+        headers, _ = _summary_headers_and_row({})
+        ws.append(headers)
+        max_col = len(headers)
+
+    ws.freeze_panes = 'A2'
+    _style_sheet_header_and_widths(ws, [1], max_col)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def export_design_xlsx_detail(design: dict) -> bytes:
+    """导出单条工艺设计记录的双 Sheet Excel（参数明细 + 中心线周长壁厚数据）。"""
+    import io
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    params = design.get('params') if isinstance(design.get('params'), dict) else {}
+
+    # Sheet 1：工艺设计参数明细
+    ws1 = wb.active
+    ws1.title = '工艺设计参数'
+    raw_time = design.get('created_at')
+    created_at = '' if raw_time is None else str(raw_time).replace('T', ' ')[:19]
+    meta_rows = [
+        ('项目', '数值', '说明'),
+        ('ID', design.get('id', ''), '数据库主键'),
+        ('设计名称', design.get('display_name', ''), '工艺设计名称'),
+        ('车种号', design.get('vehicle_spec', ''), '车种规格'),
+        ('管件号', design.get('tube_number', ''), '管件编号'),
+        ('抽管方式', design.get('pp_method', ''), '工艺路线'),
+        ('来源模型', design.get('source_file_name', ''), '原始上传/分析文件'),
+        ('适应度', design.get('fitness', ''), '优化目标评估值'),
+        ('保存时间', created_at, '写入数据库时间'),
+        ('面积变化率', _fmt_export_val(design.get('area_change_rate')), '各段面积变化率'),
+        ('延伸率', _fmt_export_val(design.get('extension_ratio')), '各段延伸率'),
+        ('研磨余量(mm)', _fmt_export_val(params.get('研磨余量(mm)', '')), '壁厚叠加研磨余量'),
+        ('形线来源', _fmt_export_val(params.get('形线来源', '')), '自动/人工形线'),
+        ('Taper段壁厚过渡', _fmt_export_val(params.get('Taper段壁厚过渡', '')), '是否处理为过渡段'),
+    ]
+    for r in meta_rows:
+        ws1.append(list(r))
+
+    ws1.append(['', '', ''])
+    param_header_row = ws1.max_row + 1
+    ws1.append(['参数', '数值', '含义'])
+    for key in DESIGN_PARAM_ORDER:
+        ws1.append([key, _fmt_export_val(params.get(key, '')), DESIGN_PARAM_DESC.get(key, '')])
+    _style_sheet_header_and_widths(ws1, [1, param_header_row], 3)
+
+    # Sheet 2：中心线周长壁厚数据
+    ws2 = wb.create_sheet(title='中心线周长壁厚数据')
+    cp_rows = design.get('centerline_perimeter_data') or []
+    preferred = ['中心线长度(mm)', '外径周长(mm)', '壁厚(mm)']
+    if isinstance(cp_rows, list) and cp_rows and isinstance(cp_rows[0], dict):
+        all_keys: list[str] = []
+        for item in cp_rows:
+            if isinstance(item, dict):
+                for k in item.keys():
+                    if k not in all_keys:
+                        all_keys.append(k)
+        cols = [k for k in preferred if k in all_keys] + [k for k in all_keys if k not in preferred]
+        ws2.append(cols)
+        for item in cp_rows:
+            if isinstance(item, dict):
+                ws2.append([_fmt_export_val(item.get(k, '')) for k in cols])
+        ws2.freeze_panes = 'A2'
+        _style_sheet_header_and_widths(ws2, [1], len(cols))
+    else:
+        ws2.append(preferred)
+        ws2.append(['暂无中心线周长壁厚数据', '', ''])
+        _style_sheet_header_and_widths(ws2, [1], len(preferred))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def export_designs_csv(designs: list[dict]) -> bytes:
+    """导出工艺设计记录汇总 CSV（带 UTF-8 BOM，Excel 可直接双击打开）。"""
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    if designs:
+        headers, _ = _summary_headers_and_row(designs[0])
+        writer.writerow(headers)
+        for d in designs:
+            _, row = _summary_headers_and_row(d)
+            writer.writerow(row)
+    else:
+        headers, _ = _summary_headers_and_row({})
+        writer.writerow(headers)
+    return buf.getvalue().encode('utf-8-sig')
